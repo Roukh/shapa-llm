@@ -99,12 +99,13 @@ IDEA_TAG = "idea"
 DECISION_TAG = "decision"
 #: Memories carrying one of these are kept by the sweep (they are written to be kept).
 KEPT_MEMORY_TAGS = (IDEA_TAG, DECISION_TAG)
-#: The learning loop's own tags (``shapa learn`` writes them; see ``learn.py``): the principle marker,
-#: its counters, the repeat and learned states. They are system tags like the rest (never a topic,
+#: The learning loop's own tags (``shapa learn`` writes them; see ``learn.py``): the correction marker
+#: (an issue row the prompt hook filed), the principle marker, its counters, the repeat and learned
+#: states. They are system tags like the rest (never a topic,
 #: look-alikes refused), and in addition ``check_row_tags`` keeps every agent entry point away from
 #: them (``shapa row add|tag``, ``save``, the local MCP). A pulled record may carry them: a principle
 #: written on one machine syncs to another.
-LEARNING_TAGS = ("principle", "churn", "violation", "repeat", "repeat-checked", "blocked", "learned",
+LEARNING_TAGS = ("correction", "principle", "churn", "violation", "repeat", "repeat-checked", "blocked", "learned",
                  "meta-learning", "dismissed", "soft", "fire", "promote")
 LEARNING_TAG_PREFIXES = ("violations:", "revisions:", "repeats:", "serves:", "repeat-of:", "last-seen:",
                          "evidence:", "learned-at:", "generalized-into:")
@@ -1452,6 +1453,36 @@ def remove(conn: sqlite3.Connection, ids, *, tombstone: bool = True,
         else:
             conn.execute("DELETE FROM links WHERE src = ? OR dst = ?", (i, i))
     return n
+
+
+def convert_row(conn: sqlite3.Connection, row_id: str, kind: str, *, source: str | None = None) -> str:
+    """Move one memory, rule or issue row to *kind* under a fresh id and return that id: the text, dates,
+    session, alias, tags and links come along (a stage tag does not: only rules and memories take one),
+    the old id is tombstoned and the new record has its own uid. The text is moved, not newly written, so
+    the personal-data gate is not run again."""
+    kind = kind.upper()
+    if kind not in MRI_KINDS:
+        raise LedgerError(f"row kind must be one of {MRI_KINDS}, got {kind!r}")
+    with write(conn):
+        old = conn.execute("SELECT * FROM mri WHERE id = ?", (row_id,)).fetchone()
+        if old is None:
+            raise LedgerError(f"no row {row_id!r}")
+        if old["kind"] == kind:
+            return old["id"]
+        new_id = _next_id(conn, kind)
+        conn.execute("UPDATE mri SET alias = NULL WHERE id = ?", (row_id,))
+        conn.execute("INSERT INTO mri(id, kind, alias, summary, body, source, session, hash, created, updated) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     (new_id, kind, old["alias"], old["summary"], old["body"],
+                      old["source"] if source is None else source, old["session"], old["hash"],
+                      old["created"], old["updated"]))
+        conn.execute("INSERT OR REPLACE INTO uids(id, uid) VALUES (?, ?)", (new_id, new_uid()))
+        _write_tags(conn, new_id, [t for t in _tags_of(conn, row_id)
+                                   if not t.startswith((STAGE_PREFIX, PROPOSED_PREFIX))], ())
+        conn.execute("UPDATE OR IGNORE links SET src = ? WHERE src = ?", (new_id, row_id))
+        conn.execute("UPDATE OR IGNORE links SET dst = ? WHERE dst = ?", (new_id, row_id))
+        remove(conn, [row_id])
+    return new_id
 
 
 def normalize_label(text) -> str:

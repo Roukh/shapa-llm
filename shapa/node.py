@@ -137,7 +137,7 @@ def build(conn, key: str) -> dict:
     principles.sort(key=lambda x: (x[1], x[0]), reverse=True)
     node["principles"] = principles[:MAX_PRINCIPLES]
     node["mistakes"] = conn.execute(
-        "SELECT COUNT(*) FROM tags c WHERE c.tag = 'correction' AND NOT EXISTS (SELECT 1 FROM tags x "
+        "SELECT COUNT(*) FROM tags c WHERE c.tag = 'correction' AND c.id >= 'I' AND c.id < 'J' AND NOT EXISTS (SELECT 1 FROM tags x "
         "WHERE x.id = c.id AND x.tag IN ('learned','dismissed'))").fetchone()[0]
     n = db.counts(conn)
     node["counts"] = {"rules": n["R"], "memories": n["M"], "issues": n["I"], "open_tasks": n["T"]}

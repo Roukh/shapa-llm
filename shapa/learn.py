@@ -745,7 +745,8 @@ def _folded_open(conn) -> int:
         "SELECT COUNT(DISTINCT ro.id) FROM tags ro "
         "JOIN tags cc ON cc.id = ro.id AND cc.tag = 'correction' "
         "JOIN tags rc ON rc.id = substr(ro.tag, 11) AND rc.tag = 'correction' "
-        "WHERE ro.tag >= 'repeat-of:I' AND ro.tag < 'repeat-of:J' AND instr(substr(ro.tag, 11), ':') = 0 "
+        "WHERE ro.id >= 'I' AND ro.id < 'J' "
+        "AND ro.tag >= 'repeat-of:I' AND ro.tag < 'repeat-of:J' AND instr(substr(ro.tag, 11), ':') = 0 "
         "AND NOT EXISTS (SELECT 1 FROM tags x WHERE x.id = ro.id AND x.tag IN ('learned','dismissed','blocked')) "
         "AND NOT EXISTS (SELECT 1 FROM tags y WHERE y.id = rc.id AND y.tag IN ('learned','dismissed'))").fetchone()[0]
 
@@ -756,17 +757,20 @@ def awaiting_count(conn, now: datetime | None = None) -> int:
     (no similarity pass, no row read); the same number ``learn pending`` reports."""
     now = now or datetime.now(timezone.utc)
     try:
-        total = conn.execute("SELECT COUNT(*) FROM tags WHERE tag = 'correction'").fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM tags WHERE tag = 'correction' "
+                             "AND id >= 'I' AND id < 'J'").fetchone()[0]
         if not total:
             return 0
         total -= conn.execute(
             "SELECT COUNT(DISTINCT a.id) FROM tags a JOIN tags b ON b.id = a.id AND "
-            "b.tag IN ('learned','dismissed','blocked') WHERE a.tag = 'correction'").fetchone()[0]
+            "b.tag IN ('learned','dismissed','blocked') WHERE a.tag = 'correction' "
+            "AND a.id >= 'I' AND a.id < 'J'").fetchone()[0]
         total -= _folded_open(conn)
         if total and meta_applied_week(conn, now) >= META_PER_WEEK:
             meta = [r[0] for r in conn.execute("SELECT id FROM tags WHERE tag = 'meta-learning'")]
             total -= sum(1 for rid in meta if conn.execute(
-                f"SELECT 1 FROM tags c WHERE c.id = ? AND c.tag = 'correction' AND {_OPEN}", (rid,)).fetchone())
+                f"SELECT 1 FROM tags c WHERE c.id = ? AND c.id >= 'I' AND c.id < 'J' AND c.tag = 'correction' "
+                f"AND {_OPEN}", (rid,)).fetchone())
         return max(0, total)
     except Exception:
         return 0
@@ -804,7 +808,8 @@ def awaiting_activation(ss: list[Scope] | None = None, conn=None) -> list[dict]:
 
 def _unlearned_ids(conn, offset: int, n: int) -> list[str]:
     return [r[0] for r in conn.execute(
-        f"SELECT c.id FROM tags c JOIN mri m ON m.id = c.id WHERE c.tag = 'correction' AND {_LISTED} "
+        f"SELECT c.id FROM tags c JOIN mri m ON m.id = c.id WHERE c.tag = 'correction' "
+        f"AND c.id >= 'I' AND c.id < 'J' AND {_LISTED} "
         "ORDER BY m.created, m.rowid LIMIT ? OFFSET ?", (n, offset))]
 
 
@@ -1745,6 +1750,44 @@ def dismiss(cwd, issue_id: str, wiki: str | None = None) -> dict:
     raise CommandError(f"no issue {issue_id!r} in scope")
 
 
+def convert(cwd=None, wiki: str | None = None, *, dry_run: bool = False) -> dict:
+    """Move the memory and rule rows that carry the reserved ``correction`` tag into issue rows (the one
+    kind ``learn pending`` reads), once: ``{"wiki": {label: {"converted": {old: new}, "untagged": [...],
+    "skipped": [...]}}}``. A row that is itself a principle only loses the tag, and a baseline (stage 0)
+    row is left alone for the operator. A second run finds nothing. ``dry_run`` reports and writes nothing
+    (``converted`` maps each old id to ``None``)."""
+    out: dict = {}
+    for s in (x for x in scopes(cwd) if wiki in (None, x.label)):
+        res = {"converted": {}, "untagged": [], "skipped": []}
+        conn = s.conn()
+        try:
+            ids = [r[0] for r in conn.execute(
+                "SELECT c.id FROM tags c JOIN mri m ON m.id = c.id WHERE c.tag = 'correction' "
+                "AND m.kind IN ('M', 'R') ORDER BY m.created, m.rowid")]
+            for rid in ids:
+                tg = _tags(conn, rid)
+                if f"{db.STAGE_PREFIX}0" in tg:
+                    res["skipped"].append(rid)
+                elif "principle" in tg:
+                    res["untagged"].append(rid)
+                    if not dry_run:
+                        db.retag(conn, rid, drop=["correction"])
+                else:
+                    res["converted"][rid] = None if dry_run else db.convert_row(
+                        conn, rid, "I", source="correction:converted")
+        finally:
+            conn.close()
+        if not dry_run and res["converted"]:
+            try:
+                with LearnIndex(s.root, timeout=5.0) as ix:
+                    for old in res["converted"]:
+                        ix.drop(old)
+            except Exception:
+                pass
+        out[s.label] = res
+    return {"wiki": out}
+
+
 # --- 3. session start -----------------------------------------------------------------------------------
 
 def principle_candidates(conn, label: str, root) -> list[dict]:
@@ -1892,6 +1935,11 @@ def run_learn(argv: list[str]) -> int:
     sp.add_argument("src")
     sp.add_argument("--into", action="append", default=[], metavar="TEXT")
     sp.add_argument("--wiki", choices=["repo", "global"], default=None)
+    cv = add("convert", help="move memory and rule rows tagged correction into issue rows (once; "
+                             "the operator's CLI only)")
+    cv.add_argument("--wiki", choices=["repo", "global"], default=None)
+    cv.add_argument("--dry-run", action="store_true", help="report what would change and write nothing")
+    cv.add_argument("--json", action="store_true")
     add("reindex", help="catch the derived similarity index up")
     im = add("import", help="operator: curate a wiki's principles, mistakes and memories from a JSON file, "
                             "in one transaction (the local CLI only)")
@@ -1972,6 +2020,17 @@ def run_learn(argv: list[str]) -> int:
     if args.cmd == "merge":
         res = merge(args.cwd, args.src, args.dst, args.wiki)
         print(f"{res['merged']} merged into {res['into']} [{res['wiki']}]")
+        return 0
+    if args.cmd == "convert":
+        res = convert(args.cwd, args.wiki, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(res, sort_keys=True))
+        for label, r in ([] if args.json else res["wiki"].items()):
+            pairs = ", ".join(f"{o}->{n}" if n else o for o, n in r["converted"].items())
+            print(f"[{label}] {'would convert' if args.dry_run else 'converted'} {len(r['converted'])}"
+                  + (f" ({pairs})" if pairs else "")
+                  + (f"; tag dropped from principle {', '.join(r['untagged'])}" if r["untagged"] else "")
+                  + (f"; left alone (baseline) {', '.join(r['skipped'])}" if r["skipped"] else ""))
         return 0
     if args.cmd == "reindex":
         print(f"indexed {reindex(args.cwd)} wiki(s)")
