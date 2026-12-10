@@ -111,15 +111,20 @@ export interface GateIn {
   privileged: boolean;
   /** The record's kind: a note's `stage:0` is an access marker, not the baseline, and is never gated here. */
   kind?: Kind;
+  /** An agent device (baseline reach) writes a rule: its `stage:0` is stored as written (the personal-data gate and the
+   *  baseline budget still apply to it, and `budgetProblem` is the caller's). Never true for a sync put. */
+  agent?: boolean;
 }
 export type GateOut = { tags: string[]; notice?: string } | { error: string };
 
-/** The stage-0 rule: refuse any change of a stored stage:0 record, and keep a new or retagged `stage:0` out of the baseline. */
+/** The stage-0 rule: refuse any change of a stored stage:0 record, and keep a new or retagged `stage:0` out of the baseline
+ *  (except a rule written by an agent device, which is the operator's own agent: T123). */
 export function gateStage(g: GateIn): GateOut {
   if (g.kind === "N") return { tags: [...g.next] };
   if (g.privileged) return { tags: [...g.next] };
   if (g.stored && hasBaseline(g.stored)) return { error: BASELINE_EDIT_REFUSAL };
   if (!hasBaseline(g.next)) return { tags: [...g.next] };
+  if (g.agent && g.kind === "R") return { tags: [...g.next] };
   const tags = normTags([...g.next.filter((t) => t !== BASELINE_TAG), PROPOSED_TAG]);
   return { tags, notice: "stage:0 is the operator's: stored as stage-proposed:0 for review (the operator sets stage 0 with `shapa stage set`)" };
 }

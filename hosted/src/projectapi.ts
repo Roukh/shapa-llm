@@ -11,7 +11,7 @@ import { appendItem, isSection, parseSections, PROJECT_TEMPLATE, SECTIONS, type 
 import { Invalid, LIMITS, PROJECT_PREFIX, buildData, cleanProject, cmp, nowIso, normLinks, projectOf, type Link, type Normalized } from "./records.js";
 import { projectKeys, tagBuckets, taggedIds } from "./relations.js";
 import { Repo, stampAfter, toNormalized, type Brief, type Stored } from "./repo.js";
-import { baselineWrites } from "./reach.js";
+import { baselineEdits } from "./reach.js";
 import { headOf, splitSkill } from "./skills.js";
 import { stageOf } from "./tags.js";
 
@@ -83,7 +83,7 @@ export function backlinkProject(repo: Repo, wiki: string, doc: Stored, device: s
   for (const id of ids) {
     const rec = repo.raw.get(wiki, id);
     if (!rec || rec.deleted || rec.links.some(([dst, rel]) => dst === doc.id && rel === "about")) continue;
-    if (repo.baseline && !baselineWrites(rec.kind, rec.tags)) continue;
+    if (repo.baseline && !baselineEdits(rec.kind, rec.tags)) continue;
     const next: Normalized = { ...toNormalized(rec), links: normLinks([...rec.links, [doc.id, "about"]]), updated: stampAfter(rec.updated) };
     repo.raw.save(wiki, next, device, rec);
     n += 1;

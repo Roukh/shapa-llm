@@ -957,13 +957,15 @@ def _stage_budget_check(conn: sqlite3.Connection, record_id: str | None, size: i
 
 
 def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: str, privileged: bool,
-                size: int | None = None, have=None) -> tuple[list[str], list[str]]:
+                size: int | None = None, have=None, agent_stage0: bool = False) -> tuple[list[str], list[str]]:
     """Validate *new* tags for record *target* (``None`` when it is not stored yet) and return
     ``(tags to insert, tags to delete)``. Raises :class:`LedgerError`; call inside a write.
 
     The stage rules (contract section 1): ``stage:0`` is the operator's, so from a writer that
     is not *privileged* (the local CLI is; an agent tool, a hook, a sync is not) it is stored as
-    ``stage-proposed:0`` instead, and no tag changes at all on a record that already holds it."""
+    ``stage-proposed:0`` instead, and no tag changes at all on a record that already holds it.
+    The one exception is *agent_stage0*: the local MCP ``save`` of a RULE (the operator's own agent,
+    T123) keeps ``stage:0`` as written, inside the baseline's character budget."""
     raw = [" ".join(str(x).split()) for x in new if str(x).strip()]
     check_project_tags(raw)                                   # on the tag as sent, before the cut
     check_repo_tags(raw)
@@ -990,7 +992,9 @@ def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: st
         if f"{STAGE_PREFIX}0" in have and (insert or drop):
             raise LedgerError(f"{target} is baseline (stage 0): its text and tags change only from "
                               "the local CLI")
-        if f"{STAGE_PREFIX}0" in insert:
+        if f"{STAGE_PREFIX}0" in insert and agent_stage0 and letter == "R":
+            _stage_budget_check(conn, target, size)
+        elif f"{STAGE_PREFIX}0" in insert:
             insert = [STAGE_PROPOSED if t == f"{STAGE_PREFIX}0" else t for t in insert]
             if STAGE_PROPOSED in have:
                 insert.remove(STAGE_PROPOSED)
@@ -1100,11 +1104,12 @@ def _identical_text_tags(conn: sqlite3.Connection, record_id: str, tags, privile
 def add_row(conn: sqlite3.Connection, kind: str, summary: str, body: str = "", *,
             tags=(), about=(), alias: str | None = None, source: str = "",
             session: str = "", now: datetime | None = None,
-            privileged: bool = False) -> tuple[str, bool]:
+            privileged: bool = False, agent_stage0: bool = False) -> tuple[str, bool]:
     """Write one M/R/I row. Returns ``(id, created)``: identical text already
     stored returns that row's id with ``created`` false (its tags and
     *about* links are still added). *privileged* is the local CLI: only it may
-    store ``stage:0`` (anything else gets ``stage-proposed:0``)."""
+    store ``stage:0`` (anything else gets ``stage-proposed:0``), except that a
+    new RULE written with *agent_stage0* (the local MCP ``save``) keeps it, inside the budget."""
     kind = kind.upper()
     if kind not in MRI_KINDS:
         raise LedgerError(f"row kind must be one of {MRI_KINDS}, got {kind!r}")
@@ -1129,7 +1134,7 @@ def add_row(conn: sqlite3.Connection, kind: str, summary: str, body: str = "", *
             if alias and conn.execute("SELECT 1 FROM mri WHERE alias = ?", (alias,)).fetchone():
                 raise LedgerError(f"alias {alias!r} already names a row")
             insert, drop = _guard_tags(conn, None, tags, letter=kind, privileged=privileged,
-                                       size=len(summary))
+                                       size=len(summary), agent_stage0=agent_stage0)
             row_id, created = _next_id(conn, kind), True
             conn.execute("INSERT INTO mri(id, kind, alias, summary, body, source, session, hash, "
                          "created, updated) VALUES (?,?,?,?,?,?,?,?,?,?)",

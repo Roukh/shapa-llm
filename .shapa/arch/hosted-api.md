@@ -53,7 +53,7 @@ Ledger rules mirror `db.py`: a job's parent is a feature, a task's a job; no chi
 
 ## MCP (`/mcp`, streamable HTTP)
 
-Server `instructions`: "Call `session_start` first and follow what it returns over your own defaults", then `search` (with tags), `get`, `related`, `save`, `tasks`, `project_add`. One delete tool, `delete {wiki, id}`: it removes only a record this device wrote last (`device` equals the caller), needs no delete scope (a baseline device never deletes) and refuses the focus, a skill version, a repo node and stage 0; deleting any record stays REST `DELETE` behind the `delete` scope.
+Server `instructions`: "Call `session_start` first and follow what it returns over your own defaults", then `search` (with tags), `get`, `related`, `save`, `tasks`, `project_add`. One delete tool, `delete {wiki, id, survivor}`: needs the write scope only. An agent (baseline) device names a `survivor` (a live record of the same wiki that is not the record) and deletes any record it can read except the focus, a skill version, a repo node, a feature or job, the printed notes and a stage-0 record that is not a note; the tombstone logs who, when and the survivor ([[hosted-reach]]). Any other device removes only a record it wrote last (`device` equals the caller), the survivor optional. REST `DELETE ...?survivor=ID` removes any record behind the `delete` scope (an agent device names the survivor there too). Every tool takes its fields at the top level: `update`, `save` and `delete` answer an unknown or nested field with an error naming the right ones, `update` with no field with "nothing to update", and an `update` that changes nothing with "No change".
 
 | Tool | Args | Does |
 |---|---|---|

@@ -2,18 +2,21 @@
 // READ is not decided here: it is the Repo's view (repo.ts `view`, tags.ts `baseVisible`), the one
 // place every read goes through. Here are the write limits (hosted-reach.md, "Reach"):
 //
-//   writes   ideas and decisions, notes, documents, tasks, project files and items, task claim,
-//            release and close, and edits of the notes, documents, tasks, ideas and decisions it can read;
-//   never    a rule, memory, issue or skill version (any stage), sync, the focus, a feature or job, a
-//            delete, the two notes printed into every session text, a hidden or stage-0 record.
+//   writes   rules (stage 0 included, inside the baseline budget), ideas and decisions, notes, documents,
+//            tasks, project files and items, task claim, release and close, edits of the notes, documents,
+//            tasks, ideas, decisions and issue rows it can read, a new ACTIVE version of a skill it can read
+//            (never a mirrored one), the removal of a note's stage:0 marker, and deletes that name a survivor;
+//   never    a memory (other than an idea or a decision), a new issue, sync, the focus, a feature or job,
+//            the two notes printed into every session text, a hidden record, an edit of a stored stage-0
+//            record, the delete of the focus, a skill version, a repo node or a stage-0 record.
 
 import type { Device } from "./devices.js";
 import { ApiError } from "./errors.js";
 import { LIMITS, NODE_TAG, PROJECT_PREFIX, SERIAL_PREFIX, isNodeAlias, normTags, type Kind } from "./records.js";
 import type { Stored } from "./repo.js";
-import { BASELINE_TAG, DECISION_TAG, IDEA_TAG, hasBaseline, isResearchNote, isStagedKind, isSystemTag } from "./tags.js";
+import { BASELINE_TAG, DECISION_TAG, IDEA_TAG, bucketOf, hasBaseline, isResearchNote, isSystemTag } from "./tags.js";
 
-export const BASELINE_REFUSAL = "this device writes notes, tasks, ideas, decisions and files";
+export const BASELINE_REFUSAL = "this device writes rules, notes, tasks, ideas, decisions and files";
 
 export const isBaseline = (d: Device): boolean => d.reach === "baseline";
 
@@ -36,25 +39,31 @@ export function printedName(name: unknown): boolean {
 export const mayWritePrinted = (d: Device): boolean => d.source === "token" && d.reach === "full" && d.scopes.includes("delete");
 
 /** A baseline device may create only these (REST type names). */
-const CREATE_OK = new Set(["idea", "decision", "note", "document", "task", "human_task", "agent_task"]);
+const CREATE_OK = new Set(["idea", "decision", "rule", "note", "document", "task", "human_task", "agent_task"]);
 
 export function baselineMayCreate(d: Device, type: string): void {
   if (isBaseline(d) && !CREATE_OK.has(type)) throw new ApiError("forbidden", BASELINE_REFUSAL);
 }
 
 /** Whether a baseline device may write a record of this kind with these tags (the tags after the write): not a
- *  feature, job, rule, issue or skill version, a memory only as an idea or a decision, nothing staged, nothing that
- *  names a skill (a `skill:` tag would file a lesson into a skill it may not even read), never the focus. */
+ *  feature or job, not a memory other than an idea or a decision, not a skill version (an edit of one is
+ *  `agentEditSkill`'s, never a plain write), nothing that names a skill (a `skill:` tag would file a lesson into a
+ *  skill it may not even read), never the focus. A rule may carry `stage:0` (stored as written, inside the
+ *  baseline budget) and a note the access marker `stage:0`; no other stage tag. An issue row is edited, never
+ *  created (`baselineMayCreate`). */
 export function baselineWrites(kind: Kind, tags: readonly string[]): boolean {
   if (kind === "F" || kind === "J") return false;
-  // A memory is writable only as an idea or a decision (the only memories it reads back).
-  if (isStagedKind(kind, tags) && !(kind === "M" && (tags.includes(IDEA_TAG) || tags.includes(DECISION_TAG)))) return false;
-  // A note may carry the access marker `stage:0` (and no other stage tag): it is how a baseline device reads its own notes.
+  const b = bucketOf(kind, tags);
+  if (b === "M" || b === "S") return false; // an idea or a decision is bucket E or C
   const staged = (t: string) => t.startsWith("stage:") || t.startsWith("stage-proposed:");
-  if (tags.some((t) => (staged(t) && !(kind === "N" && t === BASELINE_TAG)) || t === "skill" || t.startsWith("skill:"))) return false;
+  if (tags.some((t) => (staged(t) && !((kind === "N" || kind === "R") && t === BASELINE_TAG)) || t === "skill" || t.startsWith("skill:"))) return false;
   if (kind === "D" && (tags.includes("focus") || tags.includes(NODE_TAG))) return false;
   return true;
 }
+
+/** Whether a baseline device may EDIT a stored record: what it may write, minus a stage-0 record that is not a note
+ *  (the operator's baseline changes only from the operator's own device). */
+export const baselineEdits = (kind: Kind, tags: readonly string[]): boolean => baselineWrites(kind, tags) && !(kind !== "N" && hasBaseline(tags));
 
 /** Refuse the write of a record by a baseline device when it is not one it may write (`baselineWrites`). A hidden
  *  record never gets here: the view answers 404 first. */
@@ -82,23 +91,23 @@ const BASELINE_ENGINE_TAGS: ReadonlySet<string> = new Set([IDEA_TAG, DECISION_TA
  *  operator's `serves:` tag on a task is not an add); `held` is the record's tags before the write, [] for a create. */
 export function baselineKeepsEngineTags(d: Device, held: readonly string[], next: readonly string[], kind?: Kind): void {
   if (!isBaseline(d)) return;
-  const bad = next.find((t) => !held.includes(t) && isSystemTag(t) && !BASELINE_ENGINE_TAGS.has(t) && !t.startsWith(PROJECT_PREFIX) && !(kind === "N" && t === BASELINE_TAG));
+  const bad = next.find((t) => !held.includes(t) && isSystemTag(t) && !BASELINE_ENGINE_TAGS.has(t) && !t.startsWith(PROJECT_PREFIX) && !((kind === "N" || kind === "R") && t === BASELINE_TAG));
   if (bad !== undefined) throw new ApiError("forbidden", `this device does not set engine tags (${JSON.stringify(bad.slice(0, 40))}): only idea, decision, the task owner and one project`);
+  // An issue row is the learning loop's record: its counters and states (`soft`, `learned`, `repeat-of:` ...) are the
+  // engine's, so an edit may not drop one either (a dropped `soft` would count a throwaway remark as a correction).
+  if (kind === "I") {
+    const gone = held.find((t) => !next.includes(t) && isSystemTag(t) && !t.startsWith(PROJECT_PREFIX));
+    if (gone !== undefined) throw new ApiError("forbidden", `this device does not drop engine tags from an issue (${JSON.stringify(gone.slice(0, 40))})`);
+  }
 }
 
 /** The access marker of a note: a baseline device reads only notes that carry `stage:0`. It is put on every note a baseline
- *  device creates (so it can read its own back) and it never takes the marker off a note. A note under `research/` never
+ *  device creates (so it can read its own back); it may take the marker off a note it reads, which hides that note from
+ *  baseline devices (research notes never load at stage 0). A note under `research/` never
  *  gets it (a baseline device does not read research): `path` is the new note's id. */
 export function withAccessMarker(d: Device, kind: Kind, tags: string[], path?: string): string[] {
   if (!isBaseline(d) || kind !== "N" || tags.includes(BASELINE_TAG) || isResearchNote(kind, String(path ?? ""))) return tags;
   return normTags([...tags.slice(0, LIMITS.tags - 1), BASELINE_TAG]);
-}
-
-export function baselineKeepsAccess(d: Device, kind: Kind, held: readonly string[], next: readonly string[], id = ""): void {
-  if (isResearchNote(kind, id)) return; // a research note carries no marker to keep (Repo.save strips any)
-  if (isBaseline(d) && kind === "N" && hasBaseline(held) && !hasBaseline(next)) {
-    throw new ApiError("forbidden", "a note this device reads keeps its stage:0 marker: this device does not remove it");
-  }
 }
 
 /** A record that is, or is named as, a printed note is written only by a device token with the delete scope. */

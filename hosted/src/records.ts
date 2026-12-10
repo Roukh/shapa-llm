@@ -448,7 +448,7 @@ export const CreateBody = z.object({
   merge: z.boolean().optional().describe("Document only: append to the project's existing document as a section instead of refusing (409)."),
 }).openapi("CreateRecord");
 
-export const PatchBody = z.object({
+const patchFields = {
   summary: z.string().max(5000).optional(),
   title: z.string().max(5000).optional(),
   body: z.string().max(LIMITS.recordBytes).optional(),
@@ -458,8 +458,21 @@ export const PatchBody = z.object({
   git_ref: z.string().max(200).nullable().optional(),
   mime: z.string().max(100).optional(),
   base_rev: z.number().int().min(0).optional(),
-}).openapi("PatchRecord");
+};
+export const PatchBody = z.object(patchFields).openapi("PatchRecord");
 export type PatchIn = z.infer<typeof PatchBody>;
+/** The top-level fields an edit may carry (REST PATCH body; MCP `update` beside `wiki` and `id`), for the refusals that name them. */
+export const PATCH_FIELDS: readonly string[] = Object.keys(patchFields);
+export const PATCH_FIELD_NAMES = PATCH_FIELDS.join(", ");
+/** What a client may echo back from a record it read: the server owns each of them, so an edit ignores it (`verify` is machine-local and never stored). */
+const SERVER_OWNED_FIELDS: readonly string[] = ["id", "uid", "kind", "created", "updated", "rev", "device", "deleted", "verify"];
+
+/** The keys of a PATCH body that are no edit field and no server-owned echo: a field nested under `data`, a misspelling. The schema
+ *  drops unknown keys, so without this an edit with its fields one level too deep would change nothing and still answer 200. */
+export function strayPatchFields(raw: unknown): string[] {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return [];
+  return Object.keys(raw).filter((k) => !PATCH_FIELDS.includes(k) && !SERVER_OWNED_FIELDS.includes(k));
+}
 export type CreateIn = z.infer<typeof CreateBody>;
 
 export const CloseBody = z.object({

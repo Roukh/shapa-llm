@@ -246,13 +246,14 @@ export class ShapaStore extends DurableObject<Env> {
     return this.act(cred, (repo, d) => ledger.close(repo, d, wiki, ref, reason, gitRef));
   }
 
-  remove(cred: Cred, wiki: string, ref: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.deleteRecord(repo, d, wiki, ref));
+  remove(cred: Cred, wiki: string, ref: string, survivor?: string): Out<RecordWire> {
+    return this.act(cred, (repo, d) => ledger.deleteRecord(repo, d, wiki, ref, survivor));
   }
 
-  /** Delete a record this device wrote (the MCP `delete` tool): no delete scope needed, never another device's record. */
-  removeOwn(cred: Cred, wiki: string, ref: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.deleteOwn(repo, d, wiki, ref));
+  /** The MCP `delete` tool: no delete scope needed. An agent (baseline) device names a survivor and may delete what it can
+   *  read; a full device deletes only a record it wrote. */
+  removeOwn(cred: Cred, wiki: string, ref: string, survivor?: string): Out<RecordWire> {
+    return this.act(cred, (repo, d) => ledger.deleteOwn(repo, d, wiki, ref, survivor));
   }
 
   sync(cred: Cred, wiki: string, req: Parameters<typeof sync>[3]): Out<SyncResponseOut> {

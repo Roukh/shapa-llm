@@ -171,19 +171,26 @@ describe("note access: who sets stage:0", () => {
     expect((await create(base, w, note(`many-${k}.md`, { tags: many }))).body.tags).toContain("stage:0");
   });
 
-  it("never lets a baseline device remove stage:0 from a note, set another stage tag, or mark a hidden note", async () => {
+  it("lets a baseline device remove stage:0 from a note it reads (T123: the note then drops out of baseline views), never set another stage tag, or mark a hidden note", async () => {
     const { op, w, base } = await world();
     const k = freshKey();
     await create(base, w, note(`mine-${k}.md`, { tags: ["topic"] }));
-    for (const tags of [["topic"], [], ["x"]]) {
-      const r = await patch(base, w, `mine-${k}.md`, { tags });
-      expect(r.status, JSON.stringify(tags)).toBe(403);
-      expect((await tool(base, "update", { wiki: w, id: `mine-${k}.md`, tags })).isError).toBe(true);
-    }
-    expect((await read(base, w, `mine-${k}.md`)).body.tags).toEqual(["stage:0", "topic"]);
     expect((await patch(base, w, `mine-${k}.md`, { tags: ["stage:0", "other"] })).status).toBe(200);
+    // dropping the marker is allowed, over REST and over MCP; the note is then hidden from baseline devices and still the operator's
+    const gone = await patch(base, w, `mine-${k}.md`, { tags: ["other"] });
+    expect(gone.status).toBe(200);
+    expect(gone.body.tags).toEqual(["other"]);
+    expect((await read(base, w, `mine-${k}.md`)).status).toBe(404);
+    expect((await read(op, w, `mine-${k}.md`)).body.tags).toEqual(["other"]);
+    await create(base, w, note(`via-mcp-${k}.md`, { tags: ["topic"] }));
+    expect((await tool(base, "update", { wiki: w, id: `via-mcp-${k}.md`, tags: ["topic"] })).isError).toBe(false);
+    expect((await read(base, w, `via-mcp-${k}.md`)).status).toBe(404);
+    // the marker comes back only from a full device; a baseline device cannot put it on a note it can no longer read
+    expect((await patch(base, w, `mine-${k}.md`, { tags: ["stage:0"] })).status).toBe(404);
+    expect((await patch(op, w, `mine-${k}.md`, { tags: ["stage:0"] })).status).toBe(200);
+    await create(base, w, note(`other-mine-${k}.md`, { tags: ["topic"] }));
     for (const tags of [["stage:0", "stage:1"], ["stage:0", "stage-proposed:0"], ["stage:1"], ["stage-proposed:0"]]) {
-      expect([400, 403], JSON.stringify(tags)).toContain((await patch(base, w, `mine-${k}.md`, { tags })).status);
+      expect([400, 403], JSON.stringify(tags)).toContain((await patch(base, w, `other-mine-${k}.md`, { tags })).status);
       expect([400, 403]).toContain((await create(base, w, note(`other-${k}.md`, { tags }))).status);
     }
     // a hidden note is out of its reach: it cannot mark it, edit it or tell it from a missing one

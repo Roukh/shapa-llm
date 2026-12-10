@@ -1445,7 +1445,8 @@ def retire(ss: list[Scope], target: Scope, conn, olds: list[db.Row], new_id: str
 
 
 def write_rule(root, label: str, summary: str, body: str, tags, *, alias: str | None = None, supersedes=(),
-               distinct_from=(), privileged: bool = False, now: datetime | None = None, embedder="auto") -> dict:
+               distinct_from=(), privileged: bool = False, agent_stage0: bool = False,
+               now: datetime | None = None, embedder="auto") -> dict:
     """Write one rule row through ``save`` (the CLI, the MCP tool). One rule per object is checked by the
     caller; here: a rule this near an existing one (a share of its words, or a near vector) is refused with
     the candidates unless the write names what it ``supersedes`` (deleted once this one is written, its text
@@ -1485,7 +1486,7 @@ def write_rule(root, label: str, summary: str, body: str, tags, *, alias: str | 
         lines = supersede_lines(olds)
         full = _join_body([body] if body else [], lines)
         rid, created = db.add_row(conn, "R", summary, full, tags=list(tags or []), alias=alias or None,
-                                  source="save", privileged=privileged, now=now)
+                                  source="save", privileged=privileged, agent_stage0=agent_stage0, now=now)
         gone = retire([target], target, conn, olds, rid)
         _post_write(target, rid, now, local=False)
         return {"id": rid, "created": created, "superseded": gone}

@@ -303,7 +303,7 @@ def tool_save(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
                                  alias=str(args.get("id") or "").strip(),
                                  project=str(args.get("project") or "").strip() or None,
                                  merge=bool(args.get("merge")), supersedes=supersedes, distinct_from=distinct,
-                                 repo=str(args.get("repo") or "").strip() or None)
+                                 repo=str(args.get("repo") or "").strip() or None, agent=True)
     if note_type in DB_ONLY_TYPES:
         return {"error": f"type {note_type!r} needs a format-4 wiki (a shapa.db) - "
                          f"run `shapa upgrade {root}` first"}
@@ -974,8 +974,10 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "memory",
                     "description": "idea and decision are memories tagged so; human_task (the operator "
                                    "must do it) and agent_task are tasks, standalone in the global "
-                                   "wiki. stage:0 in `tags` is stored as stage-proposed:0 (the "
-                                   "operator accepts it).",
+                                   "wiki. stage:0 in `tags` on a rule puts it in the baseline (the "
+                                   "global wiki's 6,000-character budget, the personal-data gate "
+                                   "applies); on any other type it is stored as stage-proposed:0 "
+                                   "(the operator accepts it).",
                 },
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "id": {

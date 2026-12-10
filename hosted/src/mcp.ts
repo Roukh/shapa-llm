@@ -9,7 +9,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { store } from "./auth.js";
 import { ApiError, unwrap } from "./errors.js";
-import { LIMITS, type RecordWire } from "./records.js";
+import { LIMITS, PATCH_FIELDS, PATCH_FIELD_NAMES, type PatchIn, type RecordWire } from "./records.js";
 import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
 import type { Cred } from "./store.js";
 
@@ -33,6 +33,19 @@ async function guarded(fn: () => Promise<ToolResult>): Promise<ToolResult> {
     throw e;
   }
 }
+
+/** The arguments of a call that are not among the tool's fields. A schema that only drops them would let a call with its
+ *  fields nested one level too deep (`data: {...}`) change nothing and still report success. */
+const strayFields = (args: Record<string, unknown>, known: readonly string[]): string[] | null => {
+  const out = Object.keys(args).filter((k) => !known.includes(k));
+  return out.length ? out : null;
+};
+const misplaced = (tool: string, stray: string[], expected: string): ToolResult => ({
+  isError: true,
+  content: [{ type: "text", text: `invalid: ${tool} has no field ${stray.map((k) => JSON.stringify(k.slice(0, 40))).join(", ")}. Put every field at the top level (nothing nested under "data"); this tool takes: ${expected}.` }],
+});
+
+const SAVE_FIELDS = ["summary", "title", "body", "tags", "alias", "path", "project", "merge"] as const;
 
 const READ = { readOnlyHint: true, openWorldHint: false } as const;
 const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
@@ -208,7 +221,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     {
       title: "Save a memory, rule, issue, idea, decision, task, document or note",
       description:
-        "Create a record. memory: something the operator said that matters or a strategy shift. rule: a standing rule. issue: a mistake the operator corrected. decision: a decision the operator made, with its reason. idea: a thought worth keeping. human_task: something the operator must do. agent_task: something an agent can do. document: longer text (give title and body). note: a file (give path and body). `project` links a task, idea, decision or document to a project. Identical text returns the existing record. A stage:0 tag is the operator's: it is stored as stage-proposed:0.",
+        "Create a record. memory: something the operator said that matters or a strategy shift. rule: a standing rule (ONE imperative sentence). issue: a mistake the operator corrected. decision: a decision the operator made, with its reason. idea: a thought worth keeping. human_task: something the operator must do. agent_task: something an agent can do. document: longer text (give title and body). note: a file (give path and body). `project` links a task, idea, decision or document to a project. Identical text returns the existing record. Every field is a top-level argument (nothing nested under `data`). A stage:0 tag on a rule from an agent device (an OAuth connection) puts it in the baseline, inside its 6,000-character budget; on any other record or device it is stored as stage-proposed:0.",
       inputSchema: z.object({
         wiki: wikiKey,
         type: z.enum(["memory", "idea", "decision", "human_task", "agent_task", "rule", "issue", "document", "note"]),
@@ -220,11 +233,13 @@ export function buildServer(env: Env, cred: Cred): McpServer {
         path: z.string().max(200).optional().describe("Note path, e.g. research/topic.md (note only)."),
         project: z.string().max(80).optional().describe("The project key. A document is the project's file (default: the wiki's own project; a project keeps ONE document); a task, idea, decision, rule or memory is linked to the project."),
         merge: z.boolean().optional().describe("document only: append to the project's existing document as a section instead of refusing."),
-      }),
+      }).passthrough(),
       annotations: { ...WRITE, idempotentHint: true },
     },
     ({ wiki, type, ...rest }) =>
       guarded(async () => {
+        const stray = strayFields(rest, SAVE_FIELDS);
+        if (stray) return misplaced("save", stray, `wiki, type, ${SAVE_FIELDS.join(", ")}`);
         const { record, created, notice, warnings } = await unwrap(s.create(cred, wiki, { type, ...rest }));
         const note = (notice ? ` (${notice})` : "") + (warnings?.length ? ` Warning: ${warnings.join(" ")}` : "");
         if (!created && type === "document") return text(`Merged into ${record.id} in ${wiki} as a section.${note}`);
@@ -237,7 +252,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     {
       title: "Update a record",
       description:
-        "Edit a record in place: summary (rows) or title (documents, ledger items), body, tags (replaces the list). Pass base_rev from `get` to refuse the edit if someone changed it meanwhile.",
+        "Edit a record in place: summary (rows) or title (documents, ledger items), body, tags (replaces the list), alias, parent, git_ref, mime. Every field is a top-level argument beside `wiki` and `id` (nothing nested under `data`); a field this tool does not take, or none at all, is an error, never a silent success. Pass base_rev from `get` to refuse the edit if someone changed it meanwhile. On a skill, `body` writes a new active version (the old one becomes previous); a mirrored skill is edited in its SKILL.md file instead.",
       inputSchema: z.object({
         wiki: wikiKey,
         id: z.string().min(1).max(120),
@@ -245,13 +260,20 @@ export function buildServer(env: Env, cred: Cred): McpServer {
         title: z.string().max(5000).optional(),
         body: z.string().max(LIMITS.recordBytes).optional(),
         tags,
+        alias: z.string().max(200).nullable().optional(),
+        parent: z.string().max(120).nullable().optional(),
+        git_ref: z.string().max(200).nullable().optional(),
+        mime: z.string().max(100).optional(),
         base_rev: z.number().int().min(0).optional(),
-      }),
+      }).passthrough(),
       annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
     },
     ({ wiki, id, ...patch }) =>
       guarded(async () => {
-        const { record: r, notice, warnings }: { record: RecordWire; notice?: string; warnings?: string[] } = await unwrap(s.patch(cred, wiki, id, patch));
+        const stray = strayFields(patch, PATCH_FIELDS);
+        if (stray) return misplaced("update", stray, `wiki, id and ${PATCH_FIELD_NAMES}`);
+        const { record: r, notice, warnings, unchanged }: { record: RecordWire; notice?: string; warnings?: string[]; unchanged?: true } = await unwrap(s.patch(cred, wiki, id, patch as PatchIn));
+        if (unchanged) return text(`No change: ${r.id} in ${wiki} already holds that (rev ${r.rev}).`);
         return text(`Updated ${r.id} in ${wiki} (rev ${r.rev}).${notice ? ` (${notice})` : ""}${warnings?.length ? ` Warning: ${warnings.join(" ")}` : ""}`);
       }),
   );
@@ -259,16 +281,18 @@ export function buildServer(env: Env, cred: Cred): McpServer {
   server.registerTool(
     "delete",
     {
-      title: "Delete a record you saved",
+      title: "Delete a record",
       description:
-        "Delete a record this device wrote (an id or alias): a note, memory, task, document or any other record you saved. Only your own: a record another device or the operator wrote or last edited is refused, and so are the focus, skills, repo nodes and stage 0. The delete syncs to every device.",
-      inputSchema: z.object({ wiki: wikiKey, id: z.string().min(1).max(120) }),
+        "Delete a record (an id or alias) and name the `survivor`: the id of a live record in the SAME wiki that stays (the one this is a duplicate of, or that replaces it); it cannot be the record itself. An agent device (an OAuth connection) deletes any record it can read, and the tombstone logs who deleted it, when, and the survivor. Refused: the focus, skills, repo nodes, features, jobs, the printed notes and stage-0 records. Any other device deletes only a record it wrote (the survivor is then optional). The delete syncs to every device.",
+      inputSchema: z.object({ wiki: wikiKey, id: z.string().min(1).max(120), survivor: z.string().min(1).max(120).optional().describe("Required from an agent device: the id of a live record of the same wiki that stays.") }).passthrough(),
       annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
     },
-    ({ wiki, id }) =>
+    ({ wiki, id, survivor, ...stray }) =>
       guarded(async () => {
-        const r = await unwrap(s.removeOwn(cred, wiki, id));
-        return text(`Deleted ${r.id} in ${wiki}.`);
+        const extra = strayFields(stray, []);
+        if (extra) return misplaced("delete", extra, "wiki, id and survivor");
+        const r = await unwrap(s.removeOwn(cred, wiki, id, survivor));
+        return text(`Deleted ${r.id} in ${wiki}${(r.data as Record<string, unknown>)["survivor"] ? ` (survivor ${String((r.data as Record<string, unknown>)["survivor"])}, logged on the tombstone)` : ""}.`);
       }),
   );
 
@@ -340,6 +364,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
             git_ref: z.string().max(200).nullable().optional(),
             reason: z.enum(["agent", "operator"]).optional(),
           })
+          .passthrough()
           .optional(),
       }),
       annotations: { ...WRITE, idempotentHint: false },
@@ -353,8 +378,11 @@ export function buildServer(env: Env, cred: Cred): McpServer {
           return text(r.closed.length ? `Closed ${r.closed.join(", ")}.` : `${r.record.id} was already closed.`);
         }
         const { reason: _reason, ...edit } = fields ?? {};
-        const r = (await unwrap(s.patch(cred, wiki, id, edit))).record;
-        return text(`Edited ${r.id} (rev ${r.rev}).`);
+        const stray = strayFields(edit, ["title", "body", "parent", "alias", "git_ref", "verify"]);
+        if (stray) return misplaced("ledger_set edit", stray, "fields.title, fields.body, fields.parent, fields.alias, fields.git_ref");
+        const done = await unwrap(s.patch(cred, wiki, id, edit as PatchIn));
+        if (done.unchanged) return text(`No change: ${done.record.id} already holds that (rev ${done.record.rev}).`);
+        return text(`Edited ${done.record.id} (rev ${done.record.rev}).`);
       }),
   );
 

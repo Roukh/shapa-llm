@@ -82,11 +82,12 @@ describe("research notes never carry the access marker", () => {
     // it cannot reach the note to edit it or set the marker there
     expect((await patch(base, w, id, { tags: ["stage:0"] })).status).toBe(404);
     expect((await stored(w, id))?.tags).toEqual([]);
-    // every non-research note: the marker is added automatically and never removed, as before
+    // every non-research note: the marker is added automatically; the device may take it off (T123), and the note leaves its view
     const a = await create(base, w, note(`arch/b-${k}.md`));
     expect(a.body.tags).toEqual(["stage:0"]);
-    expect((await patch(base, w, `arch/b-${k}.md`, { tags: [] })).status).toBe(403);
     expect((await read(base, w, `arch/b-${k}.md`)).status).toBe(200);
+    expect((await patch(base, w, `arch/b-${k}.md`, { tags: [] })).status).toBe(200);
+    expect((await read(base, w, `arch/b-${k}.md`)).status).toBe(404);
     const root = await create(base, w, note(`b-${k}.md`));
     expect(root.body.tags).toEqual(["stage:0"]);
     // the same through the baseline device's MCP save: a research note comes out unmarked, an arch note marked

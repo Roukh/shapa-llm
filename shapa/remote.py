@@ -393,8 +393,9 @@ def build_parser() -> argparse.ArgumentParser:
     dv.add_argument("--mint", default=None, metavar="NAME",
                     help="mint a device token and write it to --env-file as --env-var (never printed)")
     dv.add_argument("--reach", default="baseline", choices=REACHES,
-                    help="with --mint: baseline reads stage 0 and writes notes, tasks, ideas, "
-                         "decisions and files (default); full is a device like this machine")
+                    help="with --mint: baseline reads stage 0 and writes rules (stage 0 included), "
+                         "notes, tasks, ideas, decisions and files, edits issues and skills, and "
+                         "deletes with a survivor (default); full is a device like this machine")
     dv.add_argument("--wikis", default=None, metavar="KEYS",
                     help="with --mint: comma list of wiki keys the device may use (default: all)")
     dv.add_argument("--scopes", default="read,write", help="with --mint (default read,write)")

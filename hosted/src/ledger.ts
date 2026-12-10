@@ -10,19 +10,20 @@
 import { type Device, needScope, needWiki, randomHex } from "./devices.js";
 import { fail } from "./errors.js";
 import { onFeatureClosed } from "./focus.js";
-import { BASELINE_EDIT_REFUSAL, gateStage, kindProblem, tagProblem } from "./gates.js";
+import { BASELINE_EDIT_REFUSAL, budgetProblem, gateStage, kindProblem, tagProblem } from "./gates.js";
 import { checkAtomicRule } from "./atomic.js";
 import { piiGate } from "./piigate.js";
 import { isStage0 } from "./pii.js";
 import { backlinkProject, projectLinks } from "./projectapi.js";
 import { documentTags, gateNewDocument, gateProjectNote, mergedBody, projectHolder, refusal } from "./projects.js";
-import { baselineKeepsAccess, baselineKeepsEngineTags, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
+import { baselineKeepsEngineTags, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
 import {
-  CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, projectOf,
+  CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PATCH_FIELDS, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, projectOf,
   type CreateIn, type CreateType, type Data, type Kind, type Normalized, type PatchIn, type RecordWire,
 } from "./records.js";
 import { Repo, stampAfter, toNormalized, toWire, type Stored } from "./repo.js";
 import { lessonFromRow } from "./skills.js";
+import { agentEditSkill } from "./skilledit.js";
 import { OWNER_TAGS, RESEARCH_MARKER_NOTICE, hasBaseline, isResearchNote, projectKeyOf, withoutMarker } from "./tags.js";
 
 const TYPE_KIND: Record<CreateType, Kind> = {
@@ -141,7 +142,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   if (kind === "R") checkAtomicRule(text, body.body); // one rule per object (a sync put is never refused for it)
   if (body.parent !== undefined && !isLedger(kind)) fail("invalid", "only a job or task takes a parent");
   if (body.parent !== undefined && kind === "F") fail("invalid", "a feature has no parent");
-  const gated = gateStage({ stored: null, next: tags, privileged: false, kind });
+  const gated = gateStage({ stored: null, next: tags, privileged: false, kind, agent: isBaseline(d) });
   if ("error" in gated) fail("forbidden", gated.error);
   tags = withAccessMarker(d, kind, gated.tags, body.path);
   // A note under research/ never carries the access marker, whoever asks (dropped before the personal-data gate: it is no stage-0 write).
@@ -219,6 +220,12 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
     id, uid: kind === "N" ? "" : randomHex(16), kind, created: kind === "N" ? "" : ts, updated: existing ? stamp(existing.updated) : ts, deleted: false,
     alias, data: kind === "N" ? { ...data, alias: alias || null } : data, tags, links: key ? projectLinks(repo, wiki, [], key, "") : [],
   };
+  // A rule an agent device puts at stage 0 is stored there, inside the baseline's character budget (every other path
+  // that reaches stage 0 is budgeted too: a sync put, the operator's activation).
+  if (kind === "R" && hasBaseline(tags)) {
+    const over = budgetProblem(repo, wiki, n);
+    if (over) fail("invalid", over);
+  }
   const saved = repo.save(wiki, n, d.name, existing);
   // A lesson is filed into a skill only from the operator's own writers: never from a baseline device.
   if ((kind === "M" || kind === "R" || kind === "I") && !isBaseline(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
@@ -250,18 +257,25 @@ export interface Patched {
   record: RecordWire;
   notice?: string;
   warnings?: string[];
+  /** Set when the edit left the record as it was (no new revision): the front ends say so instead of "updated". */
+  unchanged?: true;
 }
 
 export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p: PatchIn): Patched {
   needScope(d, "write");
   wikiFor(repo, d, wiki);
+  // An edit that names no field changes nothing: never answered as a success.
+  if (!PATCH_FIELDS.some((f) => f !== "base_rev" && (p as Record<string, unknown>)[f] !== undefined)) {
+    fail("invalid", `nothing to update: send at least one of ${PATCH_FIELDS.filter((f) => f !== "base_rev").join(", ")} as a top-level field`);
+  }
   const rec = liveRecord(repo, wiki, ref);
   const k = rec.kind;
   const wikiKind = wikiKindOf(repo, wiki);
-  // What this device may touch at all: a baseline device edits notes, documents, tasks, ideas and
-  // decisions (never a printed note, the focus, or a record of a staged kind). Nobody but the
-  // operator's sync edits a stored stage:0 record.
+  // What this device may touch at all: a baseline device edits notes, documents, tasks, ideas, decisions, issue
+  // rows and rules it can read (never a printed note, the focus, a repo node, or a stored stage-0 record that is
+  // not a note), and a skill only as a new active version (`agentEditSkill`).
   guardPrinted(d, wiki, storedNames(rec));
+  if (isBaseline(d) && k === "D" && rec.tags.includes(SKILL_TAG)) return agentEditSkill(repo, d, wiki, rec, p);
   baselineMayWrite(d, k, rec.tags);
   if (hasBaseline(rec.tags) && k !== "N") fail("forbidden", BASELINE_EDIT_REFUSAL); // a note's stage:0 is access, not the baseline
   if (p.base_rev !== undefined && p.base_rev !== rec.rev) {
@@ -283,7 +297,6 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
     baselineKeepsRank(d, rec.tags, nextTags);
     baselineKeepsEngineTags(d, rec.tags, nextTags, k);
     guardSerial(d, rec.tags, nextTags, false);
-    baselineKeepsAccess(d, k, rec.tags, nextTags, rec.id);
     if (k === "D") {
       // The focus and skill tags make a record the engine's: no edit adds or removes one (a focus
       // record retagged `skill` would be an active skill version), and the focus record's tags are fixed.
@@ -348,7 +361,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
     ...norm(rec), alias, data: k === "N" ? { ...built.data, alias: alias || null } : built.data,
     tags: nextTags,
   };
-  if (contentKey({ ...next, updated: rec.updated }) === contentKey(norm(rec)) && alias === rec.alias) return { record: toWire(rec) };
+  if (contentKey({ ...next, updated: rec.updated }) === contentKey(norm(rec)) && alias === rec.alias) return { record: toWire(rec), unchanged: true };
   const done = (r: Patched): Patched => (warnings.length ? { ...r, warnings } : r);
   if (k === "D") {
     // The lean gate also covers a retag: a document may not move into a project another one holds,
@@ -433,30 +446,66 @@ export function close(
 
 // --- delete ---------------------------------------------------------------------------------
 
-export function deleteRecord(repo: Repo, d: Device, wiki: string, ref: string): RecordWire {
-  needScope(d, "delete");
-  denyBaseline(d, "this device never deletes");
-  wikiFor(repo, d, wiki);
-  const rec = liveRecord(repo, wiki, ref);
-  const tomb: Normalized = { ...norm(rec), deleted: true, alias: "", data: {}, tags: [], links: [], updated: stamp(rec.updated) };
-  return toWire(repo.save(wiki, tomb, d.name, rec));
+/** The survivor of a delete: a live record of the SAME wiki that stays, found through the caller's view (a record it may
+ *  not read answers like a missing one, so the refusal tells it nothing), and never the record itself. The refusal
+ *  is the same wording for a missing, hidden or other-wiki survivor. */
+function survivorOf(repo: Repo, wiki: string, rec: Stored, ref: unknown): Stored {
+  const name = typeof ref === "string" ? ref.trim() : "";
+  if (!name) fail("invalid", "name a survivor: the id of a live record in the same wiki that stays (the record this one is a duplicate of, or that replaces it)");
+  const sv = name.length > 120 ? null : repo.find(wiki, name);
+  if (!sv || sv.deleted) fail("invalid", `survivor ${name.slice(0, 40)} is not a live record in ${wiki}: name one that stays`);
+  if (sv.id === rec.id || (rec.uid !== "" && sv.uid === rec.uid)) fail("invalid", "a record cannot be its own survivor");
+  return sv;
 }
 
-/** Delete a record this device wrote last (the MCP `delete` tool): its `device` is the caller's name, so an agent removes
- *  its own saves and nothing else. The operator's delete scope (above) removes any record. The engine's own records (the
- *  focus, a skill version, a repo node) and the baseline (stage 0) are never an agent's to delete. */
-export function deleteOwn(repo: Repo, d: Device, wiki: string, ref: string): RecordWire {
-  needScope(d, "write");
-  denyBaseline(d, "this device never deletes");
-  wikiFor(repo, d, wiki);
-  const rec = liveRecord(repo, wiki, ref);
-  if (rec.device !== d.name) fail("forbidden", `${rec.id} was not written by this device: you delete only your own records (the operator deletes any)`);
+/** The tombstone of a delete. `device` (written by `repo.save`) is who deleted it, `updated` when; `data` is the
+ *  survivor it was checked against, so the log reads from the tombstone alone (a sync pulls it as a deleted record). */
+function tombstone(rec: Stored, survivor: Stored | null): Normalized {
+  const data: Data = survivor ? { survivor: survivor.id, ...(survivor.uid ? { survivor_uid: survivor.uid } : {}) } : {};
+  return { ...norm(rec), deleted: true, alias: "", data, tags: [], links: [], updated: stamp(rec.updated) };
+}
+
+/** What an agent (baseline) device never deletes, on top of what it cannot read: the engine's records (the focus, a skill
+ *  version, a repo node), the operator's printed notes, features and jobs, and a stage-0 record that is not a note. */
+function agentMayDelete(d: Device, wiki: string, rec: Stored): void {
+  guardPrinted(d, wiki, storedNames(rec));
+  if (rec.kind === "F" || rec.kind === "J") fail("forbidden", `${rec.id} is a ${TYPE_NAMES[rec.kind]}: features and jobs are the operator's (close them instead)`);
   if (hasBaseline(rec.tags) && rec.kind !== "N") fail("forbidden", `${rec.id} is baseline (stage 0): the operator deletes it`);
   if (rec.kind === "D" && rec.tags.some((t) => t === FOCUS_TAG || t === SKILL_TAG || t === NODE_TAG)) {
     fail("forbidden", `${rec.id} is an engine record (focus, skill or repo node): it is changed with \`shapa\` on the operator's machine`);
   }
-  const tomb: Normalized = { ...norm(rec), deleted: true, alias: "", data: {}, tags: [], links: [], updated: stamp(rec.updated) };
-  return toWire(repo.save(wiki, tomb, d.name, rec));
+}
+
+/** REST DELETE (the delete scope). A full device removes any record, with or without a survivor (named, it is checked and
+ *  logged). An agent (baseline) device names a survivor every time and may remove only what it can read and
+ *  `agentMayDelete` allows. */
+export function deleteRecord(repo: Repo, d: Device, wiki: string, ref: string, survivor?: string): RecordWire {
+  needScope(d, "delete");
+  wikiFor(repo, d, wiki);
+  const rec = liveRecord(repo, wiki, ref);
+  if (isBaseline(d)) agentMayDelete(d, wiki, rec);
+  const sv = isBaseline(d) || survivor !== undefined ? survivorOf(repo, wiki, rec, survivor) : null;
+  return toWire(repo.save(wiki, tombstone(rec, sv), d.name, rec));
+}
+
+/** The MCP `delete` tool (the write scope). An agent (baseline) device removes any record it can read that
+ *  `agentMayDelete` allows, naming a survivor that stays; the tombstone logs who, when and the survivor. A full device keeps
+ *  the older rule: only a record it wrote last, a survivor optional. */
+export function deleteOwn(repo: Repo, d: Device, wiki: string, ref: string, survivor?: string): RecordWire {
+  needScope(d, "write");
+  wikiFor(repo, d, wiki);
+  const rec = liveRecord(repo, wiki, ref);
+  if (isBaseline(d)) {
+    agentMayDelete(d, wiki, rec);
+  } else {
+    if (rec.device !== d.name) fail("forbidden", `${rec.id} was not written by this device: you delete only your own records (the operator deletes any)`);
+    if (hasBaseline(rec.tags) && rec.kind !== "N") fail("forbidden", `${rec.id} is baseline (stage 0): the operator deletes it`);
+    if (rec.kind === "D" && rec.tags.some((t) => t === FOCUS_TAG || t === SKILL_TAG || t === NODE_TAG)) {
+      fail("forbidden", `${rec.id} is an engine record (focus, skill or repo node): it is changed with \`shapa\` on the operator's machine`);
+    }
+  }
+  const sv = isBaseline(d) || survivor !== undefined ? survivorOf(repo, wiki, rec, survivor) : null;
+  return toWire(repo.save(wiki, tombstone(rec, sv), d.name, rec));
 }
 
 // --- the ledger view (MCP ledger_list, session instructions) ---------------------------------

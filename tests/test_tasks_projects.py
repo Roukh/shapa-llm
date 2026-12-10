@@ -85,7 +85,7 @@ def test_the_mcp_save_accepts_the_new_types_and_proposes_stage_zero(two):
     assert mcp_call("save", {"scope": "global", "summary": "Mow the lawn", "type": "human_task"}, two)["id"] == "T1"
     assert "id" in mcp_call("save", {"scope": "global", "summary": "Postgres wins", "type": "decision",
                                      "body": "because"}, two)
-    r = mcp_call("save", {"scope": "global", "summary": "Sneaky baseline", "body": "x", "type": "rule",
+    r = mcp_call("save", {"scope": "global", "summary": "Sneaky baseline", "body": "x", "type": "memory",
                           "tags": ["stage:0"]}, two)
     g = two.conn(two.global_wiki)
     assert set(db._tags_of(g, r["id"])) == {"stage-proposed:0"}  # accepted, stored as a proposal
