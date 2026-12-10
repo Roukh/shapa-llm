@@ -57,12 +57,17 @@ def test_a_stage_zero_rule_is_refused_past_the_budget_in_a_repo_wiki_and_with_pe
     address = "jane.roe" + "@" + "acme-mail.net"  # the gate refuses any real-looking address (example domains are allowed)
     pii = call("save", {"scope": "global", "type": "rule", "summary": f"Mail the notes to {address}", "body": "x", "tags": ["stage:0"]}, wikis)
     assert "error" in pii and "jane.roe" not in pii["error"]
+    saved = []
     for i in range(60):
-        words = " ".join(f"q{i}z{j}" for j in range(22))  # every rule its own words: no near-duplicate refusal
-        out = call("save", {"scope": "global", "type": "rule", "summary": f"Fill {words}", "body": "x", "tags": ["stage:0"]}, wikis)
+        words = " ".join(f"q{i}z{j}" for j in range(22))
+        # Synthetic filler rules are cosine-near under semantic recall, so each one claims it is distinct from the
+        # earlier ones (the save tool's contract); the budget must refuse, not the near-duplicate guard.
+        out = call("save", {"scope": "global", "type": "rule", "summary": f"Fill {words}", "body": "x", "tags": ["stage:0"],
+                            "distinct_from": saved}, wikis)
         if "error" in out:
             assert "the baseline holds" in out["error"]
             break
+        saved.append(out["id"])
     else:
         pytest.fail("the budget never refused")
     # what was refused stored nothing, and a plain rule is no cost to the baseline
