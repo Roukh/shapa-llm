@@ -613,6 +613,30 @@ def test_the_principle_cap_holds_until_two_are_merged(wikis, monkeypatch):
     assert len(rows(wikis.global_wiki, "R")) == 4
 
 
+@pytest.mark.parametrize("wiki, src, dst", [("repo", "R1", "global/R2"), (None, "repo/R1", "global/R2"),
+                                            ("global", "R1", "repo/R2")])
+def test_a_merge_across_two_wikis_is_refused_not_folded_into_one_of_them(wikis, wiki, src, dst):
+    for w, text in ((wikis.wiki, "Install packages with npm inside a worktree, never with pnpm."),
+                    (wikis.global_wiki, "Keep the page header above the fold on mobile screens.")):
+        c = wikis.conn(w)
+        db.add_row(c, "R", text, "", tags=["principle"], source="learn")
+        db.add_row(c, "R", text + " Twice.", "", tags=["principle"], source="learn")
+        c.close()
+    with pytest.raises(db.LedgerError, match="one wiki"):
+        learn.merge(wikis.repo, src, dst, wiki=wiki)
+    assert len(rows(wikis.wiki, "R")) == 2 and len(rows(wikis.global_wiki, "R")) == 2
+
+
+def test_a_merge_with_the_same_wiki_named_twice_still_works(wikis):
+    c = wikis.conn(wikis.global_wiki)
+    db.add_row(c, "R", "Install packages with npm inside a worktree, never with pnpm.", "", tags=["principle"],
+               source="learn")
+    db.add_row(c, "R", "Use npm, not pnpm, to install packages in a worktree.", "", tags=["principle"], source="learn")
+    c.close()
+    res = learn.merge(wikis.repo, "global/R2", "global/R1", wiki="global")
+    assert res == {"merged": "R2", "into": "R1", "wiki": "global"}
+
+
 def test_a_churned_principle_is_not_merged_away(wikis):
     _churn_principle(wikis)
     c = wikis.conn(wikis.global_wiki)

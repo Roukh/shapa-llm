@@ -1562,12 +1562,17 @@ def merge(cwd, src: str, dst: str, wiki: str | None = None) -> dict:
     """Fold principle *src* into *dst* (same wiki): evidence and counters combined, *src* removed. A
     churned principle is not merged away (it would shed the mark)."""
     ss = scopes(cwd)
-    label = wiki
+    labels = {wiki} if wiki else set()
     if "/" in src:
-        label, src = src.split("/", 1)
+        l1, src = src.split("/", 1)
+        labels.add(l1)
     if "/" in dst:
         l2, dst = dst.split("/", 1)
-        label = label or l2
+        labels.add(l2)
+    if len(labels) > 1:
+        raise db.LedgerError("merge takes two different rules of one wiki: "
+                             f"the wikis named are {', '.join(sorted(labels))}")
+    label = next(iter(labels), None)
     target = next((s for s in ss if s.label == (label or "global")), None)
     if target is None:
         raise CommandError("no such wiki in scope")

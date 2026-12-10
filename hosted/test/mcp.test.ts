@@ -195,7 +195,7 @@ describe("MCP: OAuth tokens", () => {
     expect(w.text).toMatch(/^forbidden:/);
 
     const rw = await oauthLogin({ name: "Chat writer" });
-    // an OAuth grant is baseline: it writes ideas and decisions, never a plain memory (hosted.md, "Reach")
+    // an OAuth grant is baseline: it writes ideas and decisions, never a plain memory (hosted-reach.md, "Reach")
     expect((await tool(rw.access, "save", { wiki: a.w, type: "memory", summary: "from a chat app" })).isError).toBe(true);
     expect((await tool(rw.access, "save", { wiki: a.w, type: "idea", summary: "from a chat app" })).isError).toBe(false);
     const rec1 = (await get(rec(a.w, "/M1"), a.token)).body;

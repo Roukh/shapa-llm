@@ -1,6 +1,6 @@
 // What a `baseline` device (every OAuth grant, and a device token minted so) may write. What it may
 // READ is not decided here: it is the Repo's view (repo.ts `view`, tags.ts `baseVisible`), the one
-// place every read goes through. Here are the write limits (hosted.md, "Reach"):
+// place every read goes through. Here are the write limits (hosted-reach.md, "Reach"):
 //
 //   writes   ideas and decisions, notes, documents, tasks, project files and items, task claim,
 //            release and close, and edits of the notes, documents, tasks, ideas and decisions it can read;

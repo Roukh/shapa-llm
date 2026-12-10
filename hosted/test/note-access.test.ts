@@ -1,4 +1,4 @@
-// A note is visible to a baseline device only with the access marker `stage:0` (hosted.md, "Reach"), and a project keeps one
+// A note is visible to a baseline device only with the access marker `stage:0` (hosted-reach.md, "Reach"), and a project keeps one
 // note. The marker is not the baseline: it costs no budget and is never printed in the BASELINE section.
 
 import { runInDurableObject } from "cloudflare:test";
