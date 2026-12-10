@@ -1231,6 +1231,10 @@ def main(argv: list[str] | None = None) -> None:
             query = data.get("prompt", "") if isinstance(data, dict) else ""
         except (json.JSONDecodeError, ValueError):
             query = ""
+        from shapa import serial
+
+        if serial.is_bare(query):
+            sys.exit(0)  # a serial starts a session (`shapa serial --hook`); it is no query
 
     t0 = time.perf_counter()
     try:

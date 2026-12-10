@@ -9,7 +9,7 @@
 
 import type { Device } from "./devices.js";
 import { ApiError } from "./errors.js";
-import { LIMITS, NODE_TAG, PROJECT_PREFIX, isNodeAlias, normTags, type Kind } from "./records.js";
+import { LIMITS, NODE_TAG, PROJECT_PREFIX, SERIAL_PREFIX, isNodeAlias, normTags, type Kind } from "./records.js";
 import type { Stored } from "./repo.js";
 import { BASELINE_TAG, DECISION_TAG, IDEA_TAG, hasBaseline, isResearchNote, isStagedKind, isSystemTag } from "./tags.js";
 
@@ -121,4 +121,13 @@ export function guardNodeSync(d: Device, tags: readonly string[], alias: unknown
   }
 }
 
-export const storedNames = (s: Stored): string[] => [s.id, s.alias, String(s.data["alias"] ?? "")];
+/** A serial is the operator's: the CLI allocates it and it arrives by the operator's own sync (a device token with the
+ *  delete scope). No other device, and no REST or MCP create or edit, adds one. A serial the record already holds stays
+ *  through any edit. `held` is the record's tags before the write, [] for a create. */
+export function guardSerial(d: Device, held: readonly string[], next: readonly string[], viaSync: boolean): void {
+  const added = next.find((t) => t.startsWith(SERIAL_PREFIX) && !held.includes(t));
+  if (added === undefined || (viaSync && mayWritePrinted(d))) return;
+  throw new ApiError("forbidden", "a serial is allocated by the operator's CLI (`shapa serial set T<n>`) and arrives by the operator's sync, never by the API or MCP");
+}
+
+export const storedNames =(s: Stored): string[] => [s.id, s.alias, String(s.data["alias"] ?? "")];

@@ -123,7 +123,7 @@ const MATCH_POOL = 2000;       // active skills of one wiki looked at
 /** The active skills of a wiki as match candidates, through the device's view (a baseline device sees every
  *  active skill, never a pending or previous version). Read from the tag index and a body prefix: a skill body
  *  may be 1 MB, and a whole library is matched at once. The highest active version of each name. */
-function activeCandidates(repo: Repo, wiki: string): Candidate[] {
+export function activeCandidates(repo: Repo, wiki: string): Candidate[] {
   const ids = repo.sql
     .exec(`SELECT id FROM record_tags WHERE wiki = ? AND tag = 'status:active' AND kind = 'S'${repo.vis("vis")} ORDER BY seq LIMIT ?`, wiki, MATCH_POOL)
     .toArray();

@@ -14,6 +14,7 @@
 #   Stop             -> shapa maintain --prune   (prune orphans/stale + merge dupes)
 #   SubagentStop     -> shapa capture
 #   UserPromptSubmit -> shapa correction        (write: an operator correction -> issue row)
+#   UserPromptSubmit -> shapa serial --hook     (read: a prompt that is only a serial, S17, starts that task's session)
 #   SessionStart     -> shapa ledger hook-start (close features whose branch merged)
 #   PostToolUse/Bash -> shapa ledger hook-posttool (after `gh pr merge`: close + sweep)
 #   SessionEnd       -> shapa commit --hook     (write: commit the wiki, default branch only)
@@ -132,12 +133,13 @@ CORRECTION_CMD="$INV correction"
 LEDGER_START_CMD="$INV ledger hook-start"
 LEDGER_POSTTOOL_CMD="$INV ledger hook-posttool"
 COMMIT_CMD="$INV commit --hook"
+SERIAL_CMD="$INV serial --hook"
 
 EVENTS=("SessionStart"    "UserPromptSubmit" "Stop"         "Stop"          "SubagentStop"
-        "UserPromptSubmit" "SessionStart"      "PostToolUse")
+        "UserPromptSubmit" "SessionStart"      "PostToolUse" "UserPromptSubmit")
 CMDS=(  "$BOOTSTRAP_CMD"  "$FETCH_CMD"        "$CAPTURE_CMD" "$MAINTAIN_CMD" "$CAPTURE_CMD"
-        "$CORRECTION_CMD" "$LEDGER_START_CMD" "$LEDGER_POSTTOOL_CMD")
-MATCHERS=("" "" "" "" "" "" "" "Bash")
+        "$CORRECTION_CMD" "$LEDGER_START_CMD" "$LEDGER_POSTTOOL_CMD" "$SERIAL_CMD")
+MATCHERS=("" "" "" "" "" "" "" "Bash" "")
 
 # SessionEnd commits the wiki (write: `shapa commit`, default branch only);
 # SessionStart re-runs it as a catch-up for a session that crashed before
@@ -548,6 +550,7 @@ if harness_in_scope claude; then
   echo "  SubagentStop     -> $INV capture"
   echo "  UserPromptSubmit -> $INV correction ; SessionStart -> $INV ledger hook-start"
   echo "  PostToolUse/Bash -> $INV ledger hook-posttool"
+  echo "  UserPromptSubmit -> $INV serial --hook (a prompt that is only a serial, S17, starts that task)"
   if [ "$NO_AUTO_COMMIT" -eq 0 ]; then
     echo "  SessionEnd       -> $INV commit --hook ; SessionStart -> $INV commit --hook (catch-up)"
   fi

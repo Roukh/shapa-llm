@@ -499,6 +499,20 @@ def tool_skill_match(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     return {"skills": [{k: r[k] for k in ("name", "description", "scope", "reason")} for r in found]}
 
 
+def tool_serial(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
+    """The bundle of one serial (S plus digits), the same text the UserPromptSubmit hook prints: the task, its repo,
+    rules, skills, and the northstar and fires for this session only. Read-only: no serial is allocated here."""
+    from shapa import serial
+
+    text = str(args.get("serial") or "").strip()
+    if not serial.SERIAL_RE.fullmatch(text):
+        return {"error": "serial is S followed by a number, for example S17"}
+    out = serial.bundle(text, args.get("root") or cwd)
+    if serial.NOT_RESOLVED in out:
+        return {"error": out}
+    return {"serial": text, "text": out}
+
+
 def tool_skill(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     from shapa import db, skills
 
@@ -806,6 +820,7 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], str | None], dict[str, Any]]] = {
     "focus": tool_focus,
     "skill": tool_skill,
     "skill_match": tool_skill_match,
+    "serial": tool_serial,
     "partition": tool_partition,
     "link": tool_link,
     "hierarchy": tool_hierarchy,
@@ -1067,6 +1082,22 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"text": {"type": "string", "description": "the task, in a sentence or two"},
                            "root": {"type": "string"}},
             "required": ["text"],
+        },
+    },
+    {
+        "name": "serial",
+        "description": (
+            "Start a builder session from a serial: when the operator's first message is only a serial "
+            "(S plus digits, such as S17), call this with it. Returns the task, the repo to work in, the rules "
+            "and skills the task names (invoke the skills), and the northstar and fires for this session only. "
+            "Anything it could not load is named after NOT LOADED, anything cut after BUNDLE CUT. Read-only: "
+            "the wiki's focus is not changed and no serial is allocated here."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"serial": {"type": "string", "description": "S followed by a number, for example S17"},
+                           "root": {"type": "string"}},
+            "required": ["serial"],
         },
     },
     {

@@ -486,6 +486,9 @@ export const isNodeAlias = (alias: unknown): boolean =>
 export const PROJECT_PREFIX = "project:";
 export const RANK_PREFIX = "rank:";
 export const REPO_PREFIX = "repo:";
+/** `serial:S<n>` on a global agent task: the short code a builder types to start a session on it (`shapa serial`).
+ *  Allocated by the operator's CLI and arrives only by the operator's sync (`guardSerial`). */
+export const SERIAL_PREFIX = "serial:";
 export const NORTHSTAR_MAX = 600;
 export const FIRE_TEXT_MAX = 200;
 export const DOC_BODY_MAX = 1_000_000;

@@ -283,6 +283,7 @@ describe("reach: what a baseline device reads", () => {
         projects: [{ wiki: w }, {}],
         project: [{ key: s.project, wiki: w }],
         wikis: [{}],
+        serial: [{ serial: "S1" }, { serial: "S99999" }],
       };
       expect(reads, "a read tool has no reach test: add it to this table").toEqual(Object.keys(calls).sort());
       for (const [name, argsList] of Object.entries(calls)) {

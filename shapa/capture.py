@@ -316,8 +316,12 @@ HARNESS_TEXT_PREFIXES = (
 def _is_operator_text(text: str) -> bool:
     """Text the operator typed, not text the harness wrote into a user turn: a
     hook or system injection (it starts with '<': another agent's hand-back, a
-    task notice, command output) or one of HARNESS_TEXT_PREFIXES."""
-    return bool(text) and not text.startswith("<") and not text.startswith(HARNESS_TEXT_PREFIXES)
+    task notice, command output) or one of HARNESS_TEXT_PREFIXES. A bare serial (``S17``) is no
+    request either: it starts a session (``shapa serial``), and would otherwise title it "S17"."""
+    from shapa import serial
+
+    return (bool(text) and not text.startswith("<") and not text.startswith(HARNESS_TEXT_PREFIXES)
+            and not serial.is_bare(text))
 
 
 def _operator_messages(entries: list[dict]) -> list[str]:

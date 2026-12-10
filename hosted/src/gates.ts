@@ -8,7 +8,7 @@
 // text ever serves, and an edit of a stored stage:0 record is refused.
 
 import type { Device } from "./devices.js";
-import { Invalid, LIMITS, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
+import { Invalid, LIMITS, SERIAL_PREFIX, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
 import type { Repo, Stored } from "./repo.js";
 import { splitSkill } from "./skills.js";
 import {
@@ -25,6 +25,8 @@ const folded = (t: unknown): string => String(t ?? "").split(/\s+/).filter(Boole
 const canon = canonTag;
 
 const STAGE_TAG_RE = /^stage:[0-9]$/;
+/** The local engine's `db._SERIAL_TAG_RE`, exactly (tests/test_parity.py holds the two equal). */
+export const SERIAL_TAG_RE = /^serial:S[1-9][0-9]{0,8}$/;
 const stagedKind = (kind: Kind, tags: readonly string[]) => kind === "R" || kind === "M" || (kind === "D" && tags.includes("skill"));
 
 export interface TagCtx {
@@ -79,6 +81,10 @@ function projectAndOwnerProblem(tags: string[], c: TagCtx): string | null {
   }
   const human = tags.includes("human_task");
   const agent = tags.includes("agent_task");
+  const serials = tags.filter((t) => t.startsWith(SERIAL_PREFIX));
+  if (serials.some((t) => !SERIAL_TAG_RE.test(t))) return "invalid serial tag: serial:S followed by a number";
+  if (new Set(serials).size > 1) return "a record carries one serial";
+  if (serials.length && (c.kind !== "T" || c.wikiKind !== "global" || !agent)) return "a serial goes on an agent_task of the global wiki";
   if ((human || agent) && c.kind !== "T") return "the tags human_task and agent_task apply to tasks only";
   if (human && agent) return "a task is a human_task or an agent_task, not both";
   if (c.kind === "T" && c.wikiKind === "global" && !human && !agent) return "a task in the global wiki is a human_task or an agent_task";

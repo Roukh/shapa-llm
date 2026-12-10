@@ -149,6 +149,22 @@ export function buildServer(env: Env, cred: Cred): McpServer {
   );
 
   server.registerTool(
+    "serial",
+    {
+      title: "Start a builder session from a serial",
+      description:
+        "When the operator's first message is only a serial (S plus digits, such as S17), call this with it. Returns the agent task, the repo wiki to work in, the rules and skills the task names (invoke the skills), and the northstar and fires for this session only. Anything it could not load is named after NOT LOADED, anything cut after BUNDLE CUT. Read-only: the wiki's focus is not changed and no serial is allocated here.",
+      inputSchema: z.object({ serial: z.string().min(2).max(10).describe("S followed by a number, for example S17.") }),
+      annotations: READ,
+    },
+    ({ serial }) =>
+      guarded(async () => {
+        const r = await unwrap(s.serial(cred, serial.trim()));
+        return r.resolved ? text(r.text) : { isError: true, content: [{ type: "text" as const, text: r.text }] };
+      }),
+  );
+
+  server.registerTool(
     "search",
     {
       title: "Search memory",

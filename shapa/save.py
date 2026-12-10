@@ -373,6 +373,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--repo", default=None, metavar="KEY",
                         help="agent_task only: address it to this repo (the repo:KEY tag, KEY the repo's "
                              "directory name as a project key); its next session start dispatches it")
+    parser.add_argument("--serial", action="store_true",
+                        help="agent_task in the global wiki with --repo: also allocate its serial (`shapa serial`), "
+                             "the short code a builder types to start a session on it")
     parser.add_argument("--supersedes", action="append", default=[], metavar="R<n>",
                         help="rule only: the newer rule wins, delete this older one of the same wiki once this "
                              "is written (baseline rules too: the operator's CLI)")
@@ -385,6 +388,9 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
+    if args.serial and not (args.note_type == "agent_task" and args.repo):
+        print("shapa save: --serial needs --type agent_task and --repo KEY", file=sys.stderr)
+        sys.exit(2)
 
     result = save_note(
         args.scope, args.summary, args.body,
@@ -398,6 +404,17 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(2 if result.get("candidates") else 1)
 
     print(f"saved '{result['id']}' (scope: {result['scope']}) -> {result['path']}")
+    if args.serial:
+        from shapa import db, serial
+
+        conn = db.connect(Path(result["path"]).parent)
+        try:
+            print(f"serial: {serial.assign(conn, result['id'])}")
+        except db.LedgerError as exc:
+            print(f"shapa save: saved, but no serial: {exc}", file=sys.stderr)
+            sys.exit(1)
+        finally:
+            conn.close()
     for w in result.get("warnings", []):
         print(f"  warning: {w}")
     sys.exit(0)

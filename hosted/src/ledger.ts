@@ -16,7 +16,7 @@ import { piiGate } from "./piigate.js";
 import { isStage0 } from "./pii.js";
 import { backlinkProject, projectLinks } from "./projectapi.js";
 import { documentTags, gateNewDocument, gateProjectNote, mergedBody, projectHolder, refusal } from "./projects.js";
-import { baselineKeepsAccess, baselineKeepsEngineTags, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
+import { baselineKeepsAccess, baselineKeepsEngineTags, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
 import {
   CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, projectOf,
   type CreateIn, type CreateType, type Data, type Kind, type Normalized, type PatchIn, type RecordWire,
@@ -136,6 +136,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   baselineMayWrite(d, kind, tags);
   baselineKeepsRank(d, [], tags);
   baselineKeepsEngineTags(d, [], tags, kind);
+  guardSerial(d, [], tags, false);
   const text = body.title ?? body.summary ?? "";
   if (kind === "R") checkAtomicRule(text, body.body); // one rule per object (a sync put is never refused for it)
   if (body.parent !== undefined && !isLedger(kind)) fail("invalid", "only a job or task takes a parent");
@@ -281,6 +282,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
     baselineMayWrite(d, k, nextTags);
     baselineKeepsRank(d, rec.tags, nextTags);
     baselineKeepsEngineTags(d, rec.tags, nextTags, k);
+    guardSerial(d, rec.tags, nextTags, false);
     baselineKeepsAccess(d, k, rec.tags, nextTags, rec.id);
     if (k === "D") {
       // The focus and skill tags make a record the engine's: no edit adds or removes one (a focus

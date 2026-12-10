@@ -81,6 +81,10 @@ NODE_ALIAS_PREFIX = "node:"
 RESERVED_DOC_TAGS = (FOCUS_TAG, SKILL_TAG, NODE_TAG)
 PROJECT_PREFIX = "project:"
 REPO_PREFIX = "repo:"
+#: ``serial:S<n>`` on a global ``agent_task``: the short code a builder types to start a session on it
+#: (``shapa serial``). Allocated by the local CLI only; unique and never reused (``meta.serial_next``).
+SERIAL_PREFIX = "serial:"
+_SERIAL_TAG_RE = re.compile(r"^serial:S[1-9][0-9]{0,8}$")
 _PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,79}$")
 
 #: Stages (the central brain contract, section 1): ``stage:N`` (one digit) on a rule, a memory
@@ -113,7 +117,7 @@ LEARNING_TAG_PREFIXES = ("violations:", "revisions:", "repeats:", "serves:", "re
                          "evidence:", "learned-at:", "generalized-into:")
 SYSTEM_TAGS = (SKILL_TAG, FOCUS_TAG, NODE_TAG, *OWNER_TAGS, IDEA_TAG, DECISION_TAG, *LEARNING_TAGS)
 SYSTEM_TAG_PREFIXES = (STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", "rank:", PROJECT_PREFIX,
-                       REPO_PREFIX, *LEARNING_TAG_PREFIXES)
+                       REPO_PREFIX, SERIAL_PREFIX, *LEARNING_TAG_PREFIXES)
 #: Kept under its old names for the callers that import them.
 RESERVED_ROW_TAGS = LEARNING_TAGS
 RESERVED_ROW_TAG_PREFIXES = LEARNING_TAG_PREFIXES
@@ -854,9 +858,9 @@ def check_tag_spelling(tags) -> None:
 def _imitates(tag: str, plain: str, spelled: str) -> bool:
     if not spelled.endswith(":"):
         return plain == spelled
-    if spelled in LEARNING_TAG_PREFIXES:
+    if spelled in LEARNING_TAG_PREFIXES or spelled == SERIAL_PREFIX:
         # the learning loop's families carry mixed-case values (``last-seen:2026-11-13T10:00:00Z``,
-        # ``repeat-of:R12``): only the family name is checked
+        # ``repeat-of:R12``), a serial its capital S: only the family name is checked
         return plain.startswith(spelled) and not tag.startswith(spelled)
     return plain.startswith(spelled)
 
@@ -963,11 +967,13 @@ def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: st
     raw = [" ".join(str(x).split()) for x in new if str(x).strip()]
     check_project_tags(raw)                                   # on the tag as sent, before the cut
     check_repo_tags(raw)
+    check_serial_tags(raw)
     check_tag_spelling(raw)
     clean = list(dict.fromkeys(t for t in (_clean_tag(x) for x in raw) if t))
     if len({t for t in clean if t.startswith(PROJECT_PREFIX)}) > 1:
         raise LedgerError("a record belongs to one project")
     have = set(have) if have is not None else (set(_tags_of(conn, target)) if target else set())
+    _guard_serial(conn, target, clean, have, letter=letter, privileged=privileged)
     drop = []
     mine = [t for t in clean if t.startswith(PROJECT_PREFIX)]
     if mine:
@@ -1294,6 +1300,40 @@ def check_repo_tags(tags) -> None:
         raise LedgerError("a record is addressed to one repo")
 
 
+def check_serial_tags(tags) -> None:
+    """Refuse a ``serial:`` tag that is not exactly ``serial:S<n>`` (n from 1, at most nine digits), and a
+    second serial on one record."""
+    keys = {t for t in tags if t.startswith(SERIAL_PREFIX)}
+    for t in keys:
+        if not _SERIAL_TAG_RE.match(t):
+            raise LedgerError(f"invalid serial tag {t!r}: serial:S followed by a number")
+    if len(keys) > 1:
+        raise LedgerError("a record carries one serial")
+
+
+def _guard_serial(conn: sqlite3.Connection, target: str | None, clean, have, *, letter: str,
+                  privileged: bool) -> None:
+    """A serial is the operator's (``shapa serial set``): no other writer adds one. It sits on an
+    ``agent_task`` of the global wiki that carries a ``repo:KEY``, one per task, and no two live records
+    share a number. A record that already holds the tag keeps it through any edit."""
+    new = [t for t in clean if t.startswith(SERIAL_PREFIX) and t not in have]
+    if not new:
+        return
+    if not privileged:
+        raise LedgerError("a serial is allocated by the operator's CLI (`shapa serial set T<n>`), not by an "
+                          "agent tool, a hook or a sync")
+    if any(t.startswith(SERIAL_PREFIX) for t in have):
+        raise LedgerError(f"{target} already has a serial")
+    both = set(have) | set(clean)
+    if letter != "T" or not is_global(conn) or "agent_task" not in both:
+        raise LedgerError("a serial goes on an agent_task of the global wiki")
+    if not any(t.startswith(REPO_PREFIX) for t in both):
+        raise LedgerError("a serial names a wiki through the task's repo:KEY tag: tag it first")
+    held = conn.execute("SELECT id FROM tags WHERE tag = ? AND id != ?", (new[0], target or "")).fetchone()
+    if held:
+        raise LedgerError(f"{new[0]} is already on {held[0]}")
+
+
 def is_node_alias(alias) -> bool:
     """Whether *alias* names a node document, however it is spelled (case, width, invisible characters)."""
     return _plain(" ".join(str(alias or "").split())).startswith(NODE_ALIAS_PREFIX)
@@ -1508,6 +1548,8 @@ def check_row_tags(tags) -> None:
         n = normalize_label(t)
         if n in LEARNING_TAGS or n.startswith(LEARNING_TAG_PREFIXES):
             raise LedgerError(f"the tag {str(t)[:40]!r} is the learning loop's own (`shapa learn` writes it)")
+        if n.startswith(SERIAL_PREFIX):
+            raise LedgerError(f"the tag {str(t)[:40]!r} is a serial: `shapa serial set T<n>` allocates it")
 
 
 #: One rule per object (operator, 2026-11-20): a principle, or a rule written through ``save`` or the

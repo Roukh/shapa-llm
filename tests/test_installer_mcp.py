@@ -197,6 +197,21 @@ class TestMcpAutoNoTty(InstallShTestCase):
         self.assertTrue(any(hooks.get(ev) for ev in ("SessionStart", "UserPromptSubmit")))
 
 
+class TestSerialHook(InstallShTestCase):
+    def commands(self):
+        return [h["command"] for e in (self.settings_hooks() or {}).get("UserPromptSubmit", []) for h in e["hooks"]]
+
+    def test_the_serial_hook_is_wired_once_and_removed_on_uninstall(self):
+        self.add_stub_harness("claude")
+        for _ in range(2):                                    # idempotent
+            self.assertEqual(self.run_install(["--no-embeddings"]).returncode, 0)
+        serial = [c for c in self.commands() if c.endswith("serial --hook")]
+        self.assertEqual(len(serial), 1, self.commands())
+        self.assertTrue(any(c.endswith(" fetch") for c in self.commands()))   # beside the others, not instead
+        self.assertEqual(self.run_install(["--uninstall", "--no-embeddings"]).returncode, 0)
+        self.assertFalse([c for c in self.commands() if c.endswith("serial --hook")])
+
+
 class TestMcpRegistrationAndIdempotency(InstallShTestCase):
     def test_mcp_registers_all_three_harnesses_and_is_idempotent(self):
         self.add_stub_harness("claude", "codex", "opencode")
