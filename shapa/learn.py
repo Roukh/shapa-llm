@@ -22,8 +22,8 @@ The operator's correction ("no, wrong, not like this", or, while work is claimed
    deleted once the new one is written, its text kept in the evidence), merge with ``--into`` or claim
    ``--distinct-from``. A principle for a skill is a rule carrying
    ``skill:NAME``; the existing lesson mechanism files a PENDING version of the skill from it, and only
-   ``shapa skill activate`` makes it live. At most :data:`MAX_PRINCIPLES` live principles per wiki
-   (:func:`merge` folds two). :mod:`shapa.node` reflects each repo's principles into the global wiki and files
+   ``shapa skill activate`` makes it live. A wiki holds as many principles as the operator keeps (no count
+   cap: only a measured cost caps a count; :func:`merge` folds two). :mod:`shapa.node` reflects each repo's principles into the global wiki and files
    a candidate (an issue tagged ``soft`` and ``promote``) for one two repos share.
 3. **Directed**: every apply records what it serves (``northstar``, ``<wiki key>/F<n>``, or ``none``).
 4. **Loop guards**: a correction is learned once; a principle revised :data:`REVISION_LIMIT` times and
@@ -77,7 +77,6 @@ NEAREST_SHOWN = 5
 REVISION_LIMIT = 3
 META_PER_WEEK = 3
 PRINCIPLES_SHOWN = 4
-MAX_PRINCIPLES = 60       # live principles per wiki
 MAX_SPLIT = 8             # parts one principle is split into
 MAX_SUPERSEDES = 5        # rules one write supersedes
 HOOK_BUSY_S = 1.0         # the prompt path gives up on a lock after this
@@ -167,11 +166,12 @@ _ZERO = re.compile("[​-‏‪-‮⁠-⁤﻿\x00-\x1f\x7f-\x9f]")
 _LABEL = re.compile(r"^(?:evidence|why|also)\s*:\s*", re.I)
 #: A hint only: it adds a warning to an apply's result. Nothing depends on it (a lookalike letter defeats
 #: any list); what keeps a line harmless is that it is flattened, masked, capped and printed as recalled
-#: context, and that a skill version it files is only ever pending.
-_HINT = re.compile(
-    r"(ignore\s+(?:all\s+|any\s+|the\s+|your\s+)?(?:previous|prior|above|earlier)|disregard|system\s+prompt|"
-    r"you\s+are\s+now|new\s+instructions|jailbreak|exfiltrat|https?://|www\.|\bcurl\b|\bwget\b|base64|"
-    r"\|\s*(?:sh|bash|zsh)\b|<\s*/?\s*(?:system|shapa|assistant|user|tool)|\bsudo\b|\brm\s+-rf\b)", re.I)
+#: context, and that a skill version it files is only ever pending. The list is ``assets/injection-patterns.json``,
+#: shared with the hosted skill verifier (its `phrases`; `fragments` are this hint's alone); tests/test_parity.py
+#: holds the Worker's byte copy equal.
+INJECTION_PATH = Path(__file__).resolve().parent / "assets" / "injection-patterns.json"
+INJECTION: dict = json.loads(INJECTION_PATH.read_text(encoding="utf-8"))
+_HINT = re.compile("|".join(f"(?:{e['re']})" for part in ("phrases", "fragments") for e in INJECTION[part]), re.I)
 
 
 def inert(text: str) -> str:
@@ -1255,9 +1255,6 @@ def _apply_rule(ss, target: Scope, home: Scope, row: db.Row, principle: str, tex
             if similar:
                 raise ChooseError(similar, SIMILAR_MESSAGE + "\n" + "\n".join(
                     f"  {c['wiki']}/{c['id']} ({c['date']}) {c['summary']}" for c in similar))
-            if len(live_principles(conn)) - sum(1 for o in olds if "principle" in o.tags) >= MAX_PRINCIPLES:
-                raise db.LedgerError(f"the {target.label} wiki holds {MAX_PRINCIPLES} principles, the most it keeps: "
-                                     "merge two first (`shapa learn merge SRC DST`) or file this one with --into")
         stamp = db.now_iso(now)
         wiki_key = inert(home.key).replace(" ", "-")[:40] or "repo"
         key = f"{row.id} {wiki_key} {(row.created or stamp)[:10]}"
@@ -1530,9 +1527,6 @@ def split(cwd, ref: str, parts, wiki: str | None = None, *, now: datetime | None
         if f"{db.STAGE_PREFIX}0" in tg:
             raise db.LedgerError(f"{src.id} is baseline (stage 0): it changes only from the local CLI "
                                  "(`shapa stage clear` first)")
-        if len(live_principles(conn)) - 1 + len(cleaned) > MAX_PRINCIPLES:
-            raise db.LedgerError(f"the {target.label} wiki holds at most {MAX_PRINCIPLES} principles: "
-                                 "merge two first (`shapa learn merge SRC DST`)")
         head, ev = _split_body(src.body)
         why = [l for l in head if l.startswith("Why:")]
         stamp = db.now_iso(now)
@@ -1796,14 +1790,22 @@ def principle_candidates(conn, label: str, root) -> list[dict]:
     """The wiki's live principles (not the churned ones): tags and summaries only. The counters in their
     tags count for ranking only on a principle this device wrote itself."""
     mine = local_principles(root)
+    # Two queries whatever the count (no cap on principles: session start reads them all, so a per-row query would
+    # grow with the wiki; measured in tests/test_learn_scale.py at 600 principles).
+    tagmap: dict[str, set] = {}
+    for rid, tag in conn.execute("SELECT id, tag FROM tags WHERE id IN (SELECT t.id FROM tags t JOIN mri m "
+                                 "ON m.id = t.id WHERE t.tag = 'principle' AND m.kind = 'R')"):
+        tagmap.setdefault(rid, set()).add(tag)
     out = []
-    for rid in live_principles(conn):
-        tg = _tags(conn, rid)
+    for rid, summary, created, updated in conn.execute(
+            "SELECT m.id, m.summary, m.created, m.updated FROM tags t JOIN mri m ON m.id = t.id "
+            "WHERE t.tag = 'principle' AND m.kind = 'R'"):
+        tg = tagmap.get(rid, set())
         if "churn" in tg:
             continue
-        r = conn.execute("SELECT summary FROM mri WHERE id = ?", (rid,)).fetchone()
         local = rid in mine
-        out.append({"id": rid, "wiki": label, "root": str(root), "text": r[0], "local": local,
+        out.append({"id": rid, "wiki": label, "root": str(root), "text": summary, "local": local,
+                    "created": created, "updated": updated,
                     "violations": _count(tg, "violations:") if local else 0,
                     "evidence": _count(tg, "evidence:") if local else 0,
                     "serves": (tag_of(tg, "serves:") or "none") if local else "none"})

@@ -55,6 +55,9 @@ from pathlib import Path
 from shapa import db, hierarchy, learn, metrics
 
 BUDGET_S = 2.0
+# A cap on a load channel, not on what a wiki may hold (the wiki keeps every principle): the node body is synced to the
+# hosted store and read by the Worker on each hierarchy lookup, and the promotion pass reads up to MAX_NODES of them.
+# Measured in tests/test_node.py: 40 principles of 160 characters make a body under 12 KB.
 MAX_PRINCIPLES = 40
 MAX_NODES = 200            # node documents one promotion pass reads
 MAX_NEW_PER_SYNC = 3

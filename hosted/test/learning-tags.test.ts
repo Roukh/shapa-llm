@@ -42,3 +42,21 @@ describe("the learning loop's tags are system tags", () => {
     expect(ok.status).toBe(201);
   });
 });
+
+describe("a wiki keeps every principle (no count cap): the session text loads a bounded part and says what it left out", () => {
+  it("syncs more than 60 principles in, prints the newest ones, and counts the rest in the cut note", async () => {
+    const { token, w } = await setup();
+    const ops = Array.from({ length: 180 }, (_, i) => put(row(`R${100 + i}`, `Principle number ${i} says keep the plan in step`, { tags: ["principle"] })));
+    for (let i = 0; i < ops.length; i += 60) {
+      const r = await sync(token, w, { ops: ops.slice(i, i + 60) });
+      expect(r.body.results.every((x: { status: string }) => x.status === "accepted")).toBe(true);
+    }
+    const session = await sessionText(token, { wiki: w, budget: 40_000 });
+    const p = mempmIn(session).P;
+    expect(p.length).toBeGreaterThan(60); // past the old cap of 60
+    expect(p.length).toBeLessThanOrEqual(130); // the load cap (MEMPM_MAX.P)
+    const cut = /MEMPM CUT: left out (\d+) principles \(P\)/.exec(session);
+    expect(cut, session.slice(-600)).not.toBeNull();
+    expect(Number(cut![1]) + p.length).toBe(180);
+  });
+});

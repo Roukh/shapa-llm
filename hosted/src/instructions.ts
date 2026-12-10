@@ -55,8 +55,9 @@ export function hierarchyLine(path: readonly string[], key: string, type: string
 
 /** The keys of the mempm object, in the order they are printed. The local engine prints the same (tests/test_parity.py). */
 export const MEMPM_KEYS = ["P", "X", "M"] as const;
-/** The most entries of each mempm list, and the share of the budget the block may take. P holds the global wiki's 60 principles,
- *  a repo's 60 and the stage-0 headroom; the budget cut does the rest. */
+/** The most entries of each mempm list, and the share of the budget the block may take. These cap what the session text LOADS,
+ *  not what a wiki keeps: the hook's text is held to 8,000 characters (Claude Code truncates at 10,000), which fits about 130
+ *  one-line entries, and every entry left out is counted in the cut note (`cutNote`). P is as long as the principles in scope. */
 export const MEMPM_MAX = { P: 130, X: 20, M: 30 } as const;
 const MEMPM_SHARE = 0.9;
 /** The learning loop's tag on a rule that is a principle, and its mark of a principle that needs enforcement, not rewording. */
@@ -189,17 +190,21 @@ function newestIssues(repo: Repo, wiki: string, limit: number): { id: string; wi
     .map((r) => ({ id: r["id"] as string, wiki, seq: r["seq"] as number, text: String(r["text"] ?? ""), tags: JSON.parse(r["tags"] as string) as string[], day: dayOf(String(r["updated"] ?? ""), String(r["created"] ?? "")) }));
 }
 
-/** The principles of a wiki (rules tagged `principle`, the churned ones left out, newest change first), by the tag index. */
-function principles(repo: Repo, wiki: string): { id: string; text: string; day: string; tags: string[] }[] {
+/** The principles of a wiki (rules tagged `principle`, the churned ones left out, newest change first), by the tag index,
+ *  and how many more there are. A wiki holds as many principles as the operator keeps (no count cap); only the first
+ *  MEMPM_MAX.P are read for the session text, because one brief is one query and the list is cut at that length anyway
+ *  (the hook's 8,000-character cap); the rest are counted, so the cut note names them. */
+function principles(repo: Repo, wiki: string): { list: { id: string; text: string; day: string; tags: string[] }[]; beyond: number } {
   const ids = repo.sql
-    .exec(`SELECT id FROM record_tags WHERE wiki = ? AND tag = ? AND kind = 'R'${repo.vis("vis")} ORDER BY rev DESC LIMIT 60`, wiki, PRINCIPLE)
+    .exec(`SELECT id FROM record_tags WHERE wiki = ? AND tag = ? AND kind = 'R'${repo.vis("vis")} ORDER BY rev DESC LIMIT ?`, wiki, PRINCIPLE, MEMPM_MAX.P)
     .toArray();
   const out = [];
   for (const r of ids) {
     const b = repo.brief(wiki, r["id"] as string);
     if (b && !b.tags.includes("churn")) out.push({ id: b.id, text: b.text, day: dayOf(b.updated, b.created), tags: b.tags });
   }
-  return out;
+  const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM record_tags WHERE wiki = ? AND tag = ? AND kind = 'R'${repo.vis("vis")}`, wiki, PRINCIPLE).one()["n"]);
+  return { list: out, beyond: Math.max(0, total - ids.length) };
 }
 
 /** Whether a global record is within a repo's `global_access`: a record with no stage tag counts as stage 9. */
@@ -229,7 +234,11 @@ export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage:
   // A rule an agent device wrote carries its label first, so the cut at 160 characters never hides who wrote it.
   const labelled = (r: { text: string; source: string }) => agentLabel(r.source) + r.text;
   for (const r of rules.filter((x) => x.stage === 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
-  for (const w of scope) for (const r of principles(repo, w)) if (w !== "global" || withinAccess(r.tags, limit)) put(out.P, `${w}/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.P);
+  for (const w of scope) {
+    const found = principles(repo, w);
+    for (const r of found.list) if (w !== "global" || withinAccess(r.tags, limit)) put(out.P, `${w}/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.P);
+    if (w !== "global" || limit === null) over.P += found.beyond; // the older principles never read: a cut, so the note says so
+  }
   for (const r of rules.filter((x) => x.stage > 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
 
   // An issue takes no stage: in the global wiki it counts as stage 9.

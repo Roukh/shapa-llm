@@ -1,6 +1,10 @@
-// An agent (baseline reach) device edits a skill: the edit writes a NEW version of it, tagged skill, skill:NAME,
-// v:N+1 and status:active, and the version it replaced becomes `previous`, so the operator rolls back with
-// `shapa skill activate NAME N` (T123). Nothing here edits a stored version in place.
+// An agent (baseline reach) device edits a skill: the edit writes a NEW version of it, tagged skill, skill:NAME and
+// v:N+1, and the deterministic verifier (skillverify.ts) runs in the same request (operator decision M277, 2026-12-10).
+// A version that passes every check is `status:active` and the one it replaced becomes `previous`, so the operator
+// rolls back with `shapa skill activate NAME N` (T123). A version that fails any check stays `status:pending`, the
+// old version stays active, the verdict is stored on the new one (the `verify` line of its frontmatter) and returned
+// ("pending: <reasons>"), and the operator can still `shapa skill activate NAME N`. Nothing here edits a stored
+// version in place.
 //
 // The skill FILES are the source of truth for a skill the mirror wrote (`source` `mirror:<hash>`): such a skill is
 // refused here, naming the file to edit instead. The stage-0 budget and the personal-data gate apply to the new
@@ -14,7 +18,8 @@ import type { Patched } from "./ledger.js";
 import { piiGate } from "./piigate.js";
 import { AGENT_SOURCE_PREFIX, Invalid, SKILL_TAG, buildData, normTags, nowIso, oneLine, type Normalized, type PatchIn } from "./records.js";
 import { stampAfter, toNormalized, toWire, type Repo, type Stored } from "./repo.js";
-import { DESCRIPTION_MAX, compose, headOf, splitSkill, toVersion } from "./skills.js";
+import { DESCRIPTION_MAX, MAX_PENDING, compose, headOf, splitSkill, toVersion } from "./skills.js";
+import { verifyEdit, type Check } from "./skillverify.js";
 
 /** Versions of one skill an agent may pile up before the operator has to prune. */
 export const MAX_SKILL_VERSIONS = 100;
@@ -56,10 +61,10 @@ export function agentEditSkill(repo: Repo, d: Device, wiki: string, rec: Stored,
   const old = toVersion(rec)!;
   const parsed = splitSkill(p.body);
   const given = parsed.fields["name"];
-  if (given !== undefined && given !== name) fail("invalid", `the frontmatter name must be ${name}: an edit cannot rename a skill`);
   const described = parsed.fields["description"];
   if (described !== undefined && Array.from(described).length > DESCRIPTION_MAX) fail("invalid", `the description is at most ${DESCRIPTION_MAX} characters`);
-  const description = oneLine(described ?? old.description, DESCRIPTION_MAX);
+  // A blank `description:` keeps the old one (the verifier reports it); no old one either is no skill.
+  const description = oneLine(described?.trim() ? described : old.description, DESCRIPTION_MAX);
   if (!description) fail("invalid", "a skill needs a one-line description (frontmatter `description:`)");
   if (!parsed.body) fail("invalid", "a skill needs text after its frontmatter");
   const text = compose(name, description, parsed.body);
@@ -68,24 +73,45 @@ export function agentEditSkill(repo: Repo, d: Device, wiki: string, rec: Stored,
 
   const version = Math.max(...rows.map((r) => r.version)) + 1;
   const carried = rec.tags.filter((t) => t !== SKILL_TAG && !t.startsWith("skill:") && !t.startsWith("v:") && !t.startsWith("status:"));
-  const tags = normTags([SKILL_TAG, `skill:${name}`, `v:${version}`, "status:active", ...carried]);
-  piiGate([text, description], tags);
+  // The personal-data gate is a refusal, not a verdict: nothing holding a value is ever stored, not even as a pending version.
+  piiGate([text, description], normTags([SKILL_TAG, `skill:${name}`, `v:${version}`, "status:active", ...carried]));
+
+  const verdict = verifyEdit({ name, given: { ...(given !== undefined ? { name: given } : {}), ...(described !== undefined ? { description: described } : {}) }, description, text, body: parsed.body, oldBody: old.body, oldDescription: old.description });
+  const checks: Check[] = [{ id: "pii", ok: true }, { id: "size", ok: true }, ...verdict.checks];
+  const reasons = checks.filter((c) => !c.ok).map((c) => c.note ?? c.id);
+  const passed = reasons.length === 0;
+  // Pending versions pile up only so far (the lesson cap): past it the operator reviews before a device adds more.
+  if (!passed && rows.filter((r) => r.status === "pending").length >= MAX_PENDING) {
+    fail("conflict", `${name} already holds ${MAX_PENDING} pending versions awaiting the operator (${reasons.join("; ")}): they are activated or retired before a device adds another`);
+  }
+  const tags = normTags([SKILL_TAG, `skill:${name}`, `v:${version}`, passed ? "status:active" : "status:pending", ...carried]);
 
   const id = repo.allocId(wiki, "D");
   const alias = `skill:${name}.v${version}`;
   let built;
   try {
-    built = buildData("D", id, { title: `${name} v${version}`, body: text, alias: repo.aliasHolder(wiki, alias) ? "" : alias, mime: "text/markdown", source: AGENT_SOURCE_PREFIX + d.name });
+    built = buildData("D", id, { title: `${name} v${version}`, body: withVerdict(text, { ok: passed, checks }), alias: repo.aliasHolder(wiki, alias) ? "" : alias, mime: "text/markdown", source: AGENT_SOURCE_PREFIX + d.name });
   } catch (e) {
     if (e instanceof Invalid) fail("invalid", e.message);
     throw e;
   }
   const ts = nowIso();
   const next: Normalized = { id, uid: randomHex(16), kind: "D", created: ts, updated: ts, deleted: false, alias: built.alias, data: built.data, tags, links: [] };
+  if (!passed) {
+    // The old version stays active and untouched; a pending version costs the baseline nothing, the operator's activation checks it.
+    const saved = repo.save(wiki, next, d.name, null);
+    return { record: toWire(saved), notice: `pending: ${reasons.join("; ")} (${name} v${version} is stored pending and v${head.version} stays active; the operator reviews it with \`shapa skill show ${name} --version ${version}\` and activates it with \`shapa skill activate ${name} ${version}\`)` };
+  }
   // The version it replaces steps aside first, so the baseline budget counts only the new description (an inactive version costs none).
   repo.save(wiki, { ...toNormalized(rec), tags: normTags(rec.tags.map((t) => (t === "status:active" ? "status:previous" : t))), updated: stampAfter(rec.updated) }, d.name, rec);
   const over = budgetProblem(repo, wiki, next);
   if (over) fail("invalid", over);
   const saved = repo.save(wiki, next, d.name, null);
   return { record: toWire(saved), notice: `${name} v${version} is now active; v${head.version} is previous (the operator rolls back with \`shapa skill activate ${name} ${head.version}\`)` };
+}
+
+/** The stored text: the SKILL.md with one more frontmatter line, `verify`, the verdict as JSON (which checks ran, and why a failing one failed). */
+function withVerdict(text: string, verdict: { ok: boolean; checks: Check[] }): string {
+  const line = `verify: ${JSON.stringify({ v: 1, ok: verdict.ok, checks: verdict.checks })}`;
+  return text.replace(/\n---\n/, () => `\n${line}\n---\n`); // a function: a dollar sign in the line is no replacement pattern
 }

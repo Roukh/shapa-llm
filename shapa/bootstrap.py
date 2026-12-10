@@ -313,7 +313,9 @@ def agent_label(source) -> str:
     return f"[{db.AGENT_SOURCE_PREFIX}{name}] "
 #: The keys of the mempm object, in the order they are printed, and the most entries of each.
 MEMPM_KEYS = ("P", "X", "M")
-#: P holds up to the global wiki's 60 principles, a repo's 60 and the stage-0 headroom; the budget cut does the rest.
+#: These cap what the session text LOADS, not what a wiki keeps: the hook's text is held to 8,000 characters
+#: (hookcap.HOOK_CAP; Claude Code truncates at 10,000), which fits about 130 one-line entries, and every entry left out
+#: is counted in the cut note. Past the cap no line is built for a principle (tests/test_learn_scale.py times 600).
 MEMPM_MAX = {"P": 130, "X": 20, "M": 30}
 #: The share of the session-start budget the mempm block may take.
 MEMPM_SHARE = 0.90
@@ -521,6 +523,11 @@ def build_mempm(global_conn, scoped: list[tuple], stage: int, ranked: list[dict]
 
         if p["wiki"] == "global" and not _stage_allowed(global_conn, p["id"], limit):
             continue
+        if len(mem["P"]) >= MEMPM_MAX["P"]:  # the list is full: the cut note counts the rest, no line is built for it
+            if ("P", (p["wiki"], p["id"])) not in seen:
+                seen.add(("P", (p["wiki"], p["id"])))
+                over["P"] += 1
+            continue
         if put("P", (p["wiki"], p["id"]), p["id"], p["day"], learn.flatten(p["text"], db.SUMMARY_MAX)):
             taken.append((len(mem["P"]) - 1, p))
     for s, rid, summary, created, updated, source in rules:
@@ -606,8 +613,7 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
                             from shapa import learn as L
                         awaiting += L.awaiting_count(conn)
                         for c in L.principle_candidates(conn, wr.kind, wr.path):
-                            row = conn.execute("SELECT created, updated FROM mri WHERE id = ?", (c["id"],)).fetchone()
-                            c["day"] = _day(row[1], row[0]) if row else ""
+                            c["day"] = _day(c["updated"], c["created"])
                             pool.append(c)
                         activation += len(L.awaiting_activation(conn=conn))
                         churn_ids += [f"{wr.kind}/{r[0]}" for r in conn.execute("SELECT id FROM tags WHERE tag = 'churn'")]

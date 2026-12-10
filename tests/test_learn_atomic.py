@@ -300,14 +300,13 @@ def test_the_learning_tags_stay_reserved_for_the_new_promote_tag_too(wikis, monk
     assert "promote" in db.LEARNING_TAGS and "promote" in db.SYSTEM_TAGS
 
 
-def test_a_split_never_widens_what_one_principle_could_hold(wikis, monkeypatch):
-    monkeypatch.setattr(learn, "MAX_PRINCIPLES", 3)
+def test_a_split_has_no_count_cap_only_the_two_to_eight_parts(wikis):
     first = apply(wikis, "Keep the page header above the fold on mobile.", n=0)["target"]
     apply(wikis, "Number database migrations by date, never by count.", n=1)
     rid = apply(wikis, NEW, n=2)["target"]
-    with pytest.raises(db.LedgerError, match="at most 3 principles"):
-        learn.split(wikis.repo, rid, ["Install packages with npm in a worktree.", "Never run pnpm in a worktree."])
-    assert {r.id for r in rows(wikis.global_wiki, "R")} >= {first, rid}
+    learn.split(wikis.repo, rid, ["Install packages with npm in a worktree.", "Never run pnpm in a worktree."])
+    ids = {r.id for r in rows(wikis.global_wiki, "R")}
+    assert first in ids and rid not in ids and len(ids) == 4
 
 
 def test_the_save_cli_exits_two_with_the_candidates_when_a_rule_is_near_another(wikis, monkeypatch, capsys):

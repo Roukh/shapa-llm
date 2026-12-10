@@ -20,6 +20,8 @@ from shapa import bootstrap, config, db, focus, learn, ledger, metrics
 from tests.learnkit import at, lexical_only  # noqa: F401
 
 SIZES = (500, 5_000, 50_000)
+#: Principles a wiki holds in the build: past the old cap of 60, so the session-start line is timed with no count cap.
+PRINCIPLES = 600
 #: The budgets as measured on a developer machine; a shared CI runner is about three times slower, so
 #: every absolute bound in this file is tripled when CI is set. The growth ratios are not.
 _SLOW = 3 if os.environ.get("CI") else 1
@@ -35,7 +37,7 @@ WORDS = ("cache deploy worktree header payment queue webhook retry schema migrat
 
 def build(root, n):
     """*n* rows in the wiki at *root* by direct inserts: a third memories, rules and issues, a fifth of the
-    issues unlearned corrections, sixty principles, one tag a row, 48 rows a day of history
+    issues unlearned corrections, PRINCIPLES principles, one tag a row, 48 rows a day of history
     (so the window a report reads holds the same few hundred rows at every size)."""
     rng = random.Random(n)
     conn = db.connect(root)
@@ -54,7 +56,7 @@ def build(root, n):
             body = "Operator: " + summary
             tags_.append((rid, "correction"))
             tags_.append((rid, "repeat-checked"))
-        if kind == "R" and counts[kind] <= 60:
+        if kind == "R" and counts[kind] <= PRINCIPLES:
             tags_ += [(rid, "principle"), (rid, "evidence:1")]
         tags_.append((rid, rng.choice(WORDS)))
         stamp = db.now_iso(at(0) - timedelta(minutes=(n - i) * 30))     # 48 rows a day, the newest now
