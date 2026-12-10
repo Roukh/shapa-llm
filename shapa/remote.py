@@ -189,6 +189,9 @@ def cmd_mcp(args) -> int:
 def cmd_status(args) -> int:
     creds = syncstate.load_credentials()
     out: dict = {"logged_in": creds is not None, "wikis": [], "global_store": _global_store()}
+    last = syncstate.read_hook_record()
+    if last is not None:
+        out["last_hook"] = {"line": last[0] or "moved nothing, failed at nothing", "age_s": last[1]}
     code = 0
     if creds is None:
         code = 1 if args.check else 0
@@ -216,7 +219,8 @@ def cmd_status(args) -> int:
         print(json.dumps(out, indent=2))
         return code
     if creds is None:
-        print("not logged in")
+        print("not logged in" + (" (a login is stored but its token cannot be read here)"
+                                 if (syncstate.remote_dir() / syncstate.CONFIG_NAME).exists() else ""))
         return code
     print(f"logged in as {creds.device} ({creds.device_id}) at {creds.url}")
     if out["global_store"] == "hosted":
@@ -227,6 +231,8 @@ def cmd_status(args) -> int:
             continue
         pending = "no database" if w["pending"] is None else f"{w['pending']} pending"
         print(f"  {w['key']}: {pending}, last sync {w['last_sync'] or 'never'}")
+    if "last_hook" in out:
+        print(f"last sync hook, {out['last_hook']['age_s']} s ago: {clean_text(out['last_hook']['line'], 200)}")
     if args.check:
         print(f"server: {out['server']}" + (f" ({out['error']})" if out.get("error") else ""))
     return code

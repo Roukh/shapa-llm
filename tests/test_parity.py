@@ -167,6 +167,22 @@ def test_the_mempm_block_has_the_same_heading_keys_order_and_limits():
     assert consts["PRINCIPLE"] == "principle" and "principle" in db.LEARNING_TAGS
 
 
+def test_the_cut_note_has_the_same_prefix_words_and_count_shape_on_both_sides():
+    """The calls differ (CLI here, MCP tools there); the prefix, the per-key words and `N words (K)` do not."""
+    assert _consts()["MEMPM_CUT"] == bootstrap.MEMPM_CUT == "MEMPM CUT: left out "
+    ts = _ts_files()
+    assert 'const CUT_WORDS = { P: "principles", X: "mistakes", M: "memories" }' in ts
+    assert bootstrap._CUT_WORDS == {"P": "principles", "X": "mistakes", "M": "memories"}
+    assert "`${left[k]} ${CUT_WORDS[k]} (${k})`" in ts
+    assert "; not shown above. Load them: " in ts and "; not shown above. Load them: " in (SRC.parent.parent / "shapa" / "bootstrap.py").read_text(encoding="utf-8")
+    for key in "PXM":                                   # the per-key refusals of the maximum are added to what the fit cut
+        assert f"(m.cut?.{key} ?? 0)" in ts
+    assert 'int(earlier.get(k, 0))' in (SRC.parent.parent / "shapa" / "bootstrap.py").read_text(encoding="utf-8")
+    note = bootstrap.cut_note({"P": 3, "X": 0, "M": 2})
+    assert note.startswith(bootstrap.MEMPM_CUT + "3 principles (P), 2 memories (M); not shown above. Load them: ")
+    assert bootstrap.parse_cut(note) == {"P": 3, "X": 0, "M": 2}
+
+
 #: The entries both sides print for it, and the text they must make: also in hosted/test/instructions.test.ts.
 MEMPM_SAMPLE = {"P": [["R1", "2026-11-20", 'say "hi" <b>&</b> x']], "X": [], "M": [["M2", "2026-11-19", 'a]],["b']]}
 MEMPM_SAMPLE_JSON = ('{"P":[["R1","2026-11-20","say \\"hi\\" \\u003cb\\u003e\\u0026\\u003c/b\\u003e\\u2028x"]],"X":[],'

@@ -99,6 +99,37 @@ def load_credentials(rdir: Path | None = None) -> Credentials | None:
     return Credentials(url, device, device_id, token)
 
 
+HOOK_NAME = "last-hook.json"
+#: A hook result older than this (seconds) is not the sync that ran just before this session start.
+HOOK_FRESH = 120
+
+
+def write_hook_record(line: str, rdir: Path | None = None) -> None:
+    """Keep the outcome of the last ``shapa remote sync --hook`` run ("" when it moved nothing and failed at nothing),
+    so a session start and ``shapa remote status`` can say what a hook that prints into a discarded stream did.
+    Best effort: a hook never fails for it. Holds counts and an already cleaned line, never a token."""
+    try:
+        rdir = rdir or remote_dir()
+        rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write(rdir / HOOK_NAME, json.dumps({"at": int(time.time()), "line": str(line)[:300]}) + "\n")
+    except Exception:
+        pass
+
+
+def read_hook_record(rdir: Path | None = None, fresh: float | None = None) -> tuple[str, int] | None:
+    """``(line, age in seconds)`` of the last hook run, or None when there is none, it is unreadable, or it is
+    older than *fresh* seconds."""
+    try:
+        data = json.loads(((rdir or remote_dir()) / HOOK_NAME).read_text(encoding="utf-8")[:2000])
+        line, at = data["line"], int(data["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    age = max(0, int(time.time()) - at)
+    if not isinstance(line, str) or (fresh is not None and age > fresh):
+        return None
+    return line, age
+
+
 def clear_credentials(rdir: Path | None = None) -> bool:
     rdir = rdir or remote_dir()
     gone = False

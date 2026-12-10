@@ -300,14 +300,16 @@ def test_hook_survives_bad_stdin(logged_in, wikis, capsys, monkeypatch, stdin):
 
 
 def test_hook_swallows_every_error_and_exits_zero(logged_in, wikis, capsys, monkeypatch):
-    def boom(*a):
+    def boom(*a, **k):
         raise RuntimeError("kaboom")
 
     monkeypatch.setattr(remote, "TRANSPORT", boom)
     code, cap = hook(capsys, monkeypatch, wikis.repo)
-    assert code == 0 and cap.out == "" and cap.err == ""
+    assert code == 0 and cap.err == "" and len(cap.out.strip().splitlines()) == 1
+    assert "sync failed" in cap.out and logged_in not in cap.out      # the failure is said, in one line
     monkeypatch.setattr(remotesync, "run_sync", boom)
-    assert hook(capsys, monkeypatch, wikis.repo)[0] == 0
+    code, cap = hook(capsys, monkeypatch, wikis.repo)
+    assert code == 0 and "sync failed - kaboom" in cap.out
 
 
 def test_hook_swallows_a_bad_flag_too(logged_in, capsys, monkeypatch):
@@ -327,7 +329,7 @@ def test_hook_stays_within_its_budget_when_the_server_hangs(logged_in, double, w
     code, cap = hook(capsys, monkeypatch, wikis.repo)
     elapsed = time.monotonic() - start
     release.set()
-    assert code == 0 and cap.out == "" and elapsed < 3
+    assert code == 0 and "did not finish" in cap.out and len(cap.out.strip().splitlines()) == 1 and elapsed < 3
     time.sleep(0.3)  # the abandoned worker wakes up, sees the deadline passed, applies nothing
     assert not list((syncstate.remote_dir() / "sync").glob("*.json"))
     c = wikis.conn()
@@ -502,9 +504,10 @@ def test_sync_without_an_origin_asks_for_a_key_and_sends_nothing_for_that_repo(l
     assert "my-repo" not in double.wikis and "global" in double.wikis  # the global wiki is unaffected
 
 
-def test_the_hook_skips_a_repo_with_no_origin_silently(logged_in, double, no_origin, capsys, monkeypatch):
+def test_the_hook_skips_a_repo_with_no_origin_and_says_how_to_name_it(logged_in, double, no_origin, capsys, monkeypatch):
     code, cap = hook(capsys, monkeypatch, no_origin.repo)
-    assert code == 0 and cap.out == "" and cap.err == ""
+    assert code == 0 and cap.err == "" and len(cap.out.strip().splitlines()) == 1
+    assert "has no wiki key" in cap.out and "`shapa remote sync --key KEY`" in cap.out
     assert "my-repo" not in double.wikis
 
 
