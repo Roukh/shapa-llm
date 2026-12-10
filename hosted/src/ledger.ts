@@ -8,7 +8,7 @@
 // aliases unique.
 
 import { type Device, needScope, needWiki, randomHex } from "./devices.js";
-import { fail } from "./errors.js";
+import { ApiError, fail } from "./errors.js";
 import { onFeatureClosed } from "./focus.js";
 import { BASELINE_EDIT_REFUSAL, budgetProblem, gateStage, kindProblem, tagProblem } from "./gates.js";
 import { checkAtomicRule } from "./atomic.js";
@@ -16,9 +16,9 @@ import { piiGate } from "./piigate.js";
 import { isStage0 } from "./pii.js";
 import { backlinkProject, projectLinks } from "./projectapi.js";
 import { documentTags, gateNewDocument, gateProjectNote, mergedBody, projectHolder, refusal } from "./projects.js";
-import { baselineKeepsEngineTags, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
+import { AGENT_DELETES_PER_HOUR, SURVIVOR_MIN_AGE_MS, baselineKeepsEngineTags, baselineKeepsEngineText, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
 import {
-  CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PATCH_FIELDS, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, projectOf,
+  AGENT_SOURCE_PREFIX, CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PATCH_FIELDS, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, projectOf,
   type CreateIn, type CreateType, type Data, type Kind, type Normalized, type PatchIn, type RecordWire,
 } from "./records.js";
 import { Repo, stampAfter, toNormalized, toWire, type Stored } from "./repo.js";
@@ -170,7 +170,9 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
     raw = { title: text, body: body.body ?? "", alias: body.alias ?? null, ...(body.mime ? { mime: body.mime } : {}) };
   } else {
     id = `${kind}1`;
-    raw = { summary: text, body: body.body ?? "", alias: body.alias ?? null };
+    // A rule an agent device writes keeps who wrote it: set here from the authenticated device (a create carries no `source`),
+    // so the session start can label an agent's stage-0 rule apart from the operator's.
+    raw = { summary: text, body: body.body ?? "", alias: body.alias ?? null, ...(kind === "R" && isBaseline(d) ? { source: AGENT_SOURCE_PREFIX + d.name } : {}) };
   }
   const built = wrap(() => buildData(kind, id, raw));
   guardPrinted(d, wiki, [body.path, body.alias, built.alias]);
@@ -277,6 +279,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
   guardPrinted(d, wiki, storedNames(rec));
   if (isBaseline(d) && k === "D" && rec.tags.includes(SKILL_TAG)) return agentEditSkill(repo, d, wiki, rec, p);
   baselineMayWrite(d, k, rec.tags);
+  baselineKeepsEngineText(d, k, rec.tags, p);
   if (hasBaseline(rec.tags) && k !== "N") fail("forbidden", BASELINE_EDIT_REFUSAL); // a note's stage:0 is access, not the baseline
   if (p.base_rev !== undefined && p.base_rev !== rec.rev) {
     fail("conflict", `${rec.id} is at rev ${rec.rev}, not ${p.base_rev}`, { current: toWire(rec) });
@@ -459,10 +462,39 @@ function survivorOf(repo: Repo, wiki: string, rec: Stored, ref: unknown): Stored
 }
 
 /** The tombstone of a delete. `device` (written by `repo.save`) is who deleted it, `updated` when; `data` is the
- *  survivor it was checked against, so the log reads from the tombstone alone (a sync pulls it as a deleted record). */
+ *  survivor it was checked against, so the log reads from the tombstone alone (a sync pulls it as a deleted record), and
+ *  `was` is what the record held (data, tags, alias, links: a body past `TOMBSTONE_BODY_MAX` characters is cut and `truncated`
+ *  is set, so a pulled tombstone stays under the client's record cap). Nothing reads `was` back yet: the operator restores
+ *  by hand from the store, or with a sync put of its content (the restore command is a deferred job). */
+export const TOMBSTONE_BODY_MAX = 100_000;
 function tombstone(rec: Stored, survivor: Stored | null): Normalized {
-  const data: Data = survivor ? { survivor: survivor.id, ...(survivor.uid ? { survivor_uid: survivor.uid } : {}) } : {};
+  const body = rec.data["body"];
+  const cut = typeof body === "string" && body.length > TOMBSTONE_BODY_MAX;
+  const was = { data: cut ? { ...rec.data, body: (body as string).slice(0, TOMBSTONE_BODY_MAX) } : rec.data, tags: rec.tags, alias: rec.alias, links: rec.links, ...(cut ? { truncated: true } : {}) };
+  const data: Data = { ...(survivor ? { survivor: survivor.id, ...(survivor.uid ? { survivor_uid: survivor.uid } : {}) } : {}), was };
   return { ...norm(rec), deleted: true, alias: "", data, tags: [], links: [], updated: stamp(rec.updated) };
+}
+
+/** What a delete answers with: the tombstone as logged, without the content it keeps (the caller just read it). */
+function tombstoneWire(saved: Stored): RecordWire {
+  const { was: _was, ...data } = saved.data as Data;
+  return toWire({ ...saved, data });
+}
+
+/** The extra limits on an agent (baseline) device's delete: a cap per hour (the tombstones this device wrote in the last hour,
+ *  read from the store), and a survivor that is not this device's own new record (a chain of deletes each naming the record
+ *  the last one created would leave nothing that was there before). */
+function agentDeleteLimits(repo: Repo, d: Device, sv: Stored): void {
+  const since = new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const n = Number(repo.raw.sql.exec(`SELECT COUNT(*) AS n FROM records WHERE device = ? AND deleted = 1 AND updated >= ?`, d.name, since).one()["n"]);
+  if (n >= AGENT_DELETES_PER_HOUR) {
+    throw new ApiError("rate_limited", `this device has deleted ${n} records in the last hour (the limit is ${AGENT_DELETES_PER_HOUR}): wait, or ask the operator to delete the rest`);
+  }
+  // A note carries no creation time, so its last edit stands for it.
+  const born = Date.parse(sv.created || sv.updated);
+  if (sv.device === d.name && Number.isFinite(born) && Date.now() - born < SURVIVOR_MIN_AGE_MS) {
+    fail("invalid", `survivor ${sv.id} was written by this device in the last ${SURVIVOR_MIN_AGE_MS / 60_000} minutes: name a record that was already there, or one another writer wrote`);
+  }
 }
 
 /** What an agent (baseline) device never deletes, on top of what it cannot read: the engine's records (the focus, a skill
@@ -485,7 +517,8 @@ export function deleteRecord(repo: Repo, d: Device, wiki: string, ref: string, s
   const rec = liveRecord(repo, wiki, ref);
   if (isBaseline(d)) agentMayDelete(d, wiki, rec);
   const sv = isBaseline(d) || survivor !== undefined ? survivorOf(repo, wiki, rec, survivor) : null;
-  return toWire(repo.save(wiki, tombstone(rec, sv), d.name, rec));
+  if (isBaseline(d) && sv) agentDeleteLimits(repo, d, sv);
+  return tombstoneWire(repo.save(wiki, tombstone(rec, sv), d.name, rec));
 }
 
 /** The MCP `delete` tool (the write scope). An agent (baseline) device removes any record it can read that
@@ -505,7 +538,8 @@ export function deleteOwn(repo: Repo, d: Device, wiki: string, ref: string, surv
     }
   }
   const sv = isBaseline(d) || survivor !== undefined ? survivorOf(repo, wiki, rec, survivor) : null;
-  return toWire(repo.save(wiki, tombstone(rec, sv), d.name, rec));
+  if (isBaseline(d) && sv) agentDeleteLimits(repo, d, sv);
+  return tombstoneWire(repo.save(wiki, tombstone(rec, sv), d.name, rec));
 }
 
 // --- the ledger view (MCP ledger_list, session instructions) ---------------------------------

@@ -124,6 +124,11 @@ def set_stage(conn: sqlite3.Connection, ident: str, stage: int) -> str:
         raise db.LedgerError("a stage applies to rules, memories and skill versions only")
     db.retag(conn, rid, add=[f"{db.STAGE_PREFIX}{n}"], drop_prefix=db.STAGE_PREFIX,
              drop=[db.STAGE_PROPOSED], privileged=True)
+    # Setting a stage is the operator taking the rule on: an agent's label (its `source`) goes, so the session start no
+    # longer marks it as agent-written. The privileged CLI is the only caller.
+    if rid[:1] in db.MRI_KINDS:
+        with db.write(conn):
+            conn.execute("UPDATE mri SET source = '' WHERE id = ? AND source LIKE ?", (rid, db.AGENT_SOURCE_PREFIX + "%"))
     return rid
 
 

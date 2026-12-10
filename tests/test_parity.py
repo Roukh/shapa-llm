@@ -167,6 +167,26 @@ def test_the_mempm_block_has_the_same_heading_keys_order_and_limits():
     assert consts["PRINCIPLE"] == "principle" and "principle" in db.LEARNING_TAGS
 
 
+def test_the_agent_label_of_a_p_entry_is_the_same_on_both_sides():
+    """An agent's rule opens its P entry with `[agent:NAME] `: the source prefix, the name cut to 24 safe characters, the shape."""
+    assert _consts()["AGENT_SOURCE_PREFIX"] == db.AGENT_SOURCE_PREFIX == "agent:"
+    assert _number("AGENT_LABEL_MAX") == bootstrap.AGENT_LABEL_MAX == 24
+    ts = _ts_files()
+    assert 'replace(/[^A-Za-z0-9._-]/g, "")' in ts and 'return `[${AGENT_SOURCE_PREFIX}${name}] `;' in ts
+    assert '|| "device"' in ts
+    assert bootstrap.agent_label("agent:a b]c<d>&\"é1") == "[agent:abcd1] "
+    assert bootstrap.agent_label("agent:" + "x" * 40) == "[agent:" + "x" * 24 + "] "
+    assert bootstrap.agent_label("agent:") == "[agent:device] " and bootstrap.agent_label("save") == "" == bootstrap.agent_label("")
+
+
+def test_the_agent_caps_of_the_worker_are_what_the_docs_say():
+    """The audit's limits (F27): 50 deletes an hour, a survivor 10 minutes old, an agent skill body of 256 KB."""
+    assert _number("AGENT_DELETES_PER_HOUR") == 50
+    assert re.search(r"\bconst SURVIVOR_MIN_AGE_MS\s*=\s*10 \* 60 \* 1000\s*;", _ts_files())
+    assert re.search(r"\bconst AGENT_SKILL_BODY_MAX\s*=\s*256 \* 1024\s*;", _ts_files())
+    assert _number("TOMBSTONE_BODY_MAX") == 100_000
+
+
 def test_the_cut_note_has_the_same_prefix_words_and_count_shape_on_both_sides():
     """The calls differ (CLI here, MCP tools there); the prefix, the per-key words and `N words (K)` do not."""
     assert _consts()["MEMPM_CUT"] == bootstrap.MEMPM_CUT == "MEMPM CUT: left out "

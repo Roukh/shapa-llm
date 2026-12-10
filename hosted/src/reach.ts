@@ -14,9 +14,14 @@ import type { Device } from "./devices.js";
 import { ApiError } from "./errors.js";
 import { LIMITS, NODE_TAG, PROJECT_PREFIX, SERIAL_PREFIX, isNodeAlias, normTags, type Kind } from "./records.js";
 import type { Stored } from "./repo.js";
-import { BASELINE_TAG, DECISION_TAG, IDEA_TAG, bucketOf, hasBaseline, isResearchNote, isSystemTag } from "./tags.js";
+import { BASELINE_TAG, DECISION_TAG, IDEA_TAG, LEARNING_PREFIXES, LEARNING_TAGS, bucketOf, hasBaseline, isResearchNote, isSystemTag } from "./tags.js";
 
-export const BASELINE_REFUSAL = "this device writes rules, notes, tasks, ideas, decisions and files";
+/** An agent device deletes at most this many records an hour, and names no survivor it wrote itself in the last
+ *  `SURVIVOR_MIN_AGE_MS` (ledger.ts `agentDeleteLimits`). */
+export const AGENT_DELETES_PER_HOUR = 50;
+export const SURVIVOR_MIN_AGE_MS = 10 * 60 * 1000;
+
+export const BASELINE_REFUSAL ="this device writes rules, notes, tasks, ideas, decisions and files";
 
 export const isBaseline = (d: Device): boolean => d.reach === "baseline";
 
@@ -101,6 +106,23 @@ export function baselineKeepsEngineTags(d: Device, held: readonly string[], next
   }
 }
 
+/** Whether a tag is the learning loop's own (`db.LEARNING_TAGS` and prefixes, here `LEARNING_TAGS` and `LEARNING_PREFIXES`). */
+const isLearningTag = (t: string): boolean => LEARNING_TAGS.includes(t) || LEARNING_PREFIXES.some((p) => t.startsWith(p));
+
+/** The words of two records an agent device never rewrites, because something downstream reads them as the operator's:
+ *  an issue row of the learning loop (`learn` turns an `Operator:` line of its body into a principle), and a record that holds
+ *  a serial (the serial bundle prints its title and body into the builder's session). Its tags are a separate matter
+ *  (`baselineKeepsEngineTags`, `guardSerial`). `p` is the edit as sent. */
+export function baselineKeepsEngineText(d: Device, kind: Kind, held: readonly string[], p: { summary?: unknown; title?: unknown; body?: unknown }): void {
+  if (!isBaseline(d) || (p.summary === undefined && p.title === undefined && p.body === undefined)) return;
+  if (kind === "I" && held.some(isLearningTag)) {
+    throw new ApiError("forbidden", "this device does not rewrite a correction or other learning-loop issue: its words become principles (the operator edits it)");
+  }
+  if (held.some((t) => t.startsWith(SERIAL_PREFIX))) {
+    throw new ApiError("forbidden", "this device does not rewrite a serial task: its title and body are printed into a builder's session (the operator edits it)");
+  }
+}
+
 /** The access marker of a note: a baseline device reads only notes that carry `stage:0`. It is put on every note a baseline
  *  device creates (so it can read its own back); it may take the marker off a note it reads, which hides that note from
  *  baseline devices (research notes never load at stage 0). A note under `research/` never
@@ -135,7 +157,9 @@ export function guardNodeSync(d: Device, tags: readonly string[], alias: unknown
  *  through any edit. `held` is the record's tags before the write, [] for a create. */
 export function guardSerial(d: Device, held: readonly string[], next: readonly string[], viaSync: boolean): void {
   const added = next.find((t) => t.startsWith(SERIAL_PREFIX) && !held.includes(t));
-  if (added === undefined || (viaSync && mayWritePrinted(d))) return;
+  // An agent device does not drop one either: a task with no serial is a task whose title and body it may rewrite.
+  const dropped = isBaseline(d) ? held.find((t) => t.startsWith(SERIAL_PREFIX) && !next.includes(t)) : undefined;
+  if ((added === undefined && dropped === undefined) || (viaSync && mayWritePrinted(d))) return;
   throw new ApiError("forbidden", "a serial is allocated by the operator's CLI (`shapa serial set T<n>`) and arrives by the operator's sync, never by the API or MCP");
 }
 

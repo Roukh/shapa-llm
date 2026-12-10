@@ -95,6 +95,11 @@ PROPOSED_PREFIX = "stage-proposed:"
 STAGE_PROPOSED = PROPOSED_PREFIX + "0"
 STAGE_MAX = 9
 MAX_TAGS = 100  # tags on one record, as the wire format (syncrec) allows
+#: The ``source`` of a rule an agent writes (the local MCP ``save``): ``agent:mcp``. The Worker sets ``agent:<device name>`` on
+#: the same field from the authenticated device (``records.ts`` ``AGENT_SOURCE_PREFIX``; tests/test_parity.py). A caller never
+#: sets it, and the session start labels a rule that carries it as agent-written.
+AGENT_SOURCE_PREFIX = "agent:"
+AGENT_SOURCE = AGENT_SOURCE_PREFIX + "mcp"
 BASELINE_BUDGET = 6000  # characters of the global wiki's stage-0 set; the Worker holds the same constant
 _STAGE_RE = re.compile(r"^stage:[0-9]$")
 #: A note under this folder never carries the hosted store's access marker ``stage:0`` (operator, 2026-12-10).

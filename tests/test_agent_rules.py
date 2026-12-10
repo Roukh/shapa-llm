@@ -76,3 +76,50 @@ def test_forged_learning_tags_and_supersedes_stay_refused(wikis, g):
         assert "error" in out, t
     out = call("save", {"scope": "global", "type": "rule", "summary": "Supersede attempt", "body": "x", "supersedes": ["R1"]}, wikis)
     assert "error" in out and "CLI" in out["error"]
+
+
+# F27 / H1: an agent's stage-0 rule loads at every session start, labelled as the agent's until the operator adopts it.
+
+def _p_texts(wikis):
+    line = next((ln for ln in bootstrap.build_context(start=wikis.repo).splitlines() if ln.startswith('{"P":')), None)
+    return [e[2] for e in json.loads(line)["P"]] if line else []
+
+
+def test_an_agents_stage_zero_rule_carries_its_source_and_is_labelled_in_the_session_start(wikis, g):
+    g.close()
+    out = call("save", {"scope": "global", "type": "rule", "summary": "Check the diff before you say it is done",
+                        "body": "x", "tags": ["stage:0"], "source": "operator"}, wikis)  # a caller-supplied source is ignored
+    assert "error" not in out, out
+    g = wikis.conn(wikis.global_wiki)
+    assert g.execute("SELECT source FROM mri WHERE id = ?", (out["id"],)).fetchone()[0] == "agent:mcp"
+    db.add_row(g, "R", "Name the file in every report", "x", tags=["stage:0"], privileged=True, source="save")
+    g.close()
+    texts = _p_texts(wikis)
+    assert "[agent:mcp] Check the diff before you say it is done" in texts
+    assert "Name the file in every report" in texts                      # the operator's own rule has no label
+    assert "[agent:NAME] ones an agent's" in bootstrap.MEMPM_HEAD
+
+
+def test_the_operator_adopts_an_agents_rule_with_stage_set_and_the_label_goes(wikis, g):
+    from shapa import stages
+
+    g.close()
+    out = call("save", {"scope": "global", "type": "rule", "summary": "Run the tests before you commit", "body": "x",
+                        "tags": ["stage:0"]}, wikis)
+    g = wikis.conn(wikis.global_wiki)
+    assert "[agent:mcp] Run the tests before you commit" in _p_texts(wikis)
+    stages.set_stage(g, out["id"], 0)
+    assert g.execute("SELECT source FROM mri WHERE id = ?", (out["id"],)).fetchone()[0] == ""
+    g.close()
+    assert "Run the tests before you commit" in _p_texts(wikis)
+    # and `stage clear` takes an agent's rule off the baseline altogether
+    g = wikis.conn(wikis.global_wiki)
+    stages.clear_stage(g, out["id"])
+    g.close()
+    assert not any("Run the tests before you commit" in t for t in _p_texts(wikis))
+
+
+def test_a_rule_the_cli_writes_keeps_its_plain_source_and_no_label(wikis, g):
+    rid, _ = db.add_row(g, "R", "Quote the error before you fix it", "x", tags=["stage:0"], privileged=True, source="save")
+    assert g.execute("SELECT source FROM mri WHERE id = ?", (rid,)).fetchone()[0] == "save"
+    assert bootstrap.agent_label("save") == ""

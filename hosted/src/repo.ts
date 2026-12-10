@@ -39,6 +39,8 @@ export interface Brief {
   text: string;
   status: string;
   head: string;
+  /** The row's `source` (who wrote it: `agent:NAME` for an agent device's rule), "" when none. */
+  source: string;
 }
 
 export interface WikiRow {
@@ -349,7 +351,7 @@ export class Repo {
     const r = this.sql.exec(
       `SELECT id, kind, rev, created, updated, tags, alias,
               COALESCE(json_extract(data, '$.summary'), json_extract(data, '$.title'), '') AS text,
-              COALESCE(json_extract(data, '$.status'), '') AS status,
+              COALESCE(json_extract(data, '$.status'), '') AS status, COALESCE(json_extract(data, '$.source'), '') AS source,
               CASE WHEN ? > 0 THEN substr(COALESCE(json_extract(data, '$.body'), ''), 1, ?) ELSE '' END AS head
          FROM records WHERE wiki = ? AND id = ? AND deleted = 0${this.vis()}`,
       headChars, headChars, wiki, id,
@@ -357,7 +359,7 @@ export class Repo {
     if (!r) return null;
     return {
       id: r["id"] as string, kind: r["kind"] as Kind, rev: r["rev"] as number, created: r["created"] as string, updated: r["updated"] as string,
-      tags: JSON.parse(r["tags"] as string) as string[], alias: r["alias"] as string, text: String(r["text"] ?? ""), status: String(r["status"] ?? ""), head: String(r["head"] ?? ""),
+      tags: JSON.parse(r["tags"] as string) as string[], alias: r["alias"] as string, text: String(r["text"] ?? ""), status: String(r["status"] ?? ""), head: String(r["head"] ?? ""), source: String(r["source"] ?? ""),
     };
   }
 

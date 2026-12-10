@@ -414,7 +414,7 @@ def test_a_principle_learned_in_repo_a_is_a_violation_in_repo_b_and_served_there
     text = bootstrap.build_context(start=b)
     assert [e[0::2] for e in mempm(text)["P"]] == [["R1", PNPM_RULE]]
     c = make_repo(tmp_path, "repo-c")
-    small = bootstrap.build_context(start=c, budget=2400)
+    small = bootstrap.build_context(start=c, budget=2450)  # the MEMPM head names the [agent:NAME] label: 27 characters more than it was
     assert PNPM_RULE in small and len(small) <= 2600
 
 

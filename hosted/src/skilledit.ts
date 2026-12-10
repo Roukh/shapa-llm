@@ -12,12 +12,14 @@ import { fail } from "./errors.js";
 import { budgetProblem } from "./gates.js";
 import type { Patched } from "./ledger.js";
 import { piiGate } from "./piigate.js";
-import { DOC_BODY_MAX, Invalid, SKILL_TAG, buildData, normTags, nowIso, oneLine, type Normalized, type PatchIn } from "./records.js";
+import { AGENT_SOURCE_PREFIX, Invalid, SKILL_TAG, buildData, normTags, nowIso, oneLine, type Normalized, type PatchIn } from "./records.js";
 import { stampAfter, toNormalized, toWire, type Repo, type Stored } from "./repo.js";
 import { DESCRIPTION_MAX, compose, headOf, splitSkill, toVersion } from "./skills.js";
 
 /** Versions of one skill an agent may pile up before the operator has to prune. */
 export const MAX_SKILL_VERSIONS = 100;
+/** The most an agent-written skill body may hold, in bytes (256 KB; the operator's mirrored files keep the document's 1 MB). */
+export const AGENT_SKILL_BODY_MAX = 256 * 1024;
 
 const sameTags = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((t) => b.includes(t));
 
@@ -47,6 +49,8 @@ export function agentEditSkill(repo: Repo, d: Device, wiki: string, rec: Stored,
   if (extra.length) fail("invalid", `a skill is edited through body only (the SKILL.md text); ${extra.join(", ")} cannot be set`);
   if (p.tags !== undefined && !sameTags(normTags(p.tags), rec.tags)) fail("forbidden", "a skill's tags (name, version, status) are the engine's: send body only");
   if (p.body === undefined) fail("invalid", "nothing to update: send body, the new SKILL.md text (frontmatter name and description, then the text)");
+  // An agent's edit goes live at once, so its size is capped well under the 1 MB a document may hold (checked on what was sent, before any parsing).
+  if (new TextEncoder().encode(p.body).length > AGENT_SKILL_BODY_MAX) fail("invalid", `a skill body written by a device is at most ${AGENT_SKILL_BODY_MAX / 1024} KB (the operator's skill files may be larger)`);
   if (rows.length >= MAX_SKILL_VERSIONS) fail("conflict", `${name} already holds ${rows.length} versions: the operator prunes old ones before a device adds more`);
 
   const old = toVersion(rec)!;
@@ -59,7 +63,7 @@ export function agentEditSkill(repo: Repo, d: Device, wiki: string, rec: Stored,
   if (!description) fail("invalid", "a skill needs a one-line description (frontmatter `description:`)");
   if (!parsed.body) fail("invalid", "a skill needs text after its frontmatter");
   const text = compose(name, description, parsed.body);
-  if (new TextEncoder().encode(text).length > DOC_BODY_MAX) fail("invalid", "a skill body is at most 1 MB");
+  if (new TextEncoder().encode(text).length > AGENT_SKILL_BODY_MAX) fail("invalid", `a skill body written by a device is at most ${AGENT_SKILL_BODY_MAX / 1024} KB`);
   if (text === compose(name, old.description, old.body)) return { record: toWire(rec), unchanged: true };
 
   const version = Math.max(...rows.map((r) => r.version)) + 1;
@@ -71,7 +75,7 @@ export function agentEditSkill(repo: Repo, d: Device, wiki: string, rec: Stored,
   const alias = `skill:${name}.v${version}`;
   let built;
   try {
-    built = buildData("D", id, { title: `${name} v${version}`, body: text, alias: repo.aliasHolder(wiki, alias) ? "" : alias, mime: "text/markdown", source: `agent:${d.name}` });
+    built = buildData("D", id, { title: `${name} v${version}`, body: text, alias: repo.aliasHolder(wiki, alias) ? "" : alias, mime: "text/markdown", source: AGENT_SOURCE_PREFIX + d.name });
   } catch (e) {
     if (e instanceof Invalid) fail("invalid", e.message);
     throw e;

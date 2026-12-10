@@ -37,6 +37,8 @@ const DDL: string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS records_uid ON records (wiki, uid) WHERE uid != ''`,
   `CREATE UNIQUE INDEX IF NOT EXISTS records_alias ON records (wiki, alias) WHERE alias != '' AND deleted = 0`,
   `CREATE INDEX IF NOT EXISTS records_alias_any ON records (alias) WHERE alias != ''`,
+  // An agent device's deletes in the last hour (its hourly cap counts tombstones by device).
+  `CREATE INDEX IF NOT EXISTS records_tombs ON records (device, updated) WHERE deleted = 1`,
   // `get` by id across wikis: without it the lookup scans every record.
   `CREATE INDEX IF NOT EXISTS records_id_any ON records (id)`,
   // Full-text index over live records only; rowid = records.seq. Columns: title/summary, body, tags, ids.

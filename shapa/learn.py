@@ -1486,7 +1486,8 @@ def write_rule(root, label: str, summary: str, body: str, tags, *, alias: str | 
         lines = supersede_lines(olds)
         full = _join_body([body] if body else [], lines)
         rid, created = db.add_row(conn, "R", summary, full, tags=list(tags or []), alias=alias or None,
-                                  source="save", privileged=privileged, agent_stage0=agent_stage0, now=now)
+                                  source=db.AGENT_SOURCE if agent_stage0 else "save", privileged=privileged,
+                                  agent_stage0=agent_stage0, now=now)
         gone = retire([target], target, conn, olds, rid)
         _post_write(target, rid, now, local=False)
         return {"id": rid, "created": created, "superseded": gone}

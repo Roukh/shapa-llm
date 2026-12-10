@@ -487,6 +487,12 @@ export const MAX_FIRES = 3;
 export const FOCUS_ALIAS = "focus";
 export const FOCUS_TAG = "focus";
 export const SKILL_TAG = "skill";
+
+/** The `source` of what an agent (baseline) device writes where the writer matters: a rule (so the session start labels it
+ *  agent-written) and a skill version. The SERVER sets it from the authenticated device, never the caller (a create or edit
+ *  carries no `source` field), so it is not forgeable. The local engine's `db.AGENT_SOURCE_PREFIX` is the same string
+ *  (tests/test_parity.py). */
+export const AGENT_SOURCE_PREFIX = "agent:";
 /** A repo node (the local engine's `node.py`): hidden from a baseline device, written only by the operator's sync.
  *  Not plain `node`: a wiki's own Node.js topic must not collide. */
 export const NODE_TAG = "shapa-node";
