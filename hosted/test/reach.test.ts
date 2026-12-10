@@ -47,7 +47,7 @@ async function seed(): Promise<World> {
   const feature = await create(op, w, { type: "feature", title: "VISIBLE-FEATURE" });
   const job = await create(op, w, { type: "job", title: "VISIBLE-JOB", parent: feature.body.id });
   // A note is visible to a baseline device only with the access marker stage:0; the other two are hidden from it.
-  const note = await create(op, w, { type: "note", path: "research/visible.md", body: "VISIBLE-NOTE", tags: ["shared-tag", "stage:0"] });
+  const note = await create(op, w, { type: "note", path: "arch/visible.md", body: "VISIBLE-NOTE", tags: ["shared-tag", "stage:0"] });
   expect((await create(op, w, { type: "note", path: "research/hidden-plain.md", body: `${HIDDEN}-NOTE`, tags: ["hidden-only-tag", "shared-tag"] })).status).toBe(201);
   expect((await create(op, w, { type: "note", path: "research/hidden-project.md", body: `${HIDDEN}-PROJECT-NOTE`, tags: [`project:${project}`] })).status).toBe(201);
   const doc = await create(op, w, { type: "document", title: "VISIBLE-DOC", body: "text", project, tags: ["shared-tag"] });

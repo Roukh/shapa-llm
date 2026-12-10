@@ -283,7 +283,8 @@ def _overlay_note_tags(local: dict[str, dict], state: dict) -> None:
     for rid, tags in state.get("note_tags", {}).items():
         rec = local.get(rid)
         if rec is not None and rec["kind"] == "N":
-            local[rid] = {**rec, "tags": list(tags)}
+            # a note under research/ never pushes the access marker back, whatever an older state still holds
+            local[rid] = {**rec, "tags": syncrec.note_tags(rid, tags)}
 
 
 def _open_readonly(db_file: Path) -> sqlite3.Connection:

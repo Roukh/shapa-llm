@@ -193,8 +193,11 @@ def load_state(path: Path, key: str, url: str) -> dict:
     # a note is a file with no tags of its own: the server's (the access marker `stage:0`, its project)
     # are kept here so a local edit pushes them back unchanged
     held = data.get("note_tags")
-    data["note_tags"] = ({k: [t for t in v if isinstance(t, str)][:100] for k, v in held.items()
-                          if isinstance(k, str) and isinstance(v, list) and v}
+    # (never the access marker on a note under research/: a state written before that rule may still hold it)
+    data["note_tags"] = ({k: kept for k, v in held.items()
+                          if isinstance(k, str) and isinstance(v, list)
+                          and (kept := [t for t in v if isinstance(t, str)
+                                        and not (t == "stage:0" and k.startswith("research/"))][:100])}
                          if isinstance(held, dict) else {})
     return data
 

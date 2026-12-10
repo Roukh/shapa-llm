@@ -62,6 +62,14 @@ export function stageOf(tags: readonly string[]): number | null {
 
 export const hasBaseline = (tags: readonly string[]): boolean => tags.includes(BASELINE_TAG);
 
+/** The folder whose notes never carry the access marker (operator, 2026-12-10): a baseline device never reads research. */
+export const RESEARCH_PREFIX = "research/";
+/** Whether a record is a note under `research/`. Note ids are validated ASCII paths (`isNoteId`: one lowercase `research/`
+ *  folder, a plain file name), so a prefix test is exact: `Research/x.md`, `./research/x.md` and `research/../x.md` are no note id at all. */
+export const isResearchNote = (kind: Kind, id: string): boolean => kind === "N" && id.startsWith(RESEARCH_PREFIX);
+export const withoutMarker = (tags: readonly string[]): string[] => tags.filter((t) => t !== BASELINE_TAG);
+export const RESEARCH_MARKER_NOTICE = "notes under research/ never carry stage:0: the marker was not stored";
+
 /** `rank:N` (1-999) on a feature or task: lower first. */
 export function rankOf(tags: readonly string[]): number | null {
   for (const t of tags) {

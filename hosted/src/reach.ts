@@ -11,7 +11,7 @@ import type { Device } from "./devices.js";
 import { ApiError } from "./errors.js";
 import { LIMITS, NODE_TAG, PROJECT_PREFIX, isNodeAlias, normTags, type Kind } from "./records.js";
 import type { Stored } from "./repo.js";
-import { BASELINE_TAG, DECISION_TAG, IDEA_TAG, hasBaseline, isStagedKind, isSystemTag } from "./tags.js";
+import { BASELINE_TAG, DECISION_TAG, IDEA_TAG, hasBaseline, isResearchNote, isStagedKind, isSystemTag } from "./tags.js";
 
 export const BASELINE_REFUSAL = "this device writes notes, tasks, ideas, decisions and files";
 
@@ -87,13 +87,15 @@ export function baselineKeepsEngineTags(d: Device, held: readonly string[], next
 }
 
 /** The access marker of a note: a baseline device reads only notes that carry `stage:0`. It is put on every note a baseline
- *  device creates (so it can read its own back) and it never takes the marker off a note. */
-export function withAccessMarker(d: Device, kind: Kind, tags: string[]): string[] {
-  if (!isBaseline(d) || kind !== "N" || tags.includes(BASELINE_TAG)) return tags;
+ *  device creates (so it can read its own back) and it never takes the marker off a note. A note under `research/` never
+ *  gets it (a baseline device does not read research): `path` is the new note's id. */
+export function withAccessMarker(d: Device, kind: Kind, tags: string[], path?: string): string[] {
+  if (!isBaseline(d) || kind !== "N" || tags.includes(BASELINE_TAG) || isResearchNote(kind, String(path ?? ""))) return tags;
   return normTags([...tags.slice(0, LIMITS.tags - 1), BASELINE_TAG]);
 }
 
-export function baselineKeepsAccess(d: Device, kind: Kind, held: readonly string[], next: readonly string[]): void {
+export function baselineKeepsAccess(d: Device, kind: Kind, held: readonly string[], next: readonly string[], id = ""): void {
+  if (isResearchNote(kind, id)) return; // a research note carries no marker to keep (Repo.save strips any)
   if (isBaseline(d) && kind === "N" && hasBaseline(held) && !hasBaseline(next)) {
     throw new ApiError("forbidden", "a note this device reads keeps its stage:0 marker: this device does not remove it");
   }

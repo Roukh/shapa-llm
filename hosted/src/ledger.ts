@@ -23,7 +23,7 @@ import {
 } from "./records.js";
 import { Repo, stampAfter, toNormalized, toWire, type Stored } from "./repo.js";
 import { lessonFromRow } from "./skills.js";
-import { OWNER_TAGS, hasBaseline, projectKeyOf } from "./tags.js";
+import { OWNER_TAGS, RESEARCH_MARKER_NOTICE, hasBaseline, isResearchNote, projectKeyOf, withoutMarker } from "./tags.js";
 
 const TYPE_KIND: Record<CreateType, Kind> = {
   feature: "F", job: "J", task: "T", human_task: "T", agent_task: "T", memory: "M", idea: "M", decision: "M", rule: "R", issue: "I", document: "D", note: "N",
@@ -142,7 +142,13 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   if (body.parent !== undefined && kind === "F") fail("invalid", "a feature has no parent");
   const gated = gateStage({ stored: null, next: tags, privileged: false, kind });
   if ("error" in gated) fail("forbidden", gated.error);
-  tags = withAccessMarker(d, kind, gated.tags);
+  tags = withAccessMarker(d, kind, gated.tags, body.path);
+  // A note under research/ never carries the access marker, whoever asks (dropped before the personal-data gate: it is no stage-0 write).
+  let notice = gated.notice;
+  if (isResearchNote(kind, String(body.path ?? "")) && hasBaseline(tags)) {
+    tags = withoutMarker(tags);
+    notice = notice ?? RESEARCH_MARKER_NOTICE;
+  }
   // Personal and sensitive data never enters a wiki through an app (and never stage 0): refused with the category named.
   const warnings = piiGate([body.title, body.summary, body.body, body.alias, body.path, body.mime, body.project], tags);
   const warn = (c: Created): Created => (warnings.length ? { ...c, warnings } : c);
@@ -216,7 +222,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   // A lesson is filed into a skill only from the operator's own writers: never from a baseline device.
   if ((kind === "M" || kind === "R" || kind === "I") && !isBaseline(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
   if (kind === "D" && projectOf(tags)) backlinkProject(repo, wiki, saved, d.name);
-  return warn({ record: toWire(saved), created: true, ...(gated.notice ? { notice: gated.notice } : {}) });
+  return warn({ record: toWire(saved), created: true, ...(notice ? { notice } : {}) });
 }
 
 // --- read -----------------------------------------------------------------------------------
@@ -275,7 +281,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
     baselineMayWrite(d, k, nextTags);
     baselineKeepsRank(d, rec.tags, nextTags);
     baselineKeepsEngineTags(d, rec.tags, nextTags, k);
-    baselineKeepsAccess(d, k, rec.tags, nextTags);
+    baselineKeepsAccess(d, k, rec.tags, nextTags, rec.id);
     if (k === "D") {
       // The focus and skill tags make a record the engine's: no edit adds or removes one (a focus
       // record retagged `skill` would be an active skill version), and the focus record's tags are fixed.
@@ -287,6 +293,10 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
     if ("error" in gated) fail("forbidden", gated.error);
     nextTags = gated.tags;
     notice = gated.notice;
+    if (isResearchNote(k, rec.id) && hasBaseline(nextTags)) {
+      nextTags = withoutMarker(nextTags);
+      notice = notice ?? RESEARCH_MARKER_NOTICE;
+    }
   }
   // The personal-data gate over the MERGED record: every text field as it will be stored, the ones this edit leaves alone
   // included (a value spread over an old field and a new one, or text already held that a new stage tag now covers).

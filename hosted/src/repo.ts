@@ -5,7 +5,7 @@ import { ApiError } from "./errors.js";
 import { COUNTER_KINDS, MAX_COUNTER, TYPE_NAMES, nowIso, type Data, type Kind, type Link, type Normalized, type RecordWire } from "./records.js";
 import { hiddenKeys, readNodes } from "./nodes.js";
 import { reindexRelations, type IndexRow } from "./relations.js";
-import { baseVisible } from "./tags.js";
+import { BASELINE_TAG, baseVisible, isResearchNote, withoutMarker } from "./tags.js";
 
 import type { Reach } from "./devices.js";
 
@@ -229,6 +229,8 @@ export class Repo {
   /** Insert or replace a record body and give it the next global rev. A uid never changes. */
   save(wiki: string, n: Normalized, device: string, existing: Stored | null): Stored {
     if (existing && existing.uid !== n.uid) throw new Error("a record uid is immutable");
+    // The one place every write passes (REST, MCP, sync, the engine's own): a research note never keeps the access marker.
+    if (isResearchNote(n.kind, n.id) && n.tags.includes(BASELINE_TAG)) n = { ...n, tags: withoutMarker(n.tags) };
     const before = existing ? this.indexRow(existing.seq) : null;
     const rev = this.bumpRev();
     const vis = baseVisible(n.kind, n.tags, wiki) ? 1 : 0;

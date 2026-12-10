@@ -93,6 +93,8 @@ STAGE_MAX = 9
 MAX_TAGS = 100  # tags on one record, as the wire format (syncrec) allows
 BASELINE_BUDGET = 6000  # characters of the global wiki's stage-0 set; the Worker holds the same constant
 _STAGE_RE = re.compile(r"^stage:[0-9]$")
+#: A note under this folder never carries the hosted store's access marker ``stage:0`` (operator, 2026-12-10).
+RESEARCH_PREFIX = "research/"
 #: Tags that belong to the engine, never shown as topics. One list for every surface.
 OWNER_TAGS = {"human_task": "human", "agent_task": "agent"}
 IDEA_TAG = "idea"
@@ -911,10 +913,17 @@ def takes_stage(letter: str, tags=()) -> bool:
     return letter in ("M", "R") or (letter == DOC_KIND and SKILL_TAG in tags)
 
 
-def check_stage_tags(tags, letter: str) -> None:
+def is_research_note(note_id) -> bool:
+    """Is *note_id* a note path under ``research/``? Note ids are validated ASCII paths (``syncrec.is_note_id``),
+    so ``Research/x.md``, ``./research/x.md`` and ``research/../x.md`` are no note id at all."""
+    return isinstance(note_id, str) and note_id.startswith(RESEARCH_PREFIX)
+
+
+def check_stage_tags(tags, letter: str, note_id=None) -> None:
     """The stage tags of one record are well formed: at most one ``stage:N`` (N one ASCII digit),
     ``stage-proposed:0`` only as that spelling and never beside a stage, and only on a record that
-    takes a stage. Raises :class:`LedgerError`."""
+    takes a stage. A note (*note_id* its path) under ``research/`` takes no stage tag at all.
+    Raises :class:`LedgerError`."""
     tags = list(tags)
     staged = [t for t in tags if t.startswith(STAGE_PREFIX)]
     proposed = [t for t in tags if t.startswith(PROPOSED_PREFIX)]
@@ -926,6 +935,8 @@ def check_stage_tags(tags, letter: str) -> None:
         # the notes that carry it), not the baseline: the one stage tag a note takes, never a proposal.
         if proposed or any(t != f"{STAGE_PREFIX}0" for t in staged):
             raise LedgerError("a note takes only the access marker stage:0")
+        if staged and is_research_note(note_id):
+            raise LedgerError("a note under research/ never carries the access marker stage:0")
         return
     if len(set(staged)) > 1:
         raise LedgerError("a record has at most one stage (`shapa stage set ID N` changes it)")
