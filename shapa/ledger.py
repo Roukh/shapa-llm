@@ -628,6 +628,9 @@ def ledger_main(argv: list[str]) -> int:
     add("hook-start", help="SessionStart hook: reconcile merged features")
     sw = add("sweep", help="after-feature cleanup of the database")
     sw.add_argument("--scope", choices=["repo", "global"], default="repo")
+    au = add("audit", help="the security-audit queue: `audit add|next|done|list` (one audit at a time per repo, a "
+                           "feature's audit covers its whole branch); see `shapa ledger audit -h`")
+    au.add_argument("rest", nargs=argparse.REMAINDER)
     sc = add("scrub", help="replace private terms in every text column")
     sc.add_argument("--term", action="append", default=[])
     sc.add_argument("--scope", choices=["repo", "global"], default="repo")
@@ -668,6 +671,10 @@ def ledger_main(argv: list[str]) -> int:
         _hook_print(lines, "PostToolUse" if cmd == "hook-posttool" else "SessionStart")
         return 0
 
+    if cmd == "audit":
+        from shapa import auditqueue
+
+        return auditqueue.main(args.rest, args.cwd)
     if cmd == "on-merge":
         for line in on_merge(args.cwd, args.branch):
             print(line)
