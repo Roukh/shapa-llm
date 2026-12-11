@@ -6,9 +6,11 @@ repo's wiki key, alias ``node:KEY``, mime ``application/json``) whose body is co
 
     {"key", "updated", "northstar", "fires": [...], "principles": [[id, date, text], ...],
      "mistakes": N, "counts": {"rules", "memories", "issues", "open_tasks"},
-     "path": [group, ...], "type", "read_stage", "global_access"}
+     "path": [group, ...], "type", "read_stage", "global_access", "origin"}
 
-``path``, ``type``, ``read_stage`` and ``global_access`` are the repo's place in the hierarchy
+``origin`` is the repo's ``host/owner/repo`` git origin (``""`` when it has none or only a local path): what ties a tree key to a
+checkout on a machine (``shapa update``), since a folder name alone proves nothing. ``path``, ``type``, ``read_stage`` and
+``global_access`` are the repo's place in the hierarchy
 (:mod:`shapa.hierarchy`): the groups above it, its type, the lowest device stage that may read it on the hosted
 store and the highest global stage it reads (``null`` unset). A node written before them reads with the defaults
 (no path, no type, stage 0, unset). ``principles`` are the repo wiki's own principles (project and subproject scope, newest first, at most
@@ -70,6 +72,7 @@ SOURCE = "node"            # an unprivileged writer cannot set it together with 
 MIME = "application/json"
 _KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,79}$")
 _ID_RE = re.compile(r"^[A-Z][1-9][0-9]{0,8}$")
+_ORIGIN_RE = re.compile(r"[A-Za-z0-9._-]{1,100}(:\d{1,5})?(/[A-Za-z0-9._~-]{1,100}){1,6}")   # what remotesync.git_origin returns
 _DATE_RE = re.compile(r"^\d{4}-\d\d-\d\d$")
 _PROMOTE_SQL = "CREATE TABLE IF NOT EXISTS n_promoted (fp TEXT PRIMARY KEY, ts TEXT NOT NULL)"
 
@@ -94,8 +97,10 @@ def node_key(root) -> str:
 
 
 def place(root, key: str, groot=None) -> dict:
-    """The repo's place in the hierarchy for its node: ``{path, type, read_stage, global_access}``. A broken
-    config reads as the defaults: a node is never refused for it."""
+    """The repo's place in the hierarchy for its node, and its git origin: ``{path, type, read_stage, global_access, origin}``. A
+    broken config reads as the defaults: a node is never refused for it."""
+    from shapa import remotesync
+
     try:
         repo = hierarchy.load_repo(root)
     except hierarchy.HierarchyError:
@@ -105,7 +110,7 @@ def place(root, key: str, groot=None) -> dict:
     except hierarchy.HierarchyError:
         path = []
     return {"path": path, "type": repo["type"] or "", "read_stage": repo["read_stage"],
-            "global_access": repo["global_access"]}
+            "global_access": repo["global_access"], "origin": remotesync.git_origin(root)}
 
 
 # --- the node ----------------------------------------------------------------------------------------
@@ -187,6 +192,7 @@ def parse(doc: db.Doc, expect_key: str | None = None) -> dict | None:
     fires = raw.get("fires") if isinstance(raw.get("fires"), list) else []
     path = raw.get("path") if isinstance(raw.get("path"), list) else []
     typ = raw.get("type") if isinstance(raw.get("type"), str) else ""
+    origin = raw.get("origin")
     return {"key": raw["key"], "updated": raw["updated"][:32],
             "northstar": learn.flatten(str(raw.get("northstar") or ""), 240),
             "fires": [learn.flatten(str(f), 160) for f in fires[:3] if isinstance(f, str)],
@@ -195,7 +201,8 @@ def parse(doc: db.Doc, expect_key: str | None = None) -> dict | None:
                        if isinstance(counts.get(k), int)},
             "path": [p for p in path[:MAX_PATH] if isinstance(p, str) and hierarchy.NAME_RE.match(p)],
             "type": typ if hierarchy.NAME_RE.match(typ) else "",
-            "read_stage": _stage(raw.get("read_stage"), 0), "global_access": _stage(raw.get("global_access"), None)}
+            "read_stage": _stage(raw.get("read_stage"), 0), "global_access": _stage(raw.get("global_access"), None),
+            "origin": origin if isinstance(origin, str) and _ORIGIN_RE.fullmatch(origin) else ""}
 
 
 def _stage(value, default):

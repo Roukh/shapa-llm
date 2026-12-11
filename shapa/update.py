@@ -2,7 +2,17 @@
 
 ::
 
-    shapa update [--dry-run] [--local] [--yes] [--json] [--checkout DIR] [--trust WIKI] [--url URL]
+    shapa update [--dry-run] [--local] [--yes] [--json] [--checkout DIR] [--trust WIKI] [--url URL] [--keep-clones]
+
+The tree: every repo linked in the global wiki's ``shapa.toml`` tree is resolved to the wiki of its PRIMARY checkout on this
+machine (the registry, then the folders next to a resolved checkout; ``resolve_tree``), trusted because the tree is the operator's
+own config, and treated in order: upgraded (the items that need the shapa-upgrade skill are named), classified until the model pass
+has seen every record it can place (a measured time and call budget per run; the rest, and the records the model cannot place, are
+counted, never silent), and synced, a first sync included. One line per repo closes the run: ``done``, ``skipped`` (no checkout
+here, a wiki that is not safe to treat, nothing to do) or ``failed`` with the reason; one repo's failure never stops the others.
+Worktree and clone wikis (under a ``.worktrees`` or ``agent-*`` folder, in a temp folder, a linked worktree, or a checkout of a
+repository another checkout holds) are never treated; they are reported and dropped from the registry (its entry only) unless
+``--keep-clones``. A wiki in the registry that is not in the tree is trusted only as below.
 
 Six steps, in order. Each is idempotent, each reports ``done``, ``skipped`` (with a one-line reason) or
 ``failed``, and the exit status is 0 only when nothing failed (2: refused to start).
@@ -57,7 +67,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from shapa import __version__, config, db, redact, registry, remote, remotesync, syncstate
+from shapa import __version__, config, db, hierarchy, redact, registry, remote, remotesync, syncstate
 from shapa.remotehttp import Client, RemoteError, check_url, clean_text
 
 #: The git origins (``host/owner/repo``) whose checkout ``uv tool install`` may build without being told.
@@ -142,6 +152,7 @@ class Opts:
     url: str | None = None
     after_install: bool = False
     allow_repo_config: bool = False
+    keep_clones: bool = False
 
 
 @dataclass
@@ -280,10 +291,15 @@ class Wiki:
     path: str
     trusted: bool
     reason: str = ""
+    tree: str = ""    # the repo key of the tree this wiki is the primary checkout's wiki of ("" when it is not in the tree)
+    clone: str = ""   # why this wiki PROVABLY belongs to a worktree or a clone, so it is never treated ("" for a primary)
+    twin: str = ""    # a checkout that holds the same repository: reported, never a reason to drop or skip this wiki
 
 
-def classify_wiki(path: str, entry: dict, ctx: Ctx) -> Wiki:
-    """Whether the wiki registered at *path* may be upgraded and synced by an unattended command."""
+def classify_wiki(path: str, entry: dict, ctx: Ctx, tree_key: str = "") -> Wiki:
+    """Whether the wiki registered at *path* may be upgraded and synced by an unattended command. *tree_key* is the repo key of
+    the tree this wiki was resolved for: the tree is the operator's own config, so a wiki in it is trusted (J107's reason, a wiki a
+    session merely opened, does not apply), after the same structural checks as any other: a real path, a wiki, the operator's own."""
     p = Path(path)
     if not p.is_absolute():
         return Wiki(path, False, "the registry path is not absolute")
@@ -291,20 +307,38 @@ def classify_wiki(path: str, entry: dict, ctx: Ctx) -> Wiki:
         return Wiki(path, False, "gone (`shapa upgrade --all` drops it from the registry)")
     if _same(p, config.global_root()):  # the operator's own pointer: a symlink there is theirs
         return Wiki(path, registry.is_wiki(p), "" if registry.is_wiki(p) else "no AGENTS.md: not a wiki")
+    clone = remotesync.clone_reason(p) if registry.is_wiki(p) else ""
+    if clone:  # a worktree is a copy of a primary's wiki, never a wiki of its own: the only thing that is dropped
+        return Wiki(path, False, f"a clone or worktree: {clone}", clone=clone)
+    twin = _twin_of(p) if registry.is_wiki(p) else ""
     if p.is_symlink() or os.path.realpath(p) != str(p):
         return Wiki(path, False, f"a symlink to {os.path.realpath(p)}: register the real path")
     if not registry.is_wiki(p):
         return Wiki(path, False, "no AGENTS.md: not a wiki")
     if hasattr(os, "getuid") and p.stat().st_uid != os.getuid():
         return Wiki(path, False, "owned by another user")
+    if tree_key:
+        if hasattr(os, "getuid") and p.parent.stat().st_uid != os.getuid():
+            return Wiki(path, False, "its checkout is owned by another user", tree=tree_key)
+        return Wiki(path, True, tree=tree_key, twin=twin)
     via = str(entry.get("via", ""))
     if via in ("init", "upgrade", "import-memri"):
-        return Wiki(path, True)
+        return Wiki(path, True, twin=twin)
     if any(_same(p, Path(t).expanduser()) for t in ctx.opts.trust):
-        return Wiki(path, True)
-    return Wiki(path, False, f"registered by {via or 'a session'} only, never initialised or upgraded by you "
+        return Wiki(path, True, twin=twin)
+    return Wiki(path, False, twin=twin, reason=f"registered by {via or 'a session'} only, never initialised or upgraded by you "
                              f"(a sync state proves nothing: the sync hook makes one for every repo a session "
                              f"opens): check the repo, then `shapa update --trust {path}`")
+
+
+def _twin_of(p: Path) -> str:
+    """Another checkout that holds the same repository as the wiki at *p* (its origin names it, or an older registration has the
+    same origin), or ``""``. Only for the report: nothing is dropped or skipped for it, and a wiki the operator keyed is none."""
+    try:
+        other = remotesync.clone_of(p, named=remotesync.is_named(p))
+    except Exception:
+        return ""
+    return str(other) if other else ""
 
 
 def _same(a: Path, b: Path) -> bool:
@@ -318,12 +352,169 @@ def _state_file(root: Path, rdir: Path) -> Path:
     return syncstate.state_path(rdir, db.db_path(root))
 
 
+@dataclass
+class TreeRepo:
+    """One repo linked in the global wiki's tree, and the wiki of its primary checkout on this machine (none: ``reason`` says why)."""
+    key: str
+    groups: list[str]
+    path: str | None = None
+    reason: str = ""
+
+
+#: The most entries of a parent folder looked through for a sibling checkout (a home folder can hold thousands).
+SIBLING_SCAN = 2000
+
+
+def _wiki_in(folder: Path) -> Path | None:
+    return next((folder / n for n in config.WIKI_DIRNAMES if registry.is_wiki(folder / n)), None)
+
+
+#: How a wiki got into the registry that only the operator does: ``shapa init``, ``upgrade`` or an import. A session that merely opened
+#: a repo is ``bootstrap`` and proves nothing.
+OPERATOR_VIA = ("init", "upgrade", "import-memri")
+
+
+def _node_origins(glob: Path) -> dict[str, str]:
+    """The git origin each repo's node in the global wiki records, by repo key (a node written before origins, or a repo with none,
+    is absent). Read-only; any failure is an empty answer, so no key is tied to a checkout by a node that cannot be read."""
+    from shapa import node
+
+    try:
+        conn = db.connect(glob, busy_ms=1000)
+    except Exception:
+        return {}
+    try:
+        return {n["key"]: n["origin"] for n in node.read_nodes(conn) if n.get("origin")}
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
+
+def _ties_to(key: str, w: Path, via: str, origins: dict[str, str], trust: list[Path]) -> bool:
+    """Whether the checkout of the wiki *w*, whose folder is called *key*, is the repo the tree means by that key. The folder name
+    alone proves nothing (any repo can be called anything): the node's recorded origin must equal the checkout's, or, when the node
+    records none, the operator must have set the wiki up themselves (``shapa init``, ``upgrade``, ``--trust``)."""
+    want = origins.get(key)
+    if want:
+        return remotesync.git_origin(w) == want
+    return via in OPERATOR_VIA or any(_same(w, t) for t in trust)
+
+
+def resolve_tree(ctx: Ctx) -> list[TreeRepo]:
+    """Every repo key linked in the global wiki's ``shapa.toml`` tree, resolved to the wiki of its PRIMARY checkout: first by the
+    registry, then, for a key it does not settle, among the folders next to a checkout that is resolved (sibling checkouts). A folder
+    name is only a candidate: it becomes the repo's checkout only when its git origin equals the origin the repo's node recorded
+    (:func:`_ties_to`), or, for a node that records none, when the operator set the wiki up (``shapa init``, ``--trust``); a sibling
+    folder nobody registered needs the origin. A worktree or a clone (:func:`remotesync.clone_reason`) is never a candidate; more
+    than one is ambiguous and resolves to none. A key is only ever compared with a checkout's key, never joined into a path. A key
+    with no checkout here is reported, not an error. An unreadable tree sets ``ctx.cache["tree_error"]`` and resolves nothing."""
+    try:
+        cfg = hierarchy.load_global()
+    except hierarchy.HierarchyError as exc:
+        ctx.cache["tree_error"] = ctx.clean(exc)
+        return []
+    glob = config.global_root()
+    repos = [TreeRepo(k, g) for k, g in hierarchy.tree_repos(cfg)]
+    if not repos:
+        return []
+    origins = _node_origins(glob)
+    registered = registry.load()
+    trust = [Path(t).expanduser() for t in ctx.opts.trust]
+    by_key: dict[str, dict[str, Path]] = {}
+    clones: dict[str, int] = {}
+    foreign: dict[str, int] = {}
+    wanted = {r.key for r in repos}
+    parents: set[Path] = set()
+    for raw, entry in registered.items():
+        p = Path(raw)
+        if not p.is_absolute() or not p.is_dir() or _same(p, glob) or not registry.is_wiki(p):
+            continue
+        key = hierarchy.repo_key(p)
+        if remotesync.clone_reason(p):
+            clones[key] = clones.get(key, 0) + 1
+            continue
+        parents.add(p.parent.parent)
+        if key not in wanted:
+            continue
+        if _ties_to(key, p, str(entry.get("via", "")), origins, trust):
+            by_key.setdefault(key, {})[os.path.realpath(p)] = p
+        else:
+            foreign[key] = foreign.get(key, 0) + 1
+    unresolved = wanted - {k for k, v in by_key.items() if v}
+    if unresolved:
+        for parent in sorted(parents):
+            try:
+                with os.scandir(parent) as it:
+                    names = sorted(e.name for _, e in zip(range(SIBLING_SCAN), it) if e.is_dir(follow_symlinks=False))
+            except OSError:
+                continue
+            for name in names:
+                key = hierarchy.repo_key(parent / name / config.WIKI_DIRNAMES[0])
+                w = _wiki_in(parent / name) if key in unresolved else None
+                if w is None or _same(w, glob) or os.path.realpath(w) in registered or remotesync.clone_reason(w):
+                    continue  # a registered one was judged above
+                if origins.get(key) and remotesync.git_origin(w) == origins[key]:
+                    by_key.setdefault(key, {})[os.path.realpath(w)] = w
+                else:
+                    foreign[key] = foreign.get(key, 0) + 1
+    for r in repos:
+        found = by_key.get(r.key, {})
+        if len(found) == 1:
+            r.path = str(next(iter(found.values())))
+        elif found:
+            r.reason = f"{len(found)} checkouts claim this key ({', '.join(sorted(found))}): register only the one you mean"
+        else:
+            skipped = [f"{clones[r.key]} worktree or clone wiki(s) of that name do not count"] if clones.get(r.key) else []
+            if foreign.get(r.key):
+                skipped.append(f"{foreign[r.key]} checkout(s) of that folder name are not tied to the repo by its recorded git origin "
+                               f"or your `shapa init`: check one, then `shapa update --trust PATH`")
+            r.reason = "no checkout of it found on this machine" + (f" ({'; '.join(skipped)})" if skipped else "")
+    return repos
+
+
 def wikis(ctx: Ctx) -> list[Wiki]:
     if "wikis" not in ctx.cache:
         entries = dict(registry.load())
         entries.setdefault(os.path.realpath(config.global_root()), {"via": "global"})
-        ctx.cache["wikis"] = [classify_wiki(p, e, ctx) for p, e in sorted(entries.items())]
+        tree = resolve_tree(ctx)
+        ctx.cache["tree"] = tree
+        tree_of = {t.path: t.key for t in tree if t.path}
+        for p in tree_of:
+            entries.setdefault(p, {"via": "tree"})
+        ctx.cache["wikis"] = [classify_wiki(p, e, ctx, tree_of.get(p, "")) for p, e in sorted(entries.items())]
     return ctx.cache["wikis"]
+
+
+def _stage(ctx: Ctx, w: Wiki, stage: str, status: str, text: str = "") -> None:
+    """Record what one step did to a tree wiki, for the per-wiki line at the end of the run."""
+    if w.tree:
+        ctx.cache.setdefault("tree_out", {}).setdefault(w.tree, {})[stage] = (status, text)
+
+
+def tree_report(ctx: Ctx) -> list[dict]:
+    """One entry per repo of the tree: ``done``, ``skipped`` (no checkout here, a wiki that is not safe to treat, nothing to do) or
+    ``failed``, with the reason, and each stage's outcome (upgrade, classify, sync). A dry run's are ``planned``."""
+    out: list[dict] = []
+    by_path = {w.path: w for w in ctx.cache.get("wikis", [])}
+    for t in ctx.cache.get("tree", []):
+        stages = ctx.cache.get("tree_out", {}).get(t.key, {})
+        entry = {"key": t.key, "path": t.path, "groups": t.groups, "stages": {k: {"status": s, "detail": d} for k, (s, d) in stages.items()}}
+        w = by_path.get(t.path or "")
+        if t.path is None:
+            entry.update(status="skipped", reason=t.reason)
+        elif w is None or not w.trusted:
+            entry.update(status="skipped", reason=w.reason if w else "not found")
+        else:
+            failed = [f"{k}: {d}" for k, (s, d) in stages.items() if s == "failed"]
+            states = {s for s, _ in stages.values()}
+            if failed:
+                entry.update(status="failed", reason="; ".join(failed))
+            else:
+                status = "planned" if ctx.opts.dry_run else ("done" if "done" in states else "skipped")
+                entry.update(status=status, reason="; ".join(f"{k}: {d}" for k, (s, d) in stages.items() if d))
+        out.append(entry)
+    return out
 
 
 # --- 1. the CLI ----------------------------------------------------------------------------------
@@ -375,7 +566,7 @@ def reexec(ctx: Ctx, results: list[StepResult]) -> str:
     o = ctx.opts
     argv = [exe, "update", "--after-install"]
     argv += [f for f, on in (("--local", o.local), ("--yes", o.yes), ("--json", o.json),
-                             ("--allow-repo-config", o.allow_repo_config)) if on]
+                             ("--allow-repo-config", o.allow_repo_config), ("--keep-clones", o.keep_clones)) if on]
     for flag, value in (("--checkout", o.checkout), ("--url", o.url)):
         if value:
             argv += [flag, value]
@@ -458,14 +649,41 @@ def step_harness(ctx: Ctx) -> StepResult:
 
 # --- 3. the wikis ------------------------------------------------------------------------------------
 
+def _drop_clones(ctx: Ctx) -> list[str]:
+    """Report every registered wiki of a worktree or a clone, and drop it from the registry (never its files) unless ``--keep-clones``.
+    Only an entry :func:`classify_wiki` marked a clone is dropped: never the global wiki, never a wiki the tree resolved to."""
+    lines: list[str] = []
+    registered = registry.load()
+    victims = [w for w in wikis(ctx) if w.clone and w.path in registered and not w.tree]
+    for w in victims:
+        if ctx.opts.keep_clones:
+            lines.append(f"clone {w.path}: {w.clone}; kept in the registry (--keep-clones)")
+        elif ctx.opts.dry_run:
+            lines.append(f"would drop clone {w.path} from the registry: {w.clone}")
+    if victims and not ctx.opts.keep_clones and not ctx.opts.dry_run:
+        dropped = set(registry.unregister([w.path for w in victims]))
+        for w in victims:
+            lines.append(f"clone {w.path}: {w.clone}; "
+                         + ("dropped from the registry (its files are untouched)" if w.path in dropped else "was already gone from the registry"))
+    return lines
+
+
 def step_wikis(ctx: Ctx) -> StepResult:
     from shapa import skillmirror, upgrade
 
     details: list[str] = []
     failed: list[str] = []
     trusted = gone = 0
+    wikis(ctx)  # resolves the tree once, so a tree that cannot be read fails this step instead of being skipped silently
+    if ctx.cache.get("tree_error"):
+        failed.append(f"the tree in the global shapa.toml is unreadable: {ctx.cache['tree_error']}")
+    details += _drop_clones(ctx)
+    details += [f"kept {w.path}: it holds the same repository as {w.twin}; both stay, none is dropped"
+                for w in wikis(ctx) if w.twin and not w.clone]
     for w in wikis(ctx):
         if not w.trusted:
+            if w.clone:
+                continue  # reported, and dropped from the registry, above
             if w.reason.startswith("gone"):
                 gone += 1  # one line for all of them: a long-lived registry holds many
             else:
@@ -476,20 +694,25 @@ def step_wikis(ctx: Ctx) -> StepResult:
             check = upgrade.upgrade_wiki(w.path, check=True)
             if check.status == "refused":  # a managed file is a symlink: the operator has to look
                 failed.append(f"{w.path}: {check.work[0].message} ({', '.join(check.work[0].files)})")
+                _stage(ctx, w, "upgrade", "failed", check.work[0].message)
                 continue
             if check.status in ("ahead", "missing", "not-a-wiki"):
                 details.append(f"skipped {w.path}: {check.status}"
                                + (" (written by a newer shapa)" if check.status == "ahead" else ""))
+                _stage(ctx, w, "upgrade", "skipped", check.status)
                 continue
             changed = ", ".join(check.mechanical) or "nothing mechanical"
             if ctx.opts.dry_run:
                 details.append(f"would upgrade {w.path}: {check.status}, {changed}")
+                _stage(ctx, w, "upgrade", "planned", f"would upgrade ({check.status})")
                 continue
             report = upgrade.upgrade_wiki(w.path) if check.mechanical or check.status == "behind" else check
             todo = f", {len(report.work)} item(s) need the shapa-upgrade skill" if report.work else ""
             details.append(f"{report.status} {w.path}: {changed}{todo}")
+            _stage(ctx, w, "upgrade", "done", f"{report.status}{todo}")
         except Exception as exc:  # one wiki must not stop the rest, and never silently
             failed.append(f"{w.path}: {type(exc).__name__}")
+            _stage(ctx, w, "upgrade", "failed", type(exc).__name__)
     if gone:
         details.append(f"skipped {gone} registered path(s) that no longer exist (`shapa upgrade --all` drops them)")
     if not trusted:
@@ -528,6 +751,7 @@ def step_classify(ctx: Ctx) -> StepResult:
             rep = classify.classify_wiki(w.path, dry_run=ctx.opts.dry_run, label=Path(w.path).parent.name or Path(w.path).name)
         except Exception as exc:  # one wiki must not stop the rest, and never silently
             failed.append(f"{w.path}: {type(exc).__name__}")
+            _stage(ctx, w, "classify", "failed", type(exc).__name__)
             continue
         done += 1
         would = "would " if ctx.opts.dry_run else ""
@@ -537,6 +761,16 @@ def step_classify(ctx: Ctx) -> StepResult:
         details += [f"  refused {r['id']}: {r['reason']}" for r in rep.refused[:20]]
         if len(rep.changes) > CLASSIFY_LINES:
             details.append(f"  ... and {len(rep.changes) - CLASSIFY_LINES} more changes")
+        details += [f"  {n}" for n in rep.notes]
+        m = rep.model
+        if m["remaining"]:
+            details.append(f"  {m['remaining']} record(s) not reached by the model pass: the next `shapa update` takes them")
+        left = f"{m['remaining']} left for the next run, " if m["remaining"] else ""
+        unplaceable = f"{m['unplaceable']} the model cannot place (they stay unscoped: `scope_load --unscoped` lists them)" if m["unplaceable"] else ""
+        if unplaceable:
+            details.append(f"  {unplaceable}")
+        _stage(ctx, w, "classify", "planned" if would else "done",
+               f"{len(rep.changes)} scoped, {left}{unplaceable}".rstrip(", ") if (rep.changes or left or unplaceable) else "nothing to scope")
     if failed:
         return StepResult("classify", "failed", "; ".join(failed), details)
     if not done:
@@ -743,13 +977,23 @@ def _second_factor(ctx: Ctx, url: str | None, details: list[str]) -> StepResult:
 # --- 5. sync -------------------------------------------------------------------------------------------
 
 def step_sync(ctx: Ctx) -> StepResult:
+    in_tree = [w for w in wikis(ctx) if w.trusted and w.tree]
+
+    def all_tree(status: str, why: str) -> None:
+        for w in in_tree:
+            _stage(ctx, w, "sync", status, why)
+
     if "worker" in ctx.cache.get("failed", ()):
+        all_tree("skipped", "the Worker step failed")
         return _skip("sync", "the Worker step failed: a new CLI must not sync to an older Worker")
     creds = syncstate.load_credentials()
     if creds is None:
+        all_tree("skipped", "not logged in to a hosted store")
         return _skip("sync", "not logged in to a hosted store (`shapa remote login URL`)")
     rdir = syncstate.remote_dir()
     roots: list[Path] = []
+    wiki_of: dict[Path, Wiki] = {}
+    first: set[Path] = set()
     details: list[str] = []
     for w in wikis(ctx):
         if not w.trusted:
@@ -757,23 +1001,38 @@ def step_sync(ctx: Ctx) -> StepResult:
         p = Path(w.path)
         state = _read_state(p, rdir)
         if state is None:
-            continue
-        key = remotesync.wiki_key(p, None, rdir)
-        if state.get("key") != key or state.get("url") != creds.url:
-            details.append(f"skipped {w.path}: its sync state is for another key or server")
-            continue
+            if not w.tree or not db.exists(w.path):
+                continue  # only a wiki the operator linked in the tree is synced for the first time
+            first.add(p)
+        else:
+            key = remotesync.wiki_key(p, None, rdir)
+            if state.get("key") != key or state.get("url") != creds.url:
+                details.append(f"skipped {w.path}: its sync state is for another key or server")
+                _stage(ctx, w, "sync", "skipped", "its sync state is for another key or server")
+                continue
         roots.append(p)
+        wiki_of[p] = w
     if not roots:
-        return StepResult("sync", "skipped", "no trusted wiki has a sync state for this server", details)
+        return StepResult("sync", "skipped", "no trusted wiki has a sync state for this server, and none in the tree is waiting for "
+                          "its first sync", details)
     if ctx.opts.dry_run:
-        return StepResult("sync", "planned", details=details + [f"would sync {r}" for r in roots])
+        for p in roots:
+            details.append(f"would {'first-sync' if p in first else 'sync'} {p}")
+            _stage(ctx, wiki_of[p], "sync", "planned", "would first-sync (never synced)" if p in first else "would sync")
+        return StepResult("sync", "planned", details=details)
     client = Client(creds.url, creds.token, transport=remote.TRANSPORT)
     failed = []
-    for res in remotesync.run_sync(client, rdir, roots):
+    for p, res in zip(roots, remotesync.run_sync(client, rdir, roots)):
         line = f"{res.key}: {res.status} (sent {res.sent_put + res.sent_del}, received {res.applied})"
         details.append(ctx.clean(line + (f" - {res.message}" if res.message and res.status != "ok" else "")))
         if res.status == "error":
             failed.append(f"{res.key}: {ctx.clean(res.message or 'error')}")
+        if res.status == "ok":
+            _stage(ctx, wiki_of[p], "sync", "done", f"{'first sync' if p in first else 'synced'}: sent {res.sent_put + res.sent_del}, received {res.applied}")
+        elif res.status == "error":
+            _stage(ctx, wiki_of[p], "sync", "failed", ctx.clean(res.message or "error"))
+        else:
+            _stage(ctx, wiki_of[p], "sync", "skipped", ctx.clean(f"{res.status}: {res.message}" if res.message else res.status))
     return StepResult("sync", "failed" if failed else "done", "; ".join(failed), details)
 
 
@@ -843,6 +1102,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--url", default=None, help="the Worker's URL, when it is not the workers.dev address or the login")
     p.add_argument("--allow-repo-config", action="store_true",
                    help="let the harness step write a config directory that sits inside a git work tree")
+    p.add_argument("--keep-clones", action="store_true",
+                   help="report the wikis of worktrees and clones but leave them in the registry (they are never treated either way)")
     p.add_argument("--after-install", action="store_true", help=argparse.SUPPRESS)
     return p
 
@@ -850,7 +1111,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None, *, ctx: Ctx | None = None) -> None:
     args = build_parser().parse_args(argv)
     opts = Opts(args.dry_run, args.local, args.yes, args.json, args.checkout, args.trust, args.url, args.after_install,
-                args.allow_repo_config)
+                args.allow_repo_config, args.keep_clones)
     if ctx is None:
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
         env = dict(os.environ)
@@ -874,10 +1135,13 @@ def main(argv: list[str] | None = None, *, ctx: Ctx | None = None) -> None:
             sys.exit(2)
     results = run_steps(ctx, (lambda r: None) if opts.json else (lambda r: print(render(r), flush=True)))
     failed = [r for r in results if r.status == "failed"]
+    tree = tree_report(ctx)
     if opts.json:
         print(json.dumps({"shapa": __version__, "dry_run": opts.dry_run, "ok": not failed,
-                          "steps": [r.as_dict() for r in results]}, indent=2))
+                          "steps": [r.as_dict() for r in results], "tree": tree}, indent=2))
     else:
+        for t in tree:
+            print(f"[{t['status']}] tree {t['key']}" + (f": {ctx.clean(t['reason'], 400)}" if t.get("reason") else ""))
         counts = {s: sum(r.status == s for r in results) for s in STATUSES}
         print("shapa update: " + ", ".join(f"{n} {s}" for s, n in counts.items() if n))
     sys.exit(1 if failed else 0)

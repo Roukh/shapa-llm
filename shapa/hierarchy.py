@@ -353,6 +353,23 @@ def path_of(cfg: dict, key: str) -> list[str] | None:
     return None
 
 
+def tree_repos(cfg: dict) -> list[tuple[str, list[str]]]:
+    """Every repo key linked anywhere in the tree, as ``(key, groups above it)``, in tree order, each once. The keys are the
+    operator's own config but only ever COMPARED with a checkout's key (:func:`repo_key`), never joined into a path."""
+    out: list[tuple[str, list[str]]] = []
+    seen: set[str] = set()
+    for key in cfg["tree"]["repos"]:
+        if key not in seen:
+            seen.add(key)
+            out.append((key, []))
+    for path, group in _walk(cfg["tree"]):
+        for key in group["repos"]:
+            if key not in seen:
+                seen.add(key)
+                out.append((key, path))
+    return out
+
+
 def siblings(cfg: dict, key: str) -> list[str]:
     path = path_of(cfg, key)
     return [] if path is None else [r for r in _find(cfg, path)["repos"] if r != key]
