@@ -183,7 +183,11 @@ commands:
   workflow ...   checklists agents follow, as versioned records, global or per repo:
                  list, show NAME, add NAME --scope S --body TEXT, edit NAME
                  (a new version, the old one kept), activate NAME
-  scope add|drop|list
+  classify [--dry-run] [--json] [--scope global|repo|all]
+                 give every rule, memory, skill and workflow the action,
+                 service and folder scopes its text shows; an unclear one is
+                 reported and left (`shapa update` runs it on every wiki)
+  scope add|drop|list|load
                  where a rule, memory, skill or workflow applies: add ID
                  action|service|folder VALUE, drop, list
   tags [--wiki KEY] [--json]
@@ -540,6 +544,11 @@ def main(argv: list[str] | None = None) -> None:
         from shapa import skills
 
         skills.main(rest)
+        return
+    if cmd == "classify":
+        from shapa import classify
+
+        classify.main(rest)
         return
     if cmd == "workflow":
         from shapa import workflow
