@@ -144,14 +144,19 @@ def test_without_a_runner_the_pass_is_skipped_with_a_report_line(repo):
     assert not rep.model["asked"]
 
 
-def test_a_dry_run_asks_but_writes_nothing(repo):
+def test_a_dry_run_makes_no_model_call_writes_nothing_and_says_how_many_it_would_ask(repo):
     c = repo.conn(repo.wiki)
     rid = vague(c)
     c.close()
-    rep = run(repo, Fake(lambda p: json.dumps({rid: {"action": "test"}})), dry_run=True)
+    before = sorted(p.name for p in repo.wiki.iterdir())
+    fake = Fake(lambda p: json.dumps({rid: {"action": "test"}}))
+    rep = run(repo, fake, dry_run=True, index_home=repo.wiki)
     c = repo.conn(repo.wiki)
-    assert not {t for t in tags(c, rid) if t.startswith("action:")} and any(ch.id == rid for ch in rep.changes)
+    assert not {t for t in tags(c, rid) if t.startswith("action:")}
     c.close()
+    assert fake.prompts == [] and rep.model["calls"] == 0 and rep.model["asked"] == 0
+    assert any("dry run: 1 record(s) would go to the model" in n and "no call was made" in n for n in rep.notes)
+    assert sorted(p.name for p in repo.wiki.iterdir()) == before           # not even the derived index was made
 
 
 def test_a_baseline_record_and_one_that_already_has_an_action_are_never_asked(repo):

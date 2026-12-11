@@ -476,12 +476,33 @@ def _memo_keys(conn, items: list[Item]) -> dict[str, str]:
     return out
 
 
-def _asked_before(index_home, items: list[Item], keys: dict[str, str]) -> tuple[set[str], str]:
+def _read_memo(index_home) -> dict[str, str] | None:
+    """What a dry run may know of the memory: the rows of ``c_model`` read through an immutable read-only connection (no lock, no
+    WAL or shared-memory file, no table, no index file made), or ``None`` when there is no index file to read."""
+    from shapa import store
+
+    path = store.db_path(index_home)
+    if not path.is_file():
+        return None
+    c = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=1)
+    try:
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='c_model'").fetchone() is None:
+            return {}
+        return {r[0]: r[1] for r in c.execute("SELECT id, rev FROM c_model")}
+    finally:
+        c.close()
+
+
+def _asked_before(index_home, items: list[Item], keys: dict[str, str], *, readonly: bool = False) -> tuple[set[str], str]:
     """``(ids, problem)``: the ids the model already saw with this very text and left unclear (this device's derived index), and
-    why the memory could not be read ("" when it could). An id that an earlier run remembered by id still counts."""
+    why the memory could not be read ("" when it could). An id that an earlier run remembered by id still counts. With *readonly*
+    (a dry run) nothing is created or written, whatever the index holds."""
     if index_home is None:
         return set(), ""
     try:
+        if readonly:
+            seen = _read_memo(index_home) or {}
+            return {it.id for it in items if _rev(it) in (seen.get(keys[it.id]), seen.get(it.id))}, ""
         from shapa import metrics
 
         c = metrics.open_local(index_home)
@@ -521,12 +542,16 @@ def _remember(index_home, items: list[Item], keys: dict[str, str]) -> str:
 
 def _model_pass(conn, label, checkout, rep: Report, left: list[Item], runner, *, dry_run: bool, index_home) -> None:
     keys = _memo_keys(conn, left)
-    seen, problem = _asked_before(index_home, left, keys)
+    seen, problem = _asked_before(index_home, left, keys, readonly=dry_run)
     if problem:
         rep.notes.append(f"the model pass could not read what it asked before ({problem}): records may be asked again")
     todo = [it for it in left if it.id not in seen]
     rep.model["unplaceable"] = len(left) - len(todo)
     if not todo:
+        return
+    if dry_run:  # a plan with counts: no call, no remembered answer, nothing written (the next real run does both)
+        calls = min(-(-len(todo) // MODEL_BATCH), MODEL_MAX_CALLS)
+        rep.notes.append(f"dry run: {len(todo)} record(s) would go to the model in up to {calls} call(s); no call was made")
         return
     services, folders = known_services(checkout), known_folders(checkout)
     started, judged = time.monotonic(), []
