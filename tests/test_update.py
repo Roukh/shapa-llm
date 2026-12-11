@@ -376,7 +376,10 @@ def test_a_wiki_that_is_another_users_or_gone_is_skipped_with_its_reason(tmp_pat
     def stat(self, *a, **k):
         st = real_stat(self, *a, **k)
         if str(self) == str(other):
+            # Only the owner changes: Path.is_dir and friends read st_mode from the same result.
             class S:
+                def __getattr__(self, name):
+                    return getattr(st, name)
                 st_uid = os.getuid() + 1
             return S()
         return st
