@@ -72,7 +72,7 @@ import tempfile
 from pathlib import Path
 from datetime import datetime
 
-from shapa import config, db, ledger, memlog, pii, redact, store
+from shapa import config, db, hookpayload, ledger, memlog, pii, redact, store
 
 #: The scopes a manual capture invocation may target (mirrors `shapa save`).
 #: "external" is CLI-only convenience: it writes into a DIFFERENT repo's own
@@ -853,6 +853,9 @@ def main(argv: list[str] | None = None) -> None:
             data = json.load(sys.stdin)
         except Exception:
             data = {}
+        if hookpayload.is_subagent(data) and not (args.capture_subagents
+                                                  or os.environ.get("SHAPA_CAPTURE_SUBAGENTS") == "1"):
+            sys.exit(0)  # a Stop sent from inside a subagent carries the parent's transcript, not a job of its own
         if isinstance(data, dict):
             transcript = data.get("transcript_path", "") or transcript
             session = data.get("session_id", session)

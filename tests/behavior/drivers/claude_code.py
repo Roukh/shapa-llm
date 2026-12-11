@@ -40,7 +40,8 @@ _STRIP = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID
 
 SHAPA_READ = ("mcp__shapa__search", "mcp__shapa__get", "mcp__shapa__tasks", "mcp__shapa__skill_match",
               "mcp__shapa__skill", "mcp__shapa__projects", "mcp__shapa__project", "mcp__shapa__tags",
-              "mcp__shapa__related", "mcp__shapa__focus", "mcp__shapa__placement", "mcp__shapa__partition")
+              "mcp__shapa__related", "mcp__shapa__focus", "mcp__shapa__placement", "mcp__shapa__partition",
+              "mcp__shapa__scope_load")
 
 
 def claude_available() -> str | None:
@@ -63,6 +64,11 @@ def hook_settings(sb: Sandbox, enabled: bool = True, extra: dict[str, list[str]]
         return {"matcher": matcher, "hooks": [{"type": "command", "command": cmd, "timeout": 60}]}
 
     hooks = connect_hooks(s, guard)
+    # the scope hook is the policy compile's (``policycompile.CONTEXT_HOOKS``), not the connect table's; a behavior run
+    # that reads what the scope load delivers needs it wired
+    from shapa import scope  # noqa: PLC0415 - the checkout under test
+    hooks.setdefault("PreToolUse", []).append(h(f"{s} scope --hook", scope.HOOK_TOOLS))
+    hooks.setdefault("UserPromptSubmit", []).append(h(f"{s} scope --hook"))
     if gates:  # the session gates are the policy compile's, written only while a gate is on
         for event, name in (("SubagentStart", "subagent-start"), ("SubagentStop", "subagent-stop"), ("Stop", "stop")):
             hooks[event] = [h(f"{s} hook {name} --harness claude"), *hooks.get(event, [])]

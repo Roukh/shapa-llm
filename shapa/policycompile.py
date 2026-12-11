@@ -41,12 +41,15 @@ HOOK_PREFIX = "shapa hook pretool"
 #: guard in the same event, and it is installed whenever the policy installs hooks at all.
 CONTEXT_HOOKS = (("PreToolUse", scope.HOOK_TOOLS, scope.HOOK_COMMAND), ("UserPromptSubmit", "", scope.HOOK_COMMAND))
 HOOK_TIMEOUT = 30
-#: The session gates a Claude compile owns (``shapa/gates``): (event, command, the ``[gates]`` keys that want it). One is
-#: installed while any of its keys is on and removed when none is; none of them is the guard (they fail soft).
+#: The session gates a Claude compile owns (``shapa/gates``): (event, matcher, command, the ``[gates]`` keys that want it).
+#: One is installed while any of its keys is on and removed when none is; none of them is the guard (they fail soft).
+#: Each sits on the one event it answers: a subagent gate never on ``Stop``, the turn's gates never on ``SubagentStop``.
+#: The notice tells the parent, in the result of its Agent tool call, what a subagent's gate left for it.
 GATE_HOOKS = (
-    ("SubagentStart", "shapa hook subagent-start --harness claude", ("gates.skills",)),
-    ("SubagentStop", "shapa hook subagent-stop --harness claude", ("gates.skills",)),
-    ("Stop", "shapa hook stop --harness claude", ("gates.learn", "gates.reply")),
+    ("SubagentStart", "", "shapa hook subagent-start --harness claude", ("gates.skills",)),
+    ("SubagentStop", "", "shapa hook subagent-stop --harness claude", ("gates.skills",)),
+    ("PostToolUse", "Agent|Task", "shapa hook subagent-notice --harness claude", ("gates.skills",)),
+    ("Stop", "", "shapa hook stop --harness claude", ("gates.learn", "gates.reply")),
 )
 
 
@@ -355,9 +358,10 @@ def claude(policy: policymod.Policy, base=None, device: str = "claude",
             _hooks(settings, [entry], event, command)
         elif "hooks" in settings:
             _hooks(settings, [], event, command)
-    for event, command, keys in GATE_HOOKS:
+    for event, matcher, command, keys in GATE_HOOKS:
         if any(policy.values.get(key) == "on" for key in keys):
-            _hooks(settings, [{"hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]}], event, command)
+            group = {"hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]}
+            _hooks(settings, [{"matcher": matcher, **group} if matcher else group], event, command)
         elif "hooks" in settings:
             _hooks(settings, [], event, command)
 

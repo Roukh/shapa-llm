@@ -8,7 +8,7 @@ import { nowIso } from "./records.js";
 import { DAY_MS, EVENT_KEEP_DAYS, EVENT_MAX_ROWS } from "./verify.js";
 
 export const EVENT_KINDS = [
-  "grant", "mint", "verify", "verify_failed", "revoke", "delete", "lapse", "anomaly", "replay", "purge", "totp", "host", "reload", "profile",
+  "grant", "mint", "verify", "verify_failed", "revoke", "delete", "lapse", "anomaly", "replay", "purge", "totp", "host", "reload", "profile", "merge",
 ] as const;
 /** A line's detail is cut at 300 characters; a reload names every rule it loaded (`wiki/id@rev`), so its line may run longer. */
 const DETAIL_MAX = 300;

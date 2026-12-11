@@ -97,6 +97,12 @@ def _identity(url: str) -> str:
     return url if re.fullmatch(r"[A-Za-z0-9._-]+(?::\d+)?(/[A-Za-z0-9._~-]+)+", url) else ""
 
 
+def identity(url) -> str:
+    """The ``host/owner/repo`` of any form of a remote URL (https, ssh, scp-style, with or without ``.git``); ``""`` for anything that
+    names no repository on a host, a non-string, a path on this machine or an origin carrying text the normaliser does not accept."""
+    return _identity(url) if isinstance(url, str) and len(url) <= 300 else ""
+
+
 def git_origin(root) -> str:
     """``host/owner/repo`` from the checkout's ``origin`` URL; ``""`` if none, or if the origin is a path on this machine."""
     return _identity(origin_url(checkout_dir(root)))
@@ -192,9 +198,10 @@ def clone_reason(wiki_root) -> str:
     primary's), or a temp folder of this machine. A folder name further up the path never counts (``~/Projects/agent-pay/web`` is a
     repo), and neither does a shared origin: two checkouts of one repository are both the operator's until they say otherwise
     (:func:`clone_of` names the candidate, for a report). The folder rules read the real path, so a symlink cannot move a clone out
-    of its folder."""
+    of its folder. The folder is the wiki's OWN checkout, never :func:`checkout_dir` (a linked worktree's database path resolves to
+    its primary's file, which would judge the primary instead and call the worktree a repo)."""
     try:
-        return _folder_reason(checkout_dir(wiki_root).resolve())
+        return _folder_reason(Path(wiki_root).resolve().parent)
     except OSError:
         return ""
 

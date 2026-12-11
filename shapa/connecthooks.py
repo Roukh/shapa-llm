@@ -106,7 +106,8 @@ OWNED = (
     ("commit", lambda a: "--hook" in a),
     ("ledger", lambda a: a[:1] in (["hook-start"], ["hook-posttool"])),
     ("remote", lambda a: a[:1] == ["sync"] and "--hook" in a),
-    ("hook", lambda a: a[:1] in (["pretool"], ["posttool"], ["stop"], ["subagent-stop"])),
+    ("hook", lambda a: a[:1] in (["pretool"], ["posttool"], ["stop"], ["subagent-start"], ["subagent-stop"],
+                                 ["subagent-notice"])),
     ("lifecycle", lambda a: a[:1] in (["prune"], ["reap"], ["sweep"], ["worktree-create"])),
 )
 

@@ -12,7 +12,7 @@ const bindings = {
  *  guards of an agent device (reach, supersede, notes, tags...) write as an agent without matching a skill first, so they run in the
  *  project with the gate switched off (`SHAPA_SKILL_GATE=0`); the gate's own suites, and the ones that run a whole agent session,
  *  run in the project where the binding is absent, which is how the deployed Worker runs. */
-const GATED = ["test/skillgate.test.ts", "test/gate-breakit.test.ts"];
+const GATED = ["test/skillgate.test.ts", "test/gate-breakit.test.ts", "test/freshness.test.ts"];
 
 const project = (name: string, include: string[], exclude: string[], extra: Record<string, string>) => ({
   plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" }, miniflare: { bindings: { ...bindings, ...extra } } })],

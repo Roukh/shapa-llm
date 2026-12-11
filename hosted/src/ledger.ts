@@ -24,8 +24,15 @@ import {
 } from "./records.js";
 import { Repo, stampAfter, toNormalized, toWire, type Stored } from "./repo.js";
 import { lessonFromRow } from "./skills.js";
+import { workflowLessonFromRow } from "./workflows.js";
 import { agentEditSkill } from "./skilledit.js";
 import { OWNER_TAGS, RESEARCH_MARKER_NOTICE, hasBaseline, isResearchNote, projectKeyOf, withoutMarker } from "./tags.js";
+
+/** A memory, rule or issue that names a skill or a workflow files a pending new version of each (never activates; a device that is an agent files none). */
+function fileFeedback(repo: Repo, wiki: string, saved: Stored, d: Device): void {
+  lessonFromRow(repo.raw, wiki, saved, d.name);
+  workflowLessonFromRow(repo.raw, wiki, saved, d.name);
+}
 
 const TYPE_KIND: Record<CreateType, Kind> = {
   feature: "F", job: "J", task: "T", human_task: "T", agent_task: "T", memory: "M", idea: "M", decision: "M", rule: "R", issue: "I", document: "D", note: "N",
@@ -100,7 +107,7 @@ function saveIntoHolder(repo: Repo, d: Device, wiki: string, same: Stored, tags:
   if ("error" in gated) return unchanged;
   const links = PROJECT_KINDS.includes(same.kind) ? projectLinks(repo, wiki, same.links, projectKeyOf(gated.tags), projectKeyOf(same.tags)) : same.links;
   const saved = repo.save(wiki, { ...norm(same), tags: gated.tags, links, updated: stamp(same.updated) }, d.name, same);
-  if (!isAgent(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
+  if (!isAgent(d)) fileFeedback(repo, wiki, saved, d);
   return { record: toWire(saved), created: false, ...(gated.notice ? { notice: gated.notice } : {}) };
 }
 
@@ -338,7 +345,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   }
   const saved = repo.save(wiki, n, d.name, existing);
   // A lesson is filed into a skill only from the operator's own writers: never from a baseline device.
-  if ((kind === "M" || kind === "R" || kind === "I") && !isAgent(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
+  if ((kind === "M" || kind === "R" || kind === "I") && !isAgent(d)) fileFeedback(repo, wiki, saved, d);
   if (kind === "D" && projectOf(tags)) backlinkProject(repo, wiki, saved, d.name);
   const superseded = retire(repo, d, wiki, olds, saved);
   return warn({ record: toWire(saved), created: true, ...(notice ? { notice } : {}), ...(superseded.length ? { superseded } : {}) });
@@ -545,7 +552,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
   }
   next.updated = stamp(rec.updated);
   const saved = repo.save(wiki, next, d.name, rec);
-  if ((k === "M" || k === "R" || k === "I") && !isAgent(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
+  if ((k === "M" || k === "R" || k === "I") && !isAgent(d)) fileFeedback(repo, wiki, saved, d);
   if (k === "D" && p.tags !== undefined && projectOf(saved.tags) && projectOf(saved.tags) !== projectOf(rec.tags)) backlinkProject(repo, wiki, saved, d.name);
   return done({ record: toWire(saved), ...(notice ? { notice } : {}) });
 }

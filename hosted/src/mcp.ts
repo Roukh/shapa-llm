@@ -4,11 +4,12 @@
 // behind the `delete` scope. Scope and wiki-allowlist checks live in the store, so a tool
 // cannot do more than the calling device may.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { store } from "./auth.js";
-import { ApiError, unwrap } from "./errors.js";
+import { ApiError, type Out, unwrap as unwrapOut } from "./errors.js";
 import { RELOAD_TRIGGERS } from "./instructions.js";
 import { toolAllowed } from "./profiles.js";
 import { LIMITS, PATCH_FIELDS, PATCH_FIELD_NAMES, type PatchIn, type RecordWire } from "./records.js";
@@ -23,6 +24,20 @@ export const SERVER_INSTRUCTIONS =
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 const text = (t: string): ToolResult => ({ content: [{ type: "text", text: t }] });
 const json = (v: unknown): ToolResult => text(JSON.stringify(v, null, 2));
+
+/** The stage-0 block a call is owed (store.ts `owedStageZero`), set by `unwrap` and read once the tool body has returned. One slot per tool call
+ *  (AsyncLocalStorage), so the calls of a JSON-RPC batch, which share one server, never see each other's. */
+const owed = new AsyncLocalStorage<{ text?: string }>();
+
+/** `unwrap` for a tool body: the same, and it keeps the block the store says this call is owed, for `register` to append. */
+async function unwrap<T>(p: Promise<Out<T>> | Out<T>): Promise<T> {
+  const r = await p;
+  if (r.ok && r.fresh) {
+    const slot = owed.getStore();
+    if (slot) slot.text = r.fresh;
+  }
+  return unwrapOut(r);
+}
 
 /** Run a tool body; a store refusal becomes an error result the model can act on. */
 async function guarded(fn: () => Promise<ToolResult>): Promise<ToolResult> {
@@ -63,8 +78,17 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
   /** The credential of one call, naming the tool it is: the store judges a device's profile by it. */
   const as = (tool: string): Cred => ({ ...cred, tool });
   const server = new McpServer({ name: "shapa", version: "0.1.0" }, { instructions: SERVER_INSTRUCTIONS });
+  // A result that comes back with a stage-0 block owed (a bot session whose rules changed, or that never got them) carries it as a second
+  // content block, after the tool's own, so a client that reads the first block is not disturbed and one that reads all of them is current.
   const register = ((name: string, config: never, cb: never) => {
-    const t = server.registerTool(name, config, cb);
+    const run = cb as (...a: unknown[]) => Promise<ToolResult>;
+    const carry = (...a: unknown[]) =>
+      owed.run({}, async () => {
+        const r = await run(...a);
+        const text = owed.getStore()?.text;
+        return text && !r.isError ? { ...r, content: [...r.content, { type: "text" as const, text }] } : r;
+      });
+    const t = server.registerTool(name, config, carry as never);
     if (!allowed(name)) t.remove();
     return t;
   }) as McpServer["registerTool"];
@@ -161,31 +185,33 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
     {
       title: "Load the records of a scope",
       description:
-        "Rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut (one marked [agent:NAME] was written by an agent): `action` (build, review, test, deploy, commit, research, write, plan), `service` and `folder` (a repo-relative path; name each parent folder you want) load the records tagged for them from the global wiki and `wiki` (name the repo wiki you work in; omitted, a device limited to one repo wiki gets that one, any other gets `global`). Never a stage-0 record (the session start has those). `unscoped: true` lists the records that carry no scope tag, which no scope brings. The answer is paged: `pages` says how many, `page` picks one, and a `SCOPE MORE` line in the text names the next call. Call it when you start a task, after any summary of your context, when you enter a folder, and for the next page.",
+        "Rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut (one marked [agent:NAME] was written by an agent): `action` (build, review, test, deploy, commit, research, write, plan), `service` and `folder` (a repo-relative path; name each parent folder you want) load the records tagged for them from the global wiki and `wiki` (name the repo wiki you work in; omitted, a device limited to one repo wiki gets that one, any other gets `global`). Never a stage-0 record (the session start has those). `unscoped: true` lists the records that carry no scope tag, which no scope brings. `role` (orchestrator or subagent) and `agent` say who is loading: a workflow bound to a role or an agent loads only for it. The answer is paged: `pages` says how many, `page` picks one, and a `SCOPE MORE` line in the text names the next call. Call it when you start a task, after any summary of your context, when you enter a folder, and for the next page.",
       inputSchema: z.object({
         wiki: wikiKey.optional(),
         action: z.array(z.string().max(32)).max(8).default([]),
         service: z.array(z.string().max(80)).max(8).default([]),
         folder: z.array(z.string().max(120)).max(8).default([]),
         unscoped: z.boolean().default(false),
+        role: z.enum(["orchestrator", "subagent"]).optional(),
+        agent: z.string().max(64).optional(),
         page: z.number().int().min(1).max(10_000).default(1),
       }),
       annotations: READ,
     },
-    ({ wiki, action, service, folder, unscoped, page }) => guarded(async () => json(await unwrap(s.scopeLoad(as("scope_load"), wiki, { actions: action, services: service, folders: folder, unscoped }, page)))),
+    ({ wiki, action, service, folder, unscoped, role, agent, page }) => guarded(async () => json(await unwrap(s.scopeLoad(as("scope_load"), wiki, { actions: action, services: service, folders: folder, unscoped, role, agent }, page)))),
   );
 
   register(
     "workflows",
     {
       title: "List workflows",
-      description: "The workflows (checklists) stored in a wiki (default `global`): name, the active version, the pending ones, steps and scopes (action, service, folder).",
-      inputSchema: z.object({ wiki: wikiKey.default("global") }),
+      description: "The workflows (checklists) stored in a wiki (default `global`): name, the active version, the pending ones, steps, scopes (action, service, folder), roles and agents. `role`, `agent` and `segment` (global, repo, service:NAME or folder:PATH) filter the list: a role or agent keeps the workflows bound to it and those bound to none.",
+      inputSchema: z.object({ wiki: wikiKey.default("global"), role: z.enum(["orchestrator", "subagent"]).optional(), agent: z.string().max(64).optional(), segment: z.string().max(80).optional() }),
       annotations: READ,
     },
-    ({ wiki }) =>
+    ({ wiki, role, agent, segment }) =>
       guarded(async () => {
-        const list = await unwrap(s.workflows(as("workflows"), wiki));
+        const list = await unwrap(s.workflows(as("workflows"), wiki, { role, agent, segment }));
         return list.length ? json(list) : text("No workflows.");
       }),
   );

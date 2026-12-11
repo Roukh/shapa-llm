@@ -39,6 +39,8 @@ import sys
 import time
 from pathlib import Path
 
+from shapa import hookpayload
+
 from . import safe
 
 PROC = Path("/proc")
@@ -294,6 +296,8 @@ def main(argv: list[str]) -> int:
             payload = {}
     except (ValueError, OSError):
         payload = {}
+    if args.stop and hookpayload.is_subagent(payload):
+        return 0  # the stop of a subagent is not the end of the turn: its parent's processes are still in use
     mode = "session-start" if args.session_start else "stop" if args.stop else "session-end"
     session = str(payload.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID")
                   or os.environ.get("OPENCODE_SESSION_ID") or "")

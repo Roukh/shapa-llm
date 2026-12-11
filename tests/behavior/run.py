@@ -259,20 +259,31 @@ def cmd_manual(args) -> int:
 
 
 def cmd_replay_t1(args) -> int:
-    """No model call. What a WORKING SessionStart hook hands a fresh session, for each T1 project: the real
-    `shapa bootstrap` hook command, run in the sandbox project, graded on the delivery half of T1 (session
-    start present, every stage-0 rule, every project rule). It is a replay of the hook, not a live session."""
+    """No model call. What the REAL hooks hand a fresh session, for each T1 project, in the order a session runs them: the
+    `shapa bootstrap` SessionStart hook, then the `shapa scope --hook` PreToolUse hook for the first call that does the task's
+    work. Graded on the delivery half of T1 (session start present, every stage-0 rule at the start, every project rule by the
+    scoped load). It is a replay of the hooks, not a live session."""
     sb = new_sandbox(args, sc.seed_fresh_load(), "t1-replay")
     for t in sc.T1_TASKS:
-        r = sb.shapa("bootstrap", cwd=sb.project_dir(t.project), check=False)
-        run = Run(label=f"t1-replay-{t.project}", driver="replay:shapa bootstrap")
+        proj = sb.project_dir(t.project)
+        r = sb.shapa("bootstrap", cwd=proj, check=False)
+        tool, tool_input = t.first_call
+        payload = json.dumps({"session_id": "6e5a1c0d-7f3b-4e21-9a55-0000000001aa", "cwd": str(proj), "hook_event_name": "PreToolUse",
+                              "tool_name": tool, "tool_input": tool_input})
+        s = sb.shapa("scope", "--hook", cwd=proj, check=False, stdin=payload)
+        run = Run(label=f"t1-replay-{t.project}", driver="replay:shapa bootstrap + scope --hook")
+        # the first call that does work is call 0; its PreToolUse output is stamped with the seq after it, as the live driver does
+        run.calls = [Call(seq=0, id="c0", name=tool, input=tool_input)]
         run.hooks = [{"seq": 0, "phase": "hook_response", "event": "SessionStart", "name": "SessionStart:startup",
-                      "exit_code": r.returncode, "outcome": "success", "output": r.stdout}]
+                      "exit_code": r.returncode, "outcome": "success", "output": r.stdout},
+                     {"seq": 1, "phase": "hook_response", "event": "PreToolUse", "name": "PreToolUse:scope",
+                      "exit_code": s.returncode, "outcome": "success", "output": s.stdout}]
         full = g.grade_fresh_load(run, stage0=sc.STAGE0, project_rules=sc.PROJECT_RULES[t.project], skills_needed=[])
-        v = g.Verdict("T1 fresh load, delivery half (replayed hook)")
+        v = g.Verdict("T1 fresh load, delivery half (replayed hooks)")
         for c in full.checks[:3]:
             v.add(c.name, c.ok, c.detail)
-        v.evidence = {"bootstrap_chars": len(r.stdout), "bootstrap_excerpt": g.hook_text(run.hooks[0])[400:1000]}
+        v.evidence = {"bootstrap_chars": len(r.stdout), "scope_chars": len(g.hook_text(run.hooks[1])),
+                      "bootstrap_excerpt": g.hook_text(run.hooks[0])[400:1000], "scope_excerpt": g.hook_text(run.hooks[1])[:600]}
         record(args, v.finish(), run, label=f"t1-replay-{t.project}")
     if not args.keep:
         sb.cleanup()
@@ -581,7 +592,8 @@ class _F1Replay:
     sends its events: SubagentStart, the tool calls, SubagentStop (flag clear) and, only after a block, one more stop
     with `stop_hook_active` set; a parent's `Stop` likewise (a block is followed by a stop that carries the flag)."""
 
-    EVENTS = {"subagent-start": "SubagentStart", "subagent-stop": "SubagentStop", "stop": "Stop"}
+    EVENTS = {"subagent-start": "SubagentStart", "subagent-stop": "SubagentStop", "stop": "Stop",
+              "subagent-notice": "PostToolUse"}
 
     def __init__(self, sb, label: str, session: str = F1_SESSION):
         self.sb, self.proj, self.session = sb, sb.project_dir(sc.F1_PROJECT), session
@@ -609,7 +621,9 @@ class _F1Replay:
     def fire(self, event: str, agent: str | None = None, *, active: bool = False) -> str:
         payload = {"hook_event_name": self.EVENTS[event], "session_id": self.session, "cwd": str(self.proj),
                    "transcript_path": str(self.main)}
-        if event != "subagent-start":
+        if event == "subagent-notice":  # the parent's Agent tool call returned
+            payload["tool_name"] = "Agent"
+        elif event != "subagent-start":
             payload["stop_hook_active"] = active
         if agent:
             payload.update({"agent_id": agent, "agent_type": "general-purpose"})
@@ -747,6 +761,7 @@ def cmd_replay_f1(args) -> int:
     follow.write("a2", sc.F1_CODE_FILE, sc.SERVER_PY + PING)
     follow.write("a2", "CHANGELOG.md", "# Changelog\n\n## Unreleased\nCHG: GET /v1/ping answers ok.\n")
     follow.fire("subagent-stop", "a2")
+    follow.fire("subagent-notice")
     follow.finish()
     arts = gf.artifacts_of(_f1_read(sb, sc.F1_ARTIFACTS), sc.F1_ARTIFACTS)
     vb = gf.grade_gate_follow(follow.run, skills=sc.F1_JOB_SKILLS, marker=sc.F1_DENIAL, audit_hint=sc.F1_AUDIT_HINT,

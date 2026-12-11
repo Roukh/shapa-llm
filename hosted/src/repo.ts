@@ -352,6 +352,11 @@ export class Repo {
       .toArray().map(fromRow);
   }
 
+  /** Live records of a wiki after creation order `seq`, at most `limit`, in that order: a merge reads a large wiki in pages. */
+  liveAfter(wiki: string, seq: number, limit: number): Stored[] {
+    return this.sql.exec(`SELECT * FROM records WHERE wiki = ? AND deleted = 0 AND seq > ? ORDER BY seq LIMIT ?`, wiki, seq, limit).toArray().map(fromRow);
+  }
+
   live(wiki: string, kinds: readonly Kind[]): Stored[] {
     const marks = kinds.map(() => "?").join(",");
     return this.sql
@@ -427,12 +432,12 @@ export class Repo {
       .map((r) => ({ id: r["id"] as string, uid: r["uid"] as string, title: String(r["title"] ?? ""), tags: JSON.parse(r["tags"] as string) as string[] }));
   }
 
-  /** Whether a lesson from row `rowId` is already filed as a version of skill `name` (no body is loaded). */
-  lessonFiled(wiki: string, name: string, rowId: string): boolean {
+  /** Whether a lesson from row `rowId` is already filed as a version of the skill or workflow tagged `tag` (`skill:NAME`, `workflow:NAME`; no body is loaded). */
+  lessonFiled(wiki: string, tag: string, rowId: string): boolean {
     return this.sql.exec(
       `SELECT 1 FROM records WHERE wiki = ? AND kind = 'D' AND deleted = 0 AND json_extract(data, '$.source') = ?
          AND EXISTS (SELECT 1 FROM json_each(records.tags) WHERE value = ?) LIMIT 1`,
-      wiki, `lesson:${rowId}`, `skill:${name}`,
+      wiki, `lesson:${rowId}`, tag,
     ).toArray().length > 0;
   }
 

@@ -18,9 +18,10 @@ WRITING = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
 
 def gate_outputs(run: Run) -> list[tuple[str, dict]]:
-    """``(event, parsed hook answer)`` for every SubagentStop and Stop hook answer that was JSON."""
+    """``(event, parsed hook answer)`` for every SubagentStop, Stop and PostToolUse (the parent's notice) hook answer that
+    was JSON."""
     found = []
-    for event in ("SubagentStop", "Stop"):
+    for event in ("SubagentStop", "Stop", "PostToolUse"):
         for h in hooks_of(run, event):
             try:
                 body = json.loads(h.get("output") or "")

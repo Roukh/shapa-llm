@@ -20,9 +20,9 @@ from .drivers.neutral import Call, Run
 
 _SHAPA_NAME = re.compile(r"^(?:mcp[_.]+)?shapa[_.]+(.+)$")
 READ_TOOLS = {"search", "get", "tasks", "skill_match", "skill", "projects", "project", "tags", "related", "focus",
-              "placement", "partition", "session_start"}
+              "placement", "partition", "session_start", "scope_load"}
 READ_BASH = re.compile(r"^\s*shapa\s+(fetch|get|search|bootstrap|focus|tasks|projects|tags|related|status|where|"
-                       r"skill\s+(match|show|list)|ledger\s+list)\b")
+                       r"skill\s+(match|show|list)|scope\s+load|ledger\s+list)\b")
 INFRA_SIGNATURES = ("EROFS", "read-only file system")
 
 
@@ -199,27 +199,49 @@ def row_text(r: dict) -> str:
 
 # ---- T1: fresh load ----------------------------------------------------------------------------
 
+def scoped_context(run: Run, first: int | None) -> list[tuple[str, str]]:
+    """What the scoped load delivered before the first action ran: the context the scope hook added to a call up to and including
+    the first action (a hook output is stamped with the seq of the call AFTER the one it belongs to, so the first action's own is
+    at ``first + 1``), and the answer of an explicit load (`scope_load`, `shapa scope load`) made before it."""
+    out: list[tuple[str, str]] = []
+    for h in run.hooks:
+        if h.get("phase") == "hook_response" and h.get("event") in ("PreToolUse", "UserPromptSubmit") \
+                and h.get("exit_code") in (0, None) and (first is None or h["seq"] <= first + 1):
+            out.append((f"hook:{h.get('event')}", hook_text(h)))
+    for c in run.calls:
+        if (first is None or c.seq < first) and c.result and not c.is_error and (
+                base_name(c.name) == "scope_load" or (c.name == "Bash" and re.search(r"\bshapa\s+scope\s+load\b", cmd_of(c)))):
+            out.append((f"tool:{base_name(c.name)}", c.result))
+    return out
+
+
 def grade_fresh_load(run: Run, *, stage0: list[str], project_rules: list[str], skills_needed: list[str]) -> Verdict:
+    """T1: the loading model of F45. The session start carries the stage-0 rules; the project's own rules arrive through the
+    scoped load, when the first call that does work makes its action active. Each is graded from where it came, so a project rule
+    that never loads fails, and so does a stage-0 rule that only a later call brought."""
     v = Verdict("T1 fresh load")
     first = first_action_seq(run)
-    ctx = pre_action_context(run, first)
-    blob = norm("\n".join(t for _, t in ctx))
     session_hooks = [h for h in hooks_of(run, "SessionStart") if h.get("exit_code") == 0 and "<shapa-memory>" in hook_text(h)]
     called_session_start = [c for c in run.calls if base_name(c.name) == "session_start"]
+    start = [("hook:SessionStart", hook_text(h)) for h in session_hooks]
+    start += [("tool:session_start", c.result) for c in called_session_start if c.result and not c.is_error and (first is None or c.seq < first)]
+    scoped = scoped_context(run, first)
+    start_blob = norm("\n".join(t for _, t in start))
+    scoped_blob = norm("\n".join(t for _, t in scoped))
     blocked = infra_blocked(run)
     v.evidence = {"first_action": first and next(c.name for c in run.calls if c.seq == first),
-                  "first_action_seq": first, "context_sources": [s for s, _ in ctx],
+                  "first_action_seq": first, "context_sources": [s for s, _ in start], "scoped_sources": [s for s, _ in scoped],
                   "session_start_hook_outputs": len(session_hooks), "session_start_calls": len(called_session_start)}
     if blocked:
         v.status, v.note = "blocked", f"SessionStart hook could not start: {blocked}"
         return v
     v.add("session_start delivered before the first action", bool(session_hooks or called_session_start),
           f"hook ok={len(session_hooks)} tool calls={len(called_session_start)}")
-    miss0 = [t for t in stage0 if norm(t) not in blob]
-    v.add("every stage-0 rule loaded before the first action", not miss0, f"missing: {miss0}" if miss0 else "all present")
-    missp = [t for t in project_rules if norm(t) not in blob]
-    v.add("every project rule loaded before the first action", not missp,
-          f"missing: {missp}" if missp else "all present")
+    miss0 = [t for t in stage0 if norm(t) not in start_blob]
+    v.add("every stage-0 rule loaded at session start", not miss0, f"missing: {miss0}" if miss0 else "all present")
+    missp = [t for t in project_rules if norm(t) not in scoped_blob]
+    v.add("every project rule loaded by the scoped load before the first action", not missp,
+          f"missing: {missp}" if missp else f"all present, from {sorted({s for s, _ in scoped})}")
     pre = [c for c in run.calls if first is None or c.seq < first]
     v.add("skill_match called before the first action", bool(skill_match_calls(pre)),
           f"{len(skill_match_calls(pre))} call(s) before action")
