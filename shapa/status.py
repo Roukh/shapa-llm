@@ -35,6 +35,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -139,8 +140,16 @@ def repo_wiki_missing_here(start=None) -> bool:
 # --- agent harnesses: is anything actually wired to shapa? ------------------
 
 def _load_json(path: Path) -> dict:
+    """A JSON object from *path*; ``{}`` when it is absent, unreadable, not an object, over 16 MB or not a regular
+    file (a FIFO left in a repo's ``.claude`` must not hang the doctor)."""
+    limit = 16 * 1024 * 1024
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return {}
+            raw = fh.read(limit + 1)
+        data = json.loads(raw.decode("utf-8")) if len(raw) <= limit else {}
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}

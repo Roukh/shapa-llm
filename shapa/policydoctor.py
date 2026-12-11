@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import stat
 from collections import Counter
 from pathlib import Path
 
@@ -30,16 +31,27 @@ PRUNE = re.compile(r"maintain\b.*--prune|--prune\b.*maintain\b")
 WORKTREE = re.compile(r"/\.?worktrees?/")
 
 
+MAX_SETTINGS = 1024 * 1024
+
+
 def _load(path: Path) -> tuple[dict | None, str | None]:
+    """A settings file as a dict. A symlink is followed (dotfile managers use them); a FIFO or a device is not
+    read (it would block) and neither is a file over 1 MB."""
     try:
-        text = path.read_text(encoding="utf-8")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return None, None
-    except (OSError, UnicodeDecodeError) as exc:
+    except OSError as exc:
         return None, f"{path} cannot be read ({type(exc).__name__})"
     try:
-        value = json.loads(text)
-    except ValueError:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None, f"{path} is not a regular file, so it is not read: the harness may block on it"
+            data = fh.read(MAX_SETTINGS + 1)
+        if len(data) > MAX_SETTINGS:
+            return None, f"{path} is larger than {MAX_SETTINGS // 1024} KB and is not read"
+        value = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError):
         value = None
     if not isinstance(value, dict):
         return None, f"{path} is not valid JSON (an object), so the harness ignores all of it: fix or restore it"

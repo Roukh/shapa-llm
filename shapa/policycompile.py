@@ -27,12 +27,13 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from shapa import config
 from shapa import policy as policymod
 from shapa import policypacks
 
 MAX_SETTINGS = 1024 * 1024
 BACKUP_SUFFIX = ".shapa-bak"
-HOOK_PREFIX = "shapa hook "
+HOOK_PREFIX = "shapa hook pretool"
 HOOK_TIMEOUT = 30
 
 
@@ -54,13 +55,24 @@ class Plan:
     secret_globs: tuple[str, ...]       # workspace globs
     credential_homes: tuple[str, ...]   # home folders and files
     token_homes: tuple[str, ...]        # the device token
-    settings_files: tuple[str, ...]     # the policy's and the harnesses' own files
+    settings_files: tuple[str, ...]     # the policy's and the harnesses' own files, relative
+    own_paths: tuple[str, ...]          # the global policy file and private packs, as harness path rules
     excluded: tuple[str, ...]
     mcp_allow: tuple[str, ...]
     mcp_unlisted: str
     deny_tools: tuple[str, ...]
     protect: bool                       # the pack's lists apply (a policy that is off asks for nothing)
     notes: list
+
+
+def _own_paths() -> tuple[str, ...]:
+    """The global wiki's policy file and private pack folder as path rules for a harness, with ``~/`` when it is
+    under the home folder. A sandbox is usually let write to the global wiki, so an agent could reach them."""
+    root = os.path.abspath(os.path.expanduser(str(config.global_root())))
+    home = os.path.abspath(os.path.expanduser("~"))
+    under = root == home or root.startswith(home + os.sep)
+    base = "~/" + os.path.relpath(root, home) if under else "/" + root
+    return (f"{base}/shapa.toml", f"{base}/policy/**")
 
 
 def plan(policy: policymod.Policy, device: str) -> Plan:
@@ -88,7 +100,7 @@ def plan(policy: policymod.Policy, device: str) -> Plan:
         guard=guard, fail_closed=policy.get("hooks.fail") == "closed", sandbox=sandbox,
         required=bool(policy.get("sandbox.required")), network=policy.get("sandbox.network"),
         roots=policy.get("sandbox.allow_write"), deny_read=policy.get("sandbox.deny_read"),
-        secret_globs=secret, credential_homes=creds, token_homes=token, settings_files=files,
+        secret_globs=secret, credential_homes=creds, token_homes=token, settings_files=files, own_paths=_own_paths(),
         excluded=policy.get("sandbox.excluded_commands"), mcp_allow=policy.get("mcp.allow"),
         mcp_unlisted=policy.get("mcp.unlisted"),
         deny_tools=tuple(dict.fromkeys([*policy.get("mcp.deny_tools"), *mine.get("deny_tools", ())])),
@@ -125,24 +137,52 @@ def _add(items: list, new) -> None:
             items.append(entry)
 
 
-def _expand(path: str) -> str:
-    return os.path.expanduser(path).rstrip("/") or "/"
+GLOB = "*?["
+
+
+def _static(path: str) -> str:
+    """The part of a path before its first glob character."""
+    cut = min((path.find(c) for c in GLOB if c in path), default=-1)
+    return path if cut < 0 else path[:cut]
+
+
+def _canonical(entry: str) -> str | None:
+    """An allow entry with ``~``, ``//``, ``./``, ``..`` folded and the symlinks of what exists resolved (a glob
+    only has its text folded); a relative entry stays relative, ``None`` when it climbs out of its folder."""
+    expanded = os.path.expanduser(entry)
+    if not os.path.isabs(expanded):
+        return None if ".." in expanded.split("/") else os.path.normpath(expanded)
+    return os.path.normpath(expanded) if _static(expanded) != expanded else os.path.realpath(expanded)
+
+
+def _ancestors(path: str) -> list[str]:
+    out, cur = [], path
+    while cur not in ("", "/"):
+        out.append(cur)
+        cur = os.path.dirname(cur)
+    return [*out, "/"]
 
 
 def _reaches(entry: str, protected: tuple[str, ...]) -> bool:
-    """Does a sandbox write allow *entry* reach one of the protected paths: the path itself, a folder holding it,
-    something inside it, or (for a glob) anything the glob names?"""
-    e = _expand(entry)
+    """Does a sandbox write allow *entry* reach one of the protected paths? It does when it is the path, a folder
+    holding it, something inside it, or a glob that names any of those, however it is spelled (``~``, ``//``,
+    ``..``, a symlink, a wildcard). A relative entry that climbs out of its folder is taken to reach."""
+    e = _canonical(entry)
+    if e is None:
+        return True
+    if not os.path.isabs(e):
+        return False  # inside the project: the protected paths are in the home folder
+    inside = _static(e)
     for pattern in protected:
-        p = _expand(pattern)
-        cut = min((p.find(c) for c in "*?[" if c in p), default=-1)
-        if cut >= 0:
-            prefix = p[:cut]
-            if e.startswith(prefix) or fnmatch.fnmatch(e, p) or (prefix.startswith(e + "/") or prefix == e):
+        p = os.path.normpath(os.path.expanduser(pattern))
+        static = _static(p)
+        chain = _ancestors(static.rstrip("/") or "/")
+        if any(c == e or fnmatch.fnmatchcase(c, e) for c in chain):
+            return True
+        if static != p:  # a glob such as remote.token*: anything that starts like it
+            if inside.startswith(static):
                 return True
-            if prefix.rstrip("/") != prefix and e == prefix.rstrip("/"):
-                return True
-        elif e == p or e.startswith(p + "/") or p.startswith(e + "/") or e == "/":
+        elif inside == p or inside.startswith(p.rstrip("/") + "/"):
             return True
     return False
 
@@ -212,6 +252,7 @@ def claude(policy: policymod.Policy, base=None, device: str = "claude",
             deny += [f"Read({home})", f"Read({home.rstrip('/')}/**)"] if home in p.credential_homes else [f"Read({home})"]
         for name in p.settings_files:
             deny += _edit_rules(name)
+        deny += [f"Edit({rule})" for rule in p.own_paths]
     deny += list(p.deny_tools)
     allow = [f"mcp__{s}" for s in p.mcp_allow] if p.mcp_unlisted != "allow" else []
     if p.mcp_unlisted == "deny":
