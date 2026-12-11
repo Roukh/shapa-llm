@@ -4,6 +4,7 @@ Hook-driven and fail-soft: every command exits 0, deletes nothing outside its ow
 wiki's notes or ``shapa.db``. (``shapa maintain --prune`` is the operator's wiki prune and is unrelated.)
 
     shapa lifecycle prune --session-start|--stop|--session-end|--dry-run
+    shapa lifecycle reap  --session-start|--stop|--session-end|--dry-run
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 import importlib
 import sys
 
-COMMANDS = ("prune",)
+COMMANDS = ("prune", "reap")
 
 
 def main(argv: list[str]) -> None:

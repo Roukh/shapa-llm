@@ -216,10 +216,11 @@ commands:
                  the standing rules come back at a task start and after a
                  context compaction (hooks of Claude Code and Cursor, MCP
                  tool `reload`); `log` lists each reload with its rule revs
-  lifecycle prune
-                 hook-driven housekeeping that moves session scratch and
-                 orphan dirs to a trash, never deletes outside its root and
-                 never touches a wiki (`shapa lifecycle prune --dry-run`)
+  lifecycle prune|reap
+                 hook-driven housekeeping: prune moves session scratch and
+                 orphan dirs to a trash, reap stops this user's orphaned
+                 agent-started processes; neither goes outside its root or
+                 touches a wiki (both take --dry-run)
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)
