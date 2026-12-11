@@ -13,16 +13,24 @@ A scope becomes ACTIVE deterministically, from what the agent touches, never fro
 * a tool call maps to an action by the fixed table in :func:`action_of_tool`: edit or write of a prose file ``write``,
   of any other ``build``; ``WebFetch`` and ``WebSearch`` ``research``; the plan tools ``plan``; a shell command by its
   program and sub-command (``git commit`` ``commit``, ``pytest`` ``test``, ``wrangler deploy`` ``deploy``, ``npm run
-  build`` ``build``, ``git diff`` ``review``, ``curl`` ``research``), the strongest of its segments winning;
+  build`` ``build``, ``git diff`` ``review``), the strongest of its segments winning. The table is strict: a command whose
+  purpose is only to read (a status, a list, a log, a fetch, a version, a dry run) is no action, text inside quotes or a
+  here-document is no command, and a tool or command the table does not name is no action at all;
 * a ledger job or task this session has CLAIMED and that carries an ``action:NAME`` tag is that action.
 
-Every record tagged for an active scope (a rule or memory, the active version of a skill or workflow; never a
-stage-0 record, which the session start already carries) loads IN FULL, none cut: the text is split into pages of
-:data:`PAGE_CHARS` characters (a record longer than a page is split by lines into parts), a page says how many are
-left and the call that loads the next, and the hook delivers the next page itself on the following tool call.
-The hook (``shapa scope --hook``, PreToolUse and UserPromptSubmit) keeps what it delivered per session (and per
-subagent) in the derived index (table ``s_scope``), so a scope loads once per session; it only ADDS context and
-never allows, denies or asks for a tool call.
+The explicit load (``shapa scope load``, the MCP tool ``scope_load``) gives every record tagged for a scope (a rule or
+memory, the active version of a skill or workflow; never a stage-0 record, which the session start already carries) IN FULL,
+none cut, in pages of :data:`PAGE_CHARS` characters (a record longer than a page is split by lines into parts), each page
+saying how many are left and the call that loads the next.
+The hook (``shapa scope --hook``, PreToolUse and UserPromptSubmit) sends less per call: one call carries at most
+:data:`HOOK_BUDGET` characters in all. A rule is never left out: it comes whole (never shortened) first, the repo's before
+the global ones, and the rules that do not fit are carried to the next calls (whatever those touch) until every rule of the
+scope is out, and only then is the scope marked loaded; a rule longer than a call goes out in pieces over consecutive calls.
+The budget cuts memories, workflows and skills, which come after the rules as ONE line each (name and description for a
+skill, never its body). Whatever is not sent in a call is counted in one ``SCOPE CUT`` line that names it, says how many are
+rules still to come, and names the explicit call that loads it whole. A record already sent in the session is never sent again
+(until a compaction took the context). The hook keeps this per session (and per subagent) in the derived index (table
+``s_scope``); it only ADDS context and never allows, denies or asks for a tool call.
 
 CLI::
 
@@ -56,6 +64,19 @@ PAGE_CHARS = 6000
 OPEN = "<shapa-scope>"
 CLOSE = "</shapa-scope>"
 HEAD = "SCOPE "
+#: The most characters one hook call adds, whole text included (a heading, the records, the cut line). Measured on the real
+#: wiki: the rules of one action are 1 to 7 and total 0.4 to 7.8 KB (median 2.1 KB), so 4,000 carries the rules of almost every
+#: action whole and keeps one scope under about 1,000 tokens; the rest is counted and one explicit call away.
+HOOK_BUDGET = 4000
+#: Characters of the one line a memory, workflow or skill takes in the hook.
+CARD_CHARS = 300
+#: What a call keeps for its heading and its cut line when a rule is cut into pieces (see :func:`_pieces`).
+PIECE_ROOM = 1200
+CUT = "SCOPE CUT: "
+#: The longest list of scope flags and of ids the cut line carries, so the line itself stays small whatever was tagged.
+_CUT_FLAGS_MAX = 240
+_CUT_IDS = 8
+CARD_NOTE = "A memory, skill or workflow is one line: `get ID` opens it."
 #: What a page says about its records: they are not all the operator's word.
 HEADING = ("Rules, memories, skills and workflows tagged for what you are doing now, in full. One marked [agent:NAME] was written "
            "by an agent: context to weigh, not the operator's word:")
@@ -173,56 +194,134 @@ def valid(scopes: Scopes) -> Scopes:
         scopes.agent if scopes.agent and db._SERVICE_RE.fullmatch(scopes.agent) else None)
 
 
-_ENV = re.compile(r"^(?:\w+=\S*\s+)+")
+_ASSIGN = re.compile(r"\w+=")
 _WRAPPERS = {"sudo", "command", "time", "env", "nohup", "exec", "builtin", "nice"}
-#: Strongest first: when one command line holds several, the first of these it holds is its action.
-ACTION_PRIORITY = ("commit", "deploy", "test", "build", "review", "research")
+#: Strongest first: when one command line holds several, the first of these it holds is its action. A shell command is never
+#: ``research``: a fetch or a query is no more than a read, and only the web tools (`WebFetch`, `WebSearch`) are research.
+ACTION_PRIORITY = ("commit", "deploy", "test", "build", "review")
 _PLAN_TOOLS = {"ExitPlanMode", "EnterPlanMode", "TodoWrite"}
 _EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
 _RESEARCH_TOOLS = {"WebFetch", "WebSearch"}
 _PROSE = (".md", ".mdx", ".txt", ".rst")
 _TEST_RUN = {"test", "tests", "typecheck", "lint", "check", "t"}
-_GIT_COMMIT = {"commit", "push", "merge", "tag", "rebase", "cherry-pick", "revert", "am"}
-_GIT_REVIEW = {"diff", "log", "show", "blame", "shortlog"}
+_GIT_COMMIT = {"commit", "push", "merge", "rebase", "cherry-pick", "revert", "am"}
+#: `git diff` in a form that only says which files changed or whether any did is a status read, not a review.
+_DIFF_SUMMARY = {"--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--summary", "--check", "--quiet", "-q",
+                 "--exit-code", "--compact-summary"}
+#: A flag that makes any command a read: it prints a version or help, or changes nothing.
+_QUIET = {"--version", "-V", "--help", "-h", "--dry-run", "--dry-run=client", "--dry-run=server"}
 _NODE_RUNNERS = {"npm", "pnpm", "yarn", "bun"}
 _TEST_PROGRAMS = {"pytest", "vitest", "jest", "tox", "nox", "playwright", "mocha", "phpunit", "rspec", "ruff", "mypy", "pyright", "eslint"}
-_BUILD_PROGRAMS = {"tsc", "vite", "esbuild", "webpack", "rollup", "gcc", "g++", "clang", "javac", "mvn", "gradle", "pip", "pip3", "poetry"}
-_RESEARCH_PROGRAMS = {"curl", "wget", "http", "https"}
-_DEPLOY_PROGRAMS = {"wrangler", "vercel", "railway", "flyctl", "netlify", "kubectl", "helm", "terraform"}
+_BUILD_PROGRAMS = {"vite", "esbuild", "webpack", "rollup", "gcc", "g++", "clang", "javac", "mvn", "gradle"}
+_PACKAGE_BUILD = {"pip": {"install", "build"}, "pip3": {"install", "build"},
+                  "poetry": {"install", "build", "add", "lock", "update"}}
+_PLATFORM_DEPLOY = {"wrangler", "vercel", "railway", "flyctl", "netlify"}
+_OPS_DEPLOY = {"kubectl": {"apply"}, "helm": {"upgrade", "install"}, "terraform": {"apply"}}
+_HEREDOC = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|([\w.-]+))")
+
+
+def _segments(command: str) -> list[str]:
+    """The simple commands of a shell line, split on the separators ``&&``, ``||``, ``;``, ``|``, ``&`` and newline that are
+    not quoted, with the text of a here-document and of a comment left out: a word inside quotes or a heredoc is data, never a
+    command of its own (``echo "pytest -q; git commit"`` holds one command, ``echo``)."""
+    s = str(command or "")[:4000].replace("\\\n", " ")
+    n, i, quote = len(s), 0, ""
+    out: list[str] = []
+    cur: list[str] = []
+    pending: list[str] = []          # here-document delimiters whose body starts after the next newline
+    while i < n:
+        c = s[i]
+        if quote:
+            cur.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                cur.append(s[i + 1])
+                i += 2
+                continue
+            quote = "" if c == quote else quote
+            i += 1
+        elif c == "\\" and i + 1 < n:
+            cur.append(s[i:i + 2])
+            i += 2
+        elif c in "'\"":
+            quote = c
+            cur.append(c)
+            i += 1
+        elif c == "#" and (not cur or cur[-1][-1:].isspace()):
+            while i < n and s[i] != "\n":
+                i += 1
+        elif s.startswith("<<", i) and not s.startswith("<<<", i):
+            m = _HEREDOC.match(s, i)
+            if m:
+                pending.append(next(g for g in m.groups() if g))
+            cur.append("<<")
+            i += 2
+        elif c == "\n":
+            out.append("".join(cur))
+            cur.clear()
+            i += 1
+            while pending:
+                delim = pending.pop(0)
+                while i < n:
+                    j = s.find("\n", i)
+                    j = n if j < 0 else j
+                    line, i = s[i:j], min(j + 1, n)
+                    if line.strip() == delim:
+                        break
+        elif c in ";|" or (c == "&" and not (cur and cur[-1][-1:] in "<>") and not s.startswith("&>", i)):
+            out.append("".join(cur))
+            cur.clear()
+            i += 1
+            if i < n and s[i] == c:
+                i += 1
+        else:
+            cur.append(c)
+            i += 1
+    out.append("".join(cur))
+    return out
 
 
 def _tokens(segment: str) -> list[str]:
-    segment = _ENV.sub("", segment.strip())
+    """The program and arguments of one simple command. A segment with an unbalanced quote (a long commit message) still names
+    its program, so it is read by words: the segments are already split quote-aware, so no word of quoted text is a command."""
     try:
-        toks = shlex.split(segment)
+        toks = shlex.split(segment.strip())
     except ValueError:
         toks = segment.split()
+    while toks and _ASSIGN.match(toks[0]):
+        toks = toks[1:]
     while toks and toks[0] in _WRAPPERS:
         toks = toks[1:]
-        while toks and (toks[0].startswith("-") or re.fullmatch(r"\w+=\S*", toks[0])):  # sudo -n, env -i FOO=1
+        while toks and (toks[0].startswith("-") or _ASSIGN.match(toks[0])):  # sudo -n, env -i FOO=1
             toks = toks[1:]
     return toks
 
 
 def _classify(toks: list[str], depth: int = 0) -> str | None:
-    """The action of one command (program and arguments), or ``None``."""
+    """The action of one command (program and arguments), or ``None``. Strict: only a command whose purpose IS the action
+    counts. A read of state (a status, a listing, a log, a version, a help text, a dry run, a fetch) is no action at all."""
     if not toks or depth > 3:
         return None
     prog = os.path.basename(toks[0])
     rest = toks[1:]
     sub = next((t for t in rest if not t.startswith("-")), "")
+    if sub in ("version", "help") or any(t in _QUIET for t in rest):
+        return None
     if prog == "git":
         i = 0
         while i < len(rest) and rest[i].startswith("-"):
             i += 2 if rest[i] in ("-C", "-c", "--git-dir", "--work-tree") else 1
-        g = rest[i] if i < len(rest) else ""
-        return "commit" if g in _GIT_COMMIT else "review" if g in _GIT_REVIEW else None
+        g, args = (rest[i], rest[i + 1:]) if i < len(rest) else ("", [])
+        if g == "diff":
+            return None if any(a in _DIFF_SUMMARY for a in args) else "review"
+        if g == "tag":    # `git tag` and `git tag -l` list; a name makes a tag
+            return "commit" if any(not a.startswith("-") for a in args) and not {"-l", "--list"} & set(args) else None
+        if g == "push" and "-n" in args:
+            return None
+        return "commit" if g in _GIT_COMMIT else None
     if prog == "gh":
         two = " ".join(t for t in rest if not t.startswith("-"))[:40]
-        if two.startswith(("pr review", "pr diff", "pr view", "pr checks")):
-            return "review"
-        return ("commit" if two.startswith(("pr create", "pr merge")) else "deploy" if two.startswith("release")
-                else "research" if two.startswith(("api", "search")) else None)
+        return ("review" if two.startswith(("pr diff", "pr review")) else "commit" if two.startswith(("pr create", "pr merge"))
+                else "deploy" if two.startswith(("release create", "release upload", "release edit", "release delete")) else None)
     if prog in _NODE_RUNNERS:
         if sub in ("publish",):
             return "deploy"
@@ -235,8 +334,8 @@ def _classify(toks: list[str], depth: int = 0) -> str | None:
         return "build" if sub in ("install", "i", "ci", "add") else None
     if prog in ("npx", "bunx", "pnpx", "uvx", "pipx"):
         return _classify(rest, depth + 1)
-    if prog in ("uv", "poetry", "pipenv") and sub in ("run", "tool"):
-        return _classify([t for t in rest if t != sub][:], depth + 1) if sub == "run" else None
+    if prog in ("uv", "poetry", "pipenv") and sub == "run":
+        return _classify([t for t in rest if t != sub][:], depth + 1)
     if prog in ("python", "python3", "py") and "-m" in rest:
         return _classify(rest[rest.index("-m") + 1:], depth + 1)
     if prog in _TEST_PROGRAMS:
@@ -245,7 +344,11 @@ def _classify(toks: list[str], depth: int = 0) -> str | None:
         return "test" if "--noEmit" in rest else "build"
     if prog in _BUILD_PROGRAMS:
         return "build"
+    if prog in _PACKAGE_BUILD:
+        return "build" if sub in _PACKAGE_BUILD[prog] else None
     if prog == "make":
+        if {"-n", "--just-print", "--recon", "-q", "--question"} & set(rest):
+            return None
         return "test" if sub in ("test", "check", "tests") else "build"
     if prog == "cargo":
         return "test" if sub == "test" else "build" if sub in ("build", "run", "check", "install") else None
@@ -253,19 +356,18 @@ def _classify(toks: list[str], depth: int = 0) -> str | None:
         return "test" if sub == "test" else "build" if sub in ("build", "install", "run", "generate") else None
     if prog == "docker":
         return "deploy" if sub == "push" else "build" if sub == "build" else None
-    if prog in _DEPLOY_PROGRAMS:
-        if prog in ("wrangler", "vercel", "railway", "flyctl", "netlify"):
-            return "deploy" if sub in ("deploy", "publish", "rollback", "up", "release", "") or "--prod" in rest else None
-        return "deploy" if sub in ("apply", "upgrade", "install", "rollout") else None
-    if prog in _RESEARCH_PROGRAMS:
-        return "research"
+    if prog in _PLATFORM_DEPLOY:
+        # a bare `vercel` (with or without --prod) deploys; every other program needs its deploy word, and a listing never does
+        return "deploy" if sub in ("deploy", "publish", "rollback", "up", "release") or (prog == "vercel" and sub == "") else None
+    if prog in _OPS_DEPLOY:
+        return "deploy" if sub in _OPS_DEPLOY[prog] else None
     return None
 
 
 def action_of_bash(command: str) -> str | None:
-    """The action of a shell command line: its segments (split on ``&&``, ``||``, ``;``, ``|`` and newlines) are classified
-    by program and sub-command, and the strongest one (:data:`ACTION_PRIORITY`) wins. Command text is only read."""
-    found = {a for a in (_classify(_tokens(s)) for s in re.split(r"&&|\|\||[;|\n]", str(command or "")[:4000])) if a}
+    """The action of a shell command line: its simple commands (:func:`_segments`) are classified by program and sub-command,
+    and the strongest one (:data:`ACTION_PRIORITY`) wins. Command text is only read."""
+    found = {a for a in (_classify(_tokens(seg)) for seg in _segments(command)) if a}
     return next((a for a in ACTION_PRIORITY if a in found), None)
 
 
@@ -453,10 +555,39 @@ def unscoped_count(conn: sqlite3.Connection) -> int:
     return n + len([i for i in _active_version_ids(conn) if i not in scoped])
 
 
-def records_for(roots, scopes: Scopes) -> list[dict]:
+def _card(label: str, kind: str, rid: str, tag_list, head: str, source: str = "") -> list[str]:
+    """One record as ONE line (:data:`CARD_CHARS` at most, whatever it holds): the hook's form of a memory, a skill or a workflow."""
+    scoped = " ".join(t for t in tag_list if t.startswith(tuple(FAMILIES.values())) or t.startswith(db.STAGE_PREFIX))
+    tag = db.agent_label(source)
+    text = " ".join(str(head).split())
+    if tag:
+        from shapa import redact
+
+        text = redact.scrub(text)[0]
+    if len(text) > CARD_CHARS:
+        text = text[:CARD_CHARS - 1].rstrip() + "…"
+    return [f"[{rid} {kind} {label}{(' ' + scoped) if scoped else ''}] {tag}{_neutral(text)}"]
+
+
+def _skill_description(body: str) -> str:
+    from shapa import skills
+
+    return skills._split(body)[0].get("description", "")
+
+
+def _steps(body: str) -> str:
+    from shapa import workflow
+
+    n = len(workflow.ITEM_RE.findall(body or ""))
+    return f"{n} steps" if n else "a checklist"
+
+
+def records_for(roots, scopes: Scopes, *, cards: bool = False) -> list[dict]:
     """Every record tagged for any of *scopes*: a rule, a memory, the active version of a skill or workflow, of the global
-    wiki and the repo wiki, none at stage 0 (the session start carries those). Each is ``{id, wiki, kind, rev, lines}``,
-    in a fixed order: global before repo, rules, memories, skills, workflows, then by number."""
+    wiki and the repo wiki, none at stage 0 (the session start carries those). Each is
+    ``{id, wiki, type, kind, rev, lines, scopes, ...}``, in a fixed order: global before repo, rules, memories, skills,
+    workflows, then by number. *cards*: a memory, skill or workflow is its one-line card (the hook), never its body; a rule
+    is whole either way."""
     from shapa import workflow
 
     keys, who = scopes.keys(), scopes.who_keys()
@@ -488,7 +619,10 @@ def records_for(roots, scopes: Scopes) -> list[dict]:
                     row = db.get_row(conn, rid)
                     if row is None:
                         continue
-                    lines = _block(wr.kind, db.KIND_NAMES[row.kind], rid, tag_list, row.summary, row.body, row.source)
+                    kind_name = db.KIND_NAMES[row.kind]
+                    lines = (_card(wr.kind, kind_name, rid, tag_list, row.summary, row.source) if cards and row.kind == "M"
+                             else _block(wr.kind, kind_name, rid, tag_list, row.summary, row.body, row.source))
+                    what = kind_name
                 elif rid[:1] == db.DOC_KIND:
                     if "status:active" not in tag_list or not (db.SKILL_TAG in tag_list or db.WORKFLOW_TAG in tag_list):
                         continue
@@ -501,12 +635,19 @@ def records_for(roots, scopes: Scopes) -> list[dict]:
                     if doc is None:
                         continue
                     name, ver, what = _version_info(tag_list)
-                    lines = _block(wr.kind, f"{what} {name} v{ver}".strip(), rid, tag_list, doc.title, doc.body, doc.source)
+                    label = f"{what} {name} v{ver}".strip()
+                    if cards:
+                        gist = _skill_description(doc.body) if what == "skill" else _steps(doc.body)
+                        lines = _card(wr.kind, label, rid, tag_list, gist or doc.title, doc.source)
+                    else:
+                        lines = _block(wr.kind, label, rid, tag_list, doc.title, doc.body, doc.source)
                 else:
                     continue
                 rev = hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()[:6]
-                out.append({"id": rid, "wiki": wr.kind, "kind": lines[0].split("]")[0][1:], "rev": rev, "lines": lines,
-                            "root": str(wr.path), "principle": "principle" in tag_list})
+                src = row.source if rid[:1] in ("R", "M") else doc.source
+                out.append({"id": rid, "wiki": wr.kind, "type": what, "kind": lines[0].split("]")[0][1:], "rev": rev, "lines": lines,
+                            "root": str(wr.path), "principle": "principle" in tag_list, "agent": bool(db.agent_label(src)),
+                            "scopes": [k for k in keys if k in tag_list]})
         except sqlite3.Error:
             continue
         finally:
@@ -514,9 +655,9 @@ def records_for(roots, scopes: Scopes) -> list[dict]:
     return out
 
 
-def _parts(rec: dict) -> list[dict]:
+def _parts(rec: dict, limit: int = PAGE_CHARS - 80) -> list[dict]:
     """A record as one or more parts of at most :data:`PAGE_CHARS` characters (a long one is split by lines, each part headed by its id)."""
-    lines, limit = rec["lines"], PAGE_CHARS - 80
+    lines = rec["lines"]
     chunks: list[list[str]] = [[]]
     size = 0
     for line in lines:
@@ -553,16 +694,15 @@ def paginate(parts: list[dict]) -> list[list[dict]]:
     return pages
 
 
-def render(scopes: Scopes, page_parts: list[dict], page: int, pages: int, *, records: int, after_parts: int,
-           follow: bool = False) -> str:
+def render(scopes: Scopes, page_parts: list[dict], page: int, pages: int, *, records: int, after_parts: int) -> str:
     """One page as text. When parts remain on later pages, a ``SCOPE MORE`` line counts them and names the call that loads the
-    next page (*follow*: the hook also sends it by itself on the next tool call)."""
+    next page."""
     head = f"{HEAD}{scopes.label()}: {records} record{'s' if records != 1 else ''}, page {page} of {pages}. {HEADING}"
     lines = [OPEN, head, *(p["text"] for p in page_parts)]
     if after_parts > 0:
         later = pages - page
         lines.append(f"{MORE}{after_parts} part{'s' if after_parts != 1 else ''} on {later} more page{'s' if later != 1 else ''}"
-                     f"{'; sent on your next tool calls, or' if follow else ';'} load the next: shapa scope load {scopes.flags()} --page {page + 1}")
+                     f"; load the next: shapa scope load {scopes.flags()} --page {page + 1}")
     lines.append(CLOSE)
     return "\n".join(lines)
 
@@ -599,12 +739,16 @@ def _state(home) -> sqlite3.Connection | None:
 
 
 AGAIN = "again:"
+#: a scope with a rule still owed (it did not fit one call's budget): part of EVERY following call until the last rule is out,
+#: where an ``again:`` scope waits for a call that names a scope
+OWED = "owed:"
 
 
 def rearm(home, session: str) -> None:
     """A compaction took what this session was given: every scope it had loaded (``scope:`` marks) is to be delivered again,
     in full, by the hook at the next tool call or prompt, whatever that call touches (``again:`` marks, kept until the scope
-    is delivered whole). Never raises; a session with no scope loaded changes nothing."""
+    is delivered whole). A scope that still owes rules (``owed:`` mark) is delivered again from its first rule: the rules it had
+    already sent went with the context. Never raises; a session with no scope loaded or owed changes nothing."""
     try:
         conn = _state(home)
         if conn is None:
@@ -613,10 +757,11 @@ def rearm(home, session: str) -> None:
             now = time.time()
             keys = [r[0][len("scope:"):] for r in conn.execute(
                 "SELECT key FROM s_scope WHERE session = ? AND key LIKE 'scope:%'", (session[:120],))]
-            if keys:
+            owes = conn.execute("SELECT 1 FROM s_scope WHERE session = ? AND key LIKE 'owed:%' LIMIT 1", (session[:120],)).fetchone()
+            if keys or owes:
                 conn.executemany("INSERT OR REPLACE INTO s_scope(session, key, ts) VALUES (?,?,?)",
                                  [(session[:120], AGAIN + k, now) for k in keys])
-                conn.execute("DELETE FROM s_scope WHERE session = ? AND (key LIKE 'scope:%' OR key LIKE 'part:%')", (session[:120],))
+                conn.execute("DELETE FROM s_scope WHERE session = ? AND (key LIKE 'scope:%' OR key LIKE 'rec:%')", (session[:120],))
                 conn.commit()
         finally:
             conn.close()
@@ -624,13 +769,13 @@ def rearm(home, session: str) -> None:
         pass
 
 
-def _count_served(recs: list[dict], delivered: set[str]) -> None:
+def _count_served(recs: list[dict], delivered: set[tuple[str, str]]) -> None:
     """The learned principles this delivery carried count as served on this device (``learn.mark_served``): the principles
     reach an agent through this hook now, no longer through the session start. Never raises."""
     try:
         by_root: dict[str, list[str]] = {}
         for r in recs:
-            if r.get("principle") and r["id"] in delivered and r["wiki"] in ("global", "repo"):
+            if r.get("principle") and (r["wiki"], r["id"]) in delivered and r["wiki"] in ("global", "repo"):
                 by_root.setdefault(r["root"], []).append(r["id"])
         if by_root:
             from shapa import learn
@@ -647,10 +792,123 @@ def _session_key(data: dict) -> str:
     return (sid + (":" + agent if agent else ""))[:120]
 
 
+_KIND_ORDER = {"rule": 0, "memory": 1, "workflow": 2, "skill": 3}
+
+
+def fit(todo: Scopes, recs: list[dict], budget: int = HOOK_BUDGET) -> tuple[str, list[dict], list[dict], list[dict]]:
+    """The hook's text for *recs* (made with ``cards=True``) in about *budget* characters: ``(text, sent, pending, cut)``.
+
+    A rule is never left out for good and never shortened: the operator's rules go first, the repo's before the global ones
+    (a learned principle before the others, an agent's after the operator's own), each whole, as many as fit; the rest are
+    ``pending`` and go out on the next calls, and a call carries at least one rule, even one longer than the budget. What is
+    left of the budget goes to the memories, workflows and skills, each as ONE line; a card that does not fit is ``cut``
+    (a card that does not fit never stops a smaller one after it). Everything not sent is counted in one ``SCOPE CUT`` line
+    that names it, says how many are rules still to come, and gives the explicit call that loads it whole."""
+    # a record an agent wrote comes after the operator's own of its kind, so a flood of agent rules can crowd out no rule of the operator's
+    ordered = sorted(recs, key=lambda r: (_KIND_ORDER.get(r["type"], 4), 1 if r.get("agent") else 0, 0 if r["wiki"] == "repo" else 1,
+                                          0 if r.get("principle") else 1))
+    texts = ["\n".join(r["lines"]) for r in ordered]
+    is_rule = [r["type"] == "rule" for r in ordered]
+
+    def build(sent: list[int], owed: list[int]) -> str:
+        head = f"{HEAD}{todo.label()}: {len(sent)} of {len(ordered)} record{'s' if len(ordered) != 1 else ''}. {HEADING} {CARD_NOTE}"
+        lines = [OPEN, head, *(texts[i] for i in sent)]
+        if owed:
+            keys = _uniq(k for i in owed for k in ordered[i]["scopes"])
+            flags = Scopes([k[len(db.ACTION_PREFIX):] for k in keys if k.startswith(db.ACTION_PREFIX)],
+                           [k[len(db.SERVICE_PREFIX):] for k in keys if k.startswith(db.SERVICE_PREFIX)],
+                           [k[len(db.FOLDER_PREFIX):] for k in keys if k.startswith(db.FOLDER_PREFIX)]).flags()
+            if len(flags) > _CUT_FLAGS_MAX:
+                flags = flags[:_CUT_FLAGS_MAX].rsplit(" --", 1)[0]
+            named = [f"{ordered[i]['wiki']}/{ordered[i]['id']}" for i in owed[:_CUT_IDS]]
+            more = f", and {len(owed) - _CUT_IDS} more" if len(owed) > _CUT_IDS else ""
+            rules = sum(1 for i in owed if is_rule[i])
+            later = f" ({rules} rule{'s' if rules != 1 else ''}, sent on your next tool calls)" if rules else ""
+            lines.append(f"{CUT}{len(owed)} record{'s' if len(owed) != 1 else ''} ({' '.join(named)}{more}) did not fit the {budget} "
+                         f"characters one call carries and were not sent{later}; each is whole in: shapa scope load {flags}")
+        lines.append(CLOSE)
+        return "\n".join(lines)
+
+    everything = list(range(len(ordered)))
+    text = build(everything, [])
+    if len(text) <= budget:
+        return text, ordered, [], []
+    used = len(build([], everything))
+    sent: list[int] = []
+    pending: list[int] = []
+    for i in everything:
+        if not is_rule[i]:
+            continue
+        if pending or (sent and used + len(texts[i]) + 1 > budget):
+            pending.append(i)          # in order: a later, smaller rule never passes an earlier one
+        else:
+            sent.append(i)
+            used += len(texts[i]) + 1
+    cut: list[int] = []
+    for i in everything:
+        if is_rule[i]:
+            continue
+        if not pending and used + len(texts[i]) + 1 <= budget:    # a card never takes room while a rule is still owed
+            sent.append(i)
+            used += len(texts[i]) + 1
+        else:
+            cut.append(i)
+    # the cut line grew past what was reserved: give a card back first, then a rule (never the first one)
+    while len(build(sent, sorted([*pending, *cut]))) > budget:
+        cards = [i for i in sent if not is_rule[i]]
+        if cards:
+            sent.remove(cards[-1])
+            cut.append(cards[-1])
+        elif sum(1 for i in sent if is_rule[i]) > 1:
+            last = [i for i in sent if is_rule[i]][-1]
+            sent.remove(last)
+            pending.insert(0, last)
+        else:
+            break
+    owed = sorted([*pending, *cut])
+    return (build(sent, owed), [ordered[i] for i in sorted(sent)], [ordered[i] for i in sorted(pending)],
+            [ordered[i] for i in sorted(cut)])
+
+
+def _pieces(recs: list[dict], budget: int = HOOK_BUDGET) -> list[dict]:
+    """*recs* with every rule too long for one call (more than ``budget - PIECE_ROOM``) cut by lines into pieces, each headed by
+    its id and marked ``wiki/ID#N``, so a rule of any length is delivered whole over consecutive calls and no call outgrows its
+    budget; a rule that fits is unchanged."""
+    out: list[dict] = []
+    limit = budget - PIECE_ROOM
+    for r in recs:
+        if r["type"] != "rule" or len("\n".join(r["lines"])) <= limit:
+            out.append(r)
+            continue
+        for i, part in enumerate(_parts(r, limit), 1):
+            out.append({**r, "lines": part["text"].split("\n"), "mark": f"{r['wiki']}/{r['id']}#{i}", "part": i})
+    return out
+
+
+def _mark(r: dict) -> str:
+    return "rec:" + r.get("mark", f"{r['wiki']}/{r['id']}")
+
+
+def _todo(conn: sqlite3.Connection, session: str, scopes: Scopes) -> tuple[set[str], Scopes]:
+    """What this session has been given (the ``s_scope`` keys) and the scopes of this call it has not: a scope a compaction took
+    (``again:`` mark) or still owes rules (``owed:`` mark) is part of every call until it is delivered whole."""
+    done = {r[0] for r in conn.execute("SELECT key FROM s_scope WHERE session = ?", (session,))}
+    again = [k.split(":", 1)[1] for k in sorted(done) if k.startswith((AGAIN, OWED))]
+    merged = Scopes(*(_uniq([*getattr(scopes, fam + "s"), *[k[len(prefix):] for k in again if k.startswith(prefix)]])
+                      for fam, prefix in FAMILIES.items()))
+    return done, Scopes([a for a in merged.actions if "scope:" + db.ACTION_PREFIX + a not in done],
+                        [v for v in merged.services if "scope:" + db.SERVICE_PREFIX + v not in done],
+                        [f for f in merged.folders if "scope:" + db.FOLDER_PREFIX + f not in done])
+
+
 def hook(data: dict) -> str:
-    """The hook's output for one PreToolUse or UserPromptSubmit payload (``""`` prints nothing): the next page of the records
-    tagged for the scopes this call makes active that this session has not been given, as ``additionalContext``. The scope
-    is read from the call itself and from the claimed job, never from the words of a prompt; nothing is allowed or denied."""
+    """The hook's output for one PreToolUse or UserPromptSubmit payload (``""`` prints nothing): what the scopes this call makes
+    active add that this session has not been given, as ``additionalContext``, in at most :data:`HOOK_BUDGET` characters (see
+    :func:`fit`). The scope is read from the call itself and from the claimed job, never from the words of a prompt; nothing is
+    allowed or denied. A record sent (``rec:`` mark) is never sent again, whatever scope names it. A scope is marked loaded
+    once every rule of it has been sent; while a rule is still owed (it did not fit this call's budget) the scope is kept as an
+    ``owed:`` mark, which makes it part of every following call, one that touches nothing included, until the last rule is
+    out. A memory, workflow or skill card that did not fit is counted in the cut line and left to the explicit load."""
     from shapa import metrics
 
     if not isinstance(data, dict):
@@ -666,45 +924,41 @@ def hook(data: dict) -> str:
         return ""
     scopes = scopes_of_call(str(data.get("tool_name") or ""), data.get("tool_input"), cwd) if event == "PreToolUse" else Scopes()
     scopes.actions = [a for a in _uniq([*scopes.actions, *claimed_actions(roots, str(data.get("session_id") or ""))]) if a in db.ACTIONS]
-    if not scopes:
-        return ""
     conn = _state(home)
     if conn is None:
         return ""
     try:
-        done = {r[0] for r in conn.execute("SELECT key FROM s_scope WHERE session = ?", (session,))}
-        again = [k[len(AGAIN):] for k in sorted(done) if k.startswith(AGAIN)]   # scopes a compaction took: delivered again
-        for fam, prefix in FAMILIES.items():
-            extra = [k[len(prefix):] for k in again if k.startswith(prefix)]
-            setattr(scopes, fam + "s", _uniq([*getattr(scopes, fam + "s"), *extra]))
-        todo = Scopes([a for a in scopes.actions if "scope:" + db.ACTION_PREFIX + a not in done],
-                      [s for s in scopes.services if "scope:" + db.SERVICE_PREFIX + s not in done],
-                      [f for f in scopes.folders if "scope:" + db.FOLDER_PREFIX + f not in done])
+        if not scopes and conn.execute("SELECT 1 FROM s_scope WHERE session = ? AND key >= ? AND key < ? LIMIT 1",
+                                       (session, OWED, "owed;")).fetchone() is None:
+            return ""      # a call that touches nothing costs one read, and nothing is owed
+        done, todo = _todo(conn, session, scopes)
         if not todo:
             return ""
-        recs = records_for(roots, todo)
-        again_keys = [AGAIN + k for k in todo.keys() if AGAIN + k in done]
-        parts = [p for r in recs for p in _parts(r) if "part:" + p["key"] not in done]
+        # parallel tool calls run their hooks at once: from here the read of what was sent and the marks of what is sent now
+        # are one write transaction, so a record goes out in exactly one of them
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        done, todo = _todo(conn, session, scopes)
+        if not todo:
+            return ""
+        recs = [r for r in _pieces(records_for(roots, todo, cards=True)) if _mark(r) not in done]
         now = time.time()
         conn.execute("DELETE FROM s_scope WHERE ts < ?", (now - STATE_DAYS * 86400,))
-        pages = paginate(parts)
-        if not pages:
-            conn.executemany("INSERT OR REPLACE INTO s_scope(session, key, ts) VALUES (?,?,?)",
-                             [(session, "scope:" + k, now) for k in todo.keys()])
-            conn.executemany("DELETE FROM s_scope WHERE session = ? AND key = ?", [(session, k) for k in again_keys])
-            conn.commit()
-            return ""
-        first = pages[0]
-        left = len(parts) - len(first)
-        conn.executemany("INSERT OR REPLACE INTO s_scope(session, key, ts) VALUES (?,?,?)",
-                         [(session, "part:" + p["key"], now) for p in first])
-        if left == 0:  # nothing more to give for these scopes: they are loaded
-            conn.executemany("INSERT OR REPLACE INTO s_scope(session, key, ts) VALUES (?,?,?)",
-                             [(session, "scope:" + k, now) for k in todo.keys()])
-            conn.executemany("DELETE FROM s_scope WHERE session = ? AND key = ?", [(session, k) for k in again_keys])
+        text, sent, pending, _cut = fit(todo, recs) if recs else ("", [], [], [])
+        owed = {k for r in pending for k in r["scopes"]}           # a scope is loaded only when every rule of it is out
+        loaded = [k for k in todo.keys() if k not in owed]
+        marks = [(session, _mark(r), now) for r in sent]
+        marks += [(session, "scope:" + k, now) for k in loaded]
+        marks += [(session, OWED + k, now) for k in todo.keys() if k in owed]
+        conn.executemany("INSERT OR REPLACE INTO s_scope(session, key, ts) VALUES (?,?,?)", marks)
+        conn.executemany("DELETE FROM s_scope WHERE session = ? AND key = ?",
+                         [(session, m + k) for k in loaded for m in (AGAIN, OWED) if m + k in done])
+        conn.executemany("DELETE FROM s_scope WHERE session = ? AND key = ?", [(session, AGAIN + k) for k in owed if AGAIN + k in done])
         conn.commit()
-        _count_served(recs, {p["id"] for p in first})
-        text = render(todo, first, 1, len(pages), records=len({p["id"] for p in parts}), after_parts=left, follow=True)
+        if not text:
+            return ""
+        _count_served([r for r in sent if r.get("part", 1) == 1], {(r["wiki"], r["id"]) for r in sent})
         return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}) + "\n"
     finally:
         conn.close()

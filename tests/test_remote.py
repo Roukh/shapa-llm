@@ -83,6 +83,7 @@ def test_login_with_the_owner_key_from_the_environment(double, capsys, monkeypat
 
 
 def test_login_prompts_for_the_owner_key_when_the_environment_has_none(double, capsys, monkeypatch):
+    monkeypatch.setattr(remote, "_can_prompt", lambda: True)
     monkeypatch.setattr(remote.getpass, "getpass", lambda prompt="": OWNER_KEY)
     code, out, _ = run(capsys, ["login", URL])
     assert code == 0 and OWNER_KEY not in out

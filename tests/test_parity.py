@@ -162,11 +162,21 @@ def test_the_reload_sentences_and_budget_are_the_same():
     assert consts["RELOAD_SKILLS"] == bootstrap.RELOAD_SKILLS
     budget = re.search(r"export const RELOAD_BUDGET = (\d+);", _ts_files())
     assert budget and int(budget.group(1)) == reload.BUDGET
+    # a delivery the server pushes (J319) has room for the whole baseline, and no more than the hook cap the engine's session start keeps to
+    from shapa import hookcap
+
+    fresh = re.search(r"export const FRESH_BUDGET = (\d+);", _ts_files())
+    assert fresh and int(fresh.group(1)) == hookcap.HOOK_CAP
     assert "{trigger}" in bootstrap.RELOAD_HEAD and "{names}" in bootstrap.RELOAD_SKILLS
     # the Worker tells its agents when to ask for it, and the triggers a Worker agent may name are the engine's own
     line = _consts()["RELOAD_LINE"]
     assert "session_start" in line and "reload: true" in line and "compaction" in line
     assert set(re.findall(r'"(task|compact)"', re.search(r"RELOAD_TRIGGERS = \[([^\]]*)\]", _ts_files()).group(1))) <= set(reload.TRIGGERS)
+    # the words the Worker puts in a re-delivery's head when the server, not the agent, finds the session owed the rules (J319)
+    why = re.search(r"export type ReloadWhy = ([^;]*);", _ts_files())
+    # `rest` (the rest of a cut delivery) is the Worker's alone: the engine's reload set is one text, never offered in parts
+    assert why and set(re.findall(r'"(\w+)"', why.group(1))) == {"start", "rules", "rest"}
+    assert {"start", "rules"} <= set(reload.TRIGGERS) and "rest" not in reload.TRIGGERS
 
 
 def test_the_mempm_block_has_the_same_heading_keys_order_and_limits():
@@ -461,6 +471,20 @@ def test_the_second_factor_constants_match_the_cli():
     assert _number("TOTP_DIGITS") == remote.TOTP_DIGITS == 6
     assert _number("TOTP_STEP_SECONDS") == 30 and _number("TOTP_SEED_BYTES") == 20 and _number("TOTP_DRIFT_STEPS") == 1
     assert _number("REVERIFY_DAYS_DEFAULT") == remote.REVERIFY_DAYS == 14
+
+
+def test_the_batch_wiki_removal_cap_is_the_same_on_both_sides():
+    """One removal names at most as many wikis in the CLI as the Worker accepts."""
+    from shapa import remote
+
+    assert _number("MAX_WIKI_BATCH") == remote.MAX_WIKI_BATCH == 50
+
+
+def test_the_wiki_merge_cap_is_the_same_on_both_sides():
+    """One merge request names at most as many pairs in the CLI as the Worker accepts."""
+    from shapa import remote
+
+    assert _number("MAX_WIKI_MERGES") == remote.MAX_WIKI_MERGES == 20
 
 
 def test_the_lifetimes_of_the_worker_are_what_the_docs_say():

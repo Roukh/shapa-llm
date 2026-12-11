@@ -43,6 +43,15 @@ export function validScopes(s: Scopes): Scopes {
     ...(s.agent !== undefined && SERVICE_RE.test(s.agent) ? { agent: s.agent } : {}),
   };
 }
+/** One `scope_load` call as the JSON of the arguments that would repeat it (validated values only, `wiki` as the caller gave it). It is what a session
+ *  remembers, so a re-delivery can name the calls to redo (`sessions.ts`). */
+export function scopeCall(wiki: string | undefined, scopes: Scopes): string {
+  const v = validScopes(scopes);
+  return JSON.stringify({
+    ...(wiki ? { wiki } : {}),
+    ...(v.unscoped ? { unscoped: true } : { ...(v.actions.length ? { action: v.actions } : {}), ...(v.services.length ? { service: v.services } : {}), ...(v.folders.length ? { folder: v.folders } : {}) }),
+  });
+}
 export const scopeKeys = (s: Scopes): string[] => [...s.actions.map((a) => ACTION_PREFIX + a), ...s.services.map((v) => SERVICE_PREFIX + v), ...s.folders.map((f) => FOLDER_PREFIX + f)];
 /** `role:subagent` and `agent:builder`: the tags a workflow written for the caller alone carries (`Scopes.who_keys`). */
 export const whoKeys = (s: Scopes): string[] => [...(s.role ? [ROLE_PREFIX + s.role] : []), ...(s.agent ? [AGENT_PREFIX + s.agent] : [])];

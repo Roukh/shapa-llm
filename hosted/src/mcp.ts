@@ -4,11 +4,12 @@
 // behind the `delete` scope. Scope and wiki-allowlist checks live in the store, so a tool
 // cannot do more than the calling device may.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { store } from "./auth.js";
-import { ApiError, unwrap } from "./errors.js";
+import { ApiError, type Out, unwrap as unwrapOut } from "./errors.js";
 import { RELOAD_TRIGGERS } from "./instructions.js";
 import { toolAllowed } from "./profiles.js";
 import { LIMITS, PATCH_FIELDS, PATCH_FIELD_NAMES, type PatchIn, type RecordWire } from "./records.js";
@@ -23,6 +24,20 @@ export const SERVER_INSTRUCTIONS =
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 const text = (t: string): ToolResult => ({ content: [{ type: "text", text: t }] });
 const json = (v: unknown): ToolResult => text(JSON.stringify(v, null, 2));
+
+/** The stage-0 block a call is owed (store.ts `owedStageZero`), set by `unwrap` and read once the tool body has returned. One slot per tool call
+ *  (AsyncLocalStorage), so the calls of a JSON-RPC batch, which share one server, never see each other's. */
+const owed = new AsyncLocalStorage<{ text?: string }>();
+
+/** `unwrap` for a tool body: the same, and it keeps the block the store says this call is owed, for `register` to append. */
+async function unwrap<T>(p: Promise<Out<T>> | Out<T>): Promise<T> {
+  const r = await p;
+  if (r.ok && r.fresh) {
+    const slot = owed.getStore();
+    if (slot) slot.text = r.fresh;
+  }
+  return unwrapOut(r);
+}
 
 /** Run a tool body; a store refusal becomes an error result the model can act on. */
 async function guarded(fn: () => Promise<ToolResult>): Promise<ToolResult> {
@@ -63,8 +78,17 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
   /** The credential of one call, naming the tool it is: the store judges a device's profile by it. */
   const as = (tool: string): Cred => ({ ...cred, tool });
   const server = new McpServer({ name: "shapa", version: "0.1.0" }, { instructions: SERVER_INSTRUCTIONS });
+  // A result that comes back with a stage-0 block owed (a bot session whose rules changed, or that never got them) carries it as a second
+  // content block, after the tool's own, so a client that reads the first block is not disturbed and one that reads all of them is current.
   const register = ((name: string, config: never, cb: never) => {
-    const t = server.registerTool(name, config, cb);
+    const run = cb as (...a: unknown[]) => Promise<ToolResult>;
+    const carry = (...a: unknown[]) =>
+      owed.run({}, async () => {
+        const r = await run(...a);
+        const text = owed.getStore()?.text;
+        return text && !r.isError ? { ...r, content: [...r.content, { type: "text" as const, text }] } : r;
+      });
+    const t = server.registerTool(name, config, carry as never);
     if (!allowed(name)) t.remove();
     return t;
   }) as McpServer["registerTool"];

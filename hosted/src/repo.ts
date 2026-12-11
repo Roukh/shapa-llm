@@ -352,6 +352,11 @@ export class Repo {
       .toArray().map(fromRow);
   }
 
+  /** Live records of a wiki after creation order `seq`, at most `limit`, in that order: a merge reads a large wiki in pages. */
+  liveAfter(wiki: string, seq: number, limit: number): Stored[] {
+    return this.sql.exec(`SELECT * FROM records WHERE wiki = ? AND deleted = 0 AND seq > ? ORDER BY seq LIMIT ?`, wiki, seq, limit).toArray().map(fromRow);
+  }
+
   live(wiki: string, kinds: readonly Kind[]): Stored[] {
     const marks = kinds.map(() => "?").join(",");
     return this.sql
