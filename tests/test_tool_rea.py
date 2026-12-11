@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from shapa import tool as tool_cli
 from shapa import toolpack, toolproxy, toolrea
 
 ASSETS = Path(toolpack.__file__).resolve().parent / "assets" / "tool-pack.example"
@@ -81,7 +82,7 @@ class TestPack:
         assert tools["rea"]["package"] == "example-analyzer" and tools["rea"]["version"] == "1.0.0"
 
     def test_a_missing_pack_names_where_to_look(self, tmp_path):
-        with pytest.raises(toolpack.PackError, match="SHAPA_TOOL_PACK"):
+        with pytest.raises(toolpack.PackError, match="tool-pack"):
             toolpack.load({"SHAPA_HOME": str(tmp_path)})
 
     @pytest.mark.parametrize("version", ["^1.0.0", "~1.0.0", "latest", "1.x", ">=1.0.0", "1.0", "1.0.0 || 2.0.0", ""])
@@ -192,13 +193,16 @@ class TestInstall:
         assert "symlink" in toolpack.install("rea", env)[0]
         assert list(elsewhere.iterdir()) == []
 
-    def test_cli_install_status_and_usage(self, env, tmp_path):
+    def test_cli_install_status_and_usage(self, env, tmp_path, capsys):
         npm = make_fake_npm(tmp_path / "bin")
         env["PATH"] = f"{npm.parent}:{env['PATH']}"
 
         def run(*args):
-            return subprocess.run([sys.executable, "-m", "shapa", "tool", *args], capture_output=True, text=True,
-                                  env=env, timeout=60)
+            # In process with the environment given: the command line itself ignores SHAPA_HOME and
+            # SHAPA_TOOL_PACK, like the launchers (tests/test_f41_audit.py checks that).
+            code = tool_cli.main(list(args), environ=env)
+            captured = capsys.readouterr()
+            return subprocess.CompletedProcess(args, code, captured.out, captured.err)
 
         assert run("status").stdout.count("not installed") == 2
         assert run("install", "rea").returncode == 0
@@ -321,9 +325,10 @@ class TestSandboxArgv:
 
 
 class TestPorts:
-    def test_the_default_port_plus_the_ones_the_pack_names(self):
-        assert toolrea.cdp_ports({}) == ([9222], [])
-        assert toolrea.cdp_ports({"cdp_ports": [9333, 9222, 9444]}) == ([9222, 9333, 9444], [])
+    def test_a_port_is_relayed_only_when_the_pack_allows_it_and_it_is_asked_for(self):
+        assert toolrea.cdp_ports({}) == ([], [])
+        assert toolrea.cdp_ports({"cdp_ports": [9333, 9222, 9444]}) == ([], [])
+        assert toolrea.cdp_ports({"cdp_ports": [9333, 9222, 9444]}, [9444, 9333]) == ([9444, 9333], [])
 
 
 class TestLauncher:

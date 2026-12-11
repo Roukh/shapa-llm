@@ -47,6 +47,8 @@ def load_policy(path: Path | None = None) -> dict:
         "read_options": set(data["read_options"]),
         "write_options": set(data["write_options"]),
         "safe_env": set(data["safe_env"]),
+        "pass_env": set(data["pass_env"]),
+        "pass_prefixes": tuple(data["pass_env_prefixes"]),
         "drop_prefixes": tuple(data["drop_env_prefixes"]),
         "drop_names": set(data["drop_env_names"]),
     }
@@ -169,18 +171,27 @@ def path_policy(roots: list[Path], cwd: Path):
     return problem
 
 
-def launcher_env(environ, policy=None) -> tuple[dict[str, str], list[str]]:
-    """(the environment the browser gets, the names that were dropped)."""
+SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+
+def launcher_env(environ, policy=None, home=None) -> tuple[dict[str, str], list[str]]:
+    """(the environment the browser gets, the names of unsafe variables that were dropped). An allowlist:
+    the policy's safe settings, the locale and the display; everything else is left out, since the browser
+    runs outside any sandbox and finds what to execute and load through variables such as ``HOME``,
+    ``XDG_*``, ``GCONV_PATH`` and ``SSLKEYLOGFILE``. ``HOME`` is the account's real home (``home``) and
+    ``PATH`` the system directories: the caller's would let it name the browser."""
     policy = policy or load_policy()
     kept, dropped = {}, []
     for name, value in environ.items():
-        if name in policy["safe_env"]:
+        if name in ("HOME", "PATH"):
+            continue
+        if name in policy["safe_env"] or name in policy["pass_env"] or name.startswith(policy["pass_prefixes"]):
             kept[name] = value
         elif name in policy["drop_names"] or name.startswith(policy["drop_prefixes"]):
             dropped.append(name)
-        else:
-            kept[name] = value
-    return kept, sorted(dropped)
+    kept["HOME"] = str(home) if home else str(toolpack.trusted_home())
+    kept["PATH"] = SAFE_PATH
+    return dict(sorted(kept.items())), sorted(dropped)
 
 
 def platform_key() -> str | None:
@@ -231,7 +242,7 @@ def main(argv=None, environ=None, execve=os.execve) -> int:
         print(f"shapa tool browser: the tool pack has no browser binary for {key or sys.platform}", file=sys.stderr)
         return 1
     binary = prefix / binary_rel
-    if toolpack.installed_version(prefix, spec["package"]) != spec["version"] or not os.access(binary, os.X_OK):
+    if not toolpack.installed("browser", locate) or not os.access(binary, os.X_OK):
         print(f"shapa tool browser: {spec['package']} {spec['version']} is not installed in {prefix}; "
               "run `shapa tool install browser`", file=sys.stderr)
         return 1
@@ -241,7 +252,7 @@ def main(argv=None, environ=None, execve=os.execve) -> int:
     if reason:
         print(f"shapa tool browser: {reason}", file=sys.stderr)
         return 2
-    env, dropped = launcher_env(environ, policy)
+    env, dropped = launcher_env(environ, policy, home=locate.get("HOME"))
     if dropped:
         print(f"shapa tool browser: dropped {len(dropped)} environment variable(s): {', '.join(dropped)}",
               file=sys.stderr)

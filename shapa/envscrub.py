@@ -7,8 +7,9 @@ places a session leaves its text behind: Claude Code's ``projects`` and ``file-h
 ``--targets`` replaces those with the directories you name. It prints counts only, never a value,
 not even on ``--dry-run``.
 
-It refuses to run from an agent session: when a known agent harness variable is set, when there is
-no controlling terminal or stdin is not one, and (for a real run) unless the word ``scrub`` is typed
+It refuses to run from an agent session: when a known agent harness variable is set, when a parent
+process is a known harness or carries one of its variables (read from /proc, so wrapping the command
+in ``script`` or ``env -u`` does not help), when there is no controlling terminal or stdin is not one, and (for a real run) unless the word ``scrub`` is typed
 back on the terminal. An agent that scrubs its own transcript hides what it did, so this check is
 the tool's own, beside whatever policy the harness enforces.
 
@@ -39,16 +40,62 @@ CONFIRM_WORD = "scrub"
 #: Variables the agent harnesses set in the shell a tool call runs in. The list is best effort: an
 #: agent can unset a variable, which is why the terminal checks come as well.
 AGENT_ENV_VARS = (
-    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED",
-    "CODEX_THREAD_ID", "OPENCODE", "GEMINI_CLI", "CURSOR_AGENT", "SHAPA_AGENT_SESSION",
+    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SSE_PORT", "CLAUDE_PID",
+    "AI_AGENT", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "OPENCODE", "GEMINI_CLI",
+    "CURSOR_AGENT",
 )
+#: The names an agent harness runs under. A process wrapped in ``script`` or ``env -u`` has lost the
+#: variables above, but not the harness above it: the parent chain is read from /proc.
+AGENT_PROCESS_NAMES = ("claude", "codex", "opencode", "gemini", "cursor-agent", "aider", "goose")
+MAX_ANCESTORS = 64
 
 
-def agent_refusal(environ, stdin_is_tty: bool, has_controlling_tty: bool) -> str | None:
+def _read_parent(proc_root: Path, pid: int) -> int | None:
+    try:
+        stat = (proc_root / str(pid) / "stat").read_text()
+        return int(stat.rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def ancestor_agent(proc_root: Path = Path("/proc"), pid: int | None = None) -> str | None:
+    """The name of an agent harness among this process's ancestors (by program name, or by a harness
+    variable in the ancestor's own environment, which this process cannot have unset), else None. Reads
+    only what the user's own processes show in /proc; a process it cannot read counts as no evidence."""
+    pid = os.getpid() if pid is None else pid
+    seen = {pid}
+    parent = _read_parent(proc_root, pid)
+    for _ in range(MAX_ANCESTORS):
+        if parent is None or parent <= 1 or parent in seen:
+            return None
+        seen.add(parent)
+        try:
+            comm = (proc_root / str(parent) / "comm").read_text().strip().lower()
+        except OSError:
+            comm = ""
+        if comm in AGENT_PROCESS_NAMES:
+            return f"an ancestor process is {comm}"
+        try:
+            names = {entry.split(b"=", 1)[0].decode("utf-8", "replace")
+                     for entry in (proc_root / str(parent) / "environ").read_bytes().split(b"\0") if b"=" in entry}
+        except OSError:
+            names = set()
+        for name in AGENT_ENV_VARS:
+            if name in names:
+                return f"an ancestor process has {name} set"
+        parent = _read_parent(proc_root, parent)
+    return None
+
+
+def agent_refusal(environ, stdin_is_tty: bool, has_controlling_tty: bool, proc_root: Path = Path("/proc"),
+                  pid: int | None = None) -> str | None:
     """Why this process must not scrub, or None when it looks like an operator at a terminal."""
     for name in AGENT_ENV_VARS:
         if environ.get(name):
             return f"{name} is set, so this looks like an agent session"
+    found = ancestor_agent(proc_root, pid)
+    if found:
+        return f"{found}, so this looks like an agent session behind a pseudo-terminal"
     if not stdin_is_tty or not has_controlling_tty:
         return "there is no terminal to type at, so this looks like an agent session or a script"
     return None

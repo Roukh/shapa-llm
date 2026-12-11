@@ -8,20 +8,30 @@ URL, JSON, base64, hex and reversed forms, 8-character runs, split across writes
 or lines). It passes stop signals on to CMD's whole process group, and exits with
 CMD's own exit code (2 on refusal).
 
-CMD runs in its own session with no controlling terminal and no terminal on its
-stdin, so it cannot write around the pipes to ``/dev/tty``; and shapa itself is
-made non-dumpable, so on Linux CMD cannot open ``/proc/<shapa>/fd/1``. After CMD
-exits, an untracked text file that changed in the tree CMD ran in has each whole
-value redacted; a tracked file is only named on stderr, and a secret file is left
-alone.
+What it does to keep CMD from printing around the filter: CMD runs in its own session with
+no controlling terminal; its stdin is empty (``--stdin`` pumps shapa's own stdin through a
+pipe), its stdout and stderr are pipes the redactor owns, and it inherits no other
+descriptor; shapa itself is non-dumpable, so CMD cannot open ``/proc/<shapa>/fd/1``; an
+argument that names ``/proc/*/environ``, ``/proc/*/mem``, ``/proc/*/fd/*``, ``/dev/fd/*`` or
+``/dev/std*`` is refused. Where bubblewrap or ``unshare`` can make one, CMD also runs in its
+own PID namespace with a fresh ``/proc``: it then cannot see the shell that started shapa, or
+the harness above it, so it cannot open their ``/proc/<pid>/fd/1`` either, and a process that
+outlives CMD is killed with it. ``--strict`` refuses to run without that namespace; otherwise
+shapa warns on stderr and runs. After CMD exits, an untracked text file that changed in the
+tree CMD ran in has each whole value redacted; a tracked file is only named on stderr, and a
+secret file is left alone.
 
 It refuses an inline-code interpreter form (``python -c``, ``node -e``, ``sh -c``,
-a bare interpreter reading its code from stdin, ...) and a CMD whose arguments
-reference a secret file: neither can be redacted reliably.
+``awk 'prog'``, ``jq`` and ``sed`` programs given on the command line, a bare interpreter
+reading its code from stdin, ...) and a CMD whose arguments reference a secret file.
 
-Residual risk: a program that transforms a value before printing it (ciphers,
-splitting it with filler characters, printing 7 characters per run) still gets
-it past the redaction. This is a filter on the common paths, not a sandbox.
+THREAT MODEL. This is not a sandbox: it stops accidents and the listed paths. Code the agent
+itself writes and runs under ``env run`` can read its own environment and print it in any form
+it likes (a cipher, filler characters, 7 characters per run, the exit status). The same user
+can read ``/proc/<pid>/environ`` of CMD from outside while CMD runs: a PID namespace does not
+hide a process from the namespace above it, and only another user id, or a harness rule on
+those reads (the guard engine's job, ``shapa hook pretool``), closes that. The filter is for
+the ordinary program that logs a key it was given.
 """
 
 from __future__ import annotations
@@ -30,8 +40,10 @@ import argparse
 import codecs
 import ctypes
 import os
+import posixpath
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -83,6 +95,37 @@ FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 PYTHON_FAMILY = {"python", "ipython", "jupyter"}
 PYTHON_CODE_MODULES = {"code", "codeop", "pdb", "timeit", "IPython", "ptpython", "bpython", "idlelib"}
 HELP_FLAGS = {"--version", "-V", "-v", "--help", "-h"}
+AWK_NAMES = {"awk", "gawk", "mawk", "nawk", "original-awk", "goawk"}
+STDIN_PATH = re.compile(r"/dev/(?:stdin|fd/\d+)|/proc/(?:self|thread-self|\d+)/fd/\d+")
+
+# Paths into a process's own memory and descriptors. Any of them reads an environment that holds the
+# secrets (`/proc/self/environ`) or writes past the pipes the redactor owns (`/proc/<pid>/fd/1`).
+PROCESS_PATH = re.compile(
+    r"/proc/[^/]+/(?:environ|mem|fd|fdinfo|task|root|map_files)(?:/|$)"
+    r"|/dev/(?:fd|stdin|stdout|stderr)(?:/|$)")
+_EMBEDDED_PATH = re.compile(r"/(?:proc|dev)/.*", re.S)
+
+
+def process_path_reason(arg: str, workdir: Path) -> str | None:
+    """Why an argument names a process's memory or descriptors, else None: by its text (embedded in an
+    option such as ``--output=/proc/self/environ`` or ``of=...``, ``..`` and ``//`` folded) and by where
+    the path resolves to, so a symlink to one is refused too."""
+    candidates = {arg}
+    for piece in re.split(r"[=:,]", arg):
+        candidates.add(piece)
+    for candidate in candidates:
+        for found in _EMBEDDED_PATH.findall(candidate):
+            if PROCESS_PATH.match(posixpath.normpath(found)):
+                return f"{arg} reaches a process's own memory or descriptors"
+        if not candidate:
+            continue
+        try:
+            resolved = os.path.realpath(candidate if os.path.isabs(candidate) else workdir / candidate)
+        except (OSError, ValueError):
+            continue
+        if PROCESS_PATH.match(resolved):
+            return f"{arg} resolves to a process's own memory or descriptors"
+    return None
 _MAX_UNWRAP = 12
 
 
@@ -198,6 +241,19 @@ def is_inline_code_form(cmd: list[str]) -> bool:
         positional = [a for a in rest if not a.startswith("-") or a == "-"]
         if "-" in rest or (not positional and not any(a in HELP_FLAGS for a in rest)):
             return True  # code read from stdin, or a REPL
+        if any(STDIN_PATH.fullmatch(a) for a in rest):
+            return True  # `python3 /dev/stdin`: the same, through a path
+    if name in AWK_NAMES:
+        return not any(a in ("-f", "--file") or a.startswith("--file=") or re.fullmatch(r"-f.+", a) for a in rest) \
+            and not any(a in HELP_FLAGS or a == "--version" for a in rest)
+    if name == "jq":
+        return not any(a in ("-f", "--from-file") or a.startswith("--from-file=") for a in rest) \
+            and not any(a in HELP_FLAGS for a in rest)
+    if name == "sed":
+        script_file = any(a in ("-f", "--file") or a.startswith("--file=") for a in rest)
+        script_inline = any(a in ("-e", "--expression") or a.startswith("--expression=") for a in rest)
+        return not ("--sandbox" in rest or (script_file and not script_inline)) \
+            and not any(a in HELP_FLAGS for a in rest)  # `e` and `w` run commands and write files
     return False
 
 
@@ -266,11 +322,61 @@ def _make_undumpable() -> None:
         pass
 
 
-def _stdin_for_child():
+def _pump_stdin(process: subprocess.Popen) -> None:
+    """Copy shapa's own stdin into CMD's pipe, so CMD holds no descriptor of the caller's."""
     try:
-        return subprocess.DEVNULL if os.isatty(0) else None
-    except OSError:
-        return subprocess.DEVNULL
+        source = sys.stdin.buffer
+        while True:
+            chunk = source.read1(65536)
+            if not chunk:
+                break
+            process.stdin.write(chunk)
+            process.stdin.flush()
+    except (OSError, ValueError, AttributeError):
+        pass
+    finally:
+        try:
+            process.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+
+_NAMESPACE_PROBES: dict[tuple, bool] = {}
+
+
+def _probe_namespace(argv: list[str]) -> bool:
+    """Whether ``argv`` (a namespace launcher) can run a command here: unprivileged user namespaces are
+    off on some kernels and in most containers."""
+    key = tuple(argv)
+    if key not in _NAMESPACE_PROBES:
+        try:
+            result = subprocess.run([*argv, "true"], stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+                                    check=False)
+            _NAMESPACE_PROBES[key] = result.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            _NAMESPACE_PROBES[key] = False
+    return _NAMESPACE_PROBES[key]
+
+
+def namespace_prefix(which=shutil.which, probe=None, workdir: Path | None = None) -> list[str] | None:
+    """The command words that put what follows in a new PID namespace with its own ``/proc``, or None when
+    neither bubblewrap nor ``unshare`` can make one here. The tree is the same one (``--bind / /``): only
+    the process table changes, so CMD cannot see, or open the descriptors of, its ancestors."""
+    probe = probe or _probe_namespace
+    bwrap = which("bwrap")
+    if bwrap:
+        argv = [bwrap, "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--unshare-pid",
+                "--die-with-parent"]
+        if workdir is not None:
+            argv += ["--chdir", str(workdir)]
+        if probe(argv):
+            return argv
+    unshare = which("unshare")
+    if unshare:
+        argv = [unshare, "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc"]
+        if probe(argv):
+            return argv
+    return None
 
 
 def _pump(stream, sink_name: str, redactor: envredact.Redactor, lock: threading.Lock) -> None:
@@ -303,15 +409,20 @@ def _pump(stream, sink_name: str, redactor: envredact.Redactor, lock: threading.
         stream.close()
 
 
-def run_command(cmd: list[str], workdir: Path, secrets: dict[str, str]) -> int:
+def run_command(cmd: list[str], workdir: Path, secrets: dict[str, str], isolation: list[str] | None = None,
+                pass_stdin: bool = False) -> int:
     values = list(secrets.values())
     scan_root = envsecrets.repo_root(workdir)
     before = snapshot_mtimes(scan_root)
     env = {**os.environ, "PYTHONUNBUFFERED": "1", **secrets}
+    if isolation and shutil.which(cmd[0], path=env.get("PATH", os.defpath)) is None and os.path.sep not in cmd[0]:
+        print(f"shapa env run: {cmd[0]}: command not found", file=sys.stderr)
+        return 127  # The launcher would report its own failure for a missing command
     _make_undumpable()
     try:
-        process = subprocess.Popen(cmd, env=env, shell=False, cwd=workdir, stdin=_stdin_for_child(),
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        process = subprocess.Popen([*(isolation or []), *cmd], env=env, shell=False, cwd=workdir,
+                                   stdin=subprocess.PIPE if pass_stdin else subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
                                    start_new_session=True)
     except FileNotFoundError as error:
         print(f"shapa env run: {error}", file=sys.stderr)
@@ -323,6 +434,8 @@ def run_command(cmd: list[str], workdir: Path, secrets: dict[str, str]) -> int:
     lock = threading.Lock()
     pumps = [threading.Thread(target=_pump, args=(stream, name, envredact.Redactor(values), lock), daemon=True)
              for stream, name in ((process.stdout, "stdout"), (process.stderr, "stderr"))]
+    if pass_stdin:
+        threading.Thread(target=_pump_stdin, args=(process,), daemon=True).start()
     try:
         for thread in pumps:
             thread.start()
@@ -463,6 +576,10 @@ def main(argv: list[str] | None = None) -> int:
     # A `cd app && shapa env run -- npm run dev` is two commands and may not be allowed as one;
     # --cwd makes it one.
     parser.add_argument("--cwd", help="Directory to run CMD in (default: the current one)")
+    parser.add_argument("--stdin", action="store_true",
+                        help="Pass this process's stdin to CMD (through a pipe; the default is an empty stdin)")
+    parser.add_argument("--strict", action="store_true",
+                        help="Refuse to run unless CMD can run in its own PID namespace")
     parser.add_argument("cmd", nargs=argparse.REMAINDER, help="-- CMD ARGS...")
     args = parser.parse_args(argv)
     cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
@@ -487,7 +604,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"shapa env run: refusing a command argument that references a secret file ({arg}).",
                   file=sys.stderr)
             return 2
+        reason = process_path_reason(arg, workdir)
+        if reason:
+            print(f"shapa env run: refusing a command argument that names a process's memory or "
+                  f"descriptors ({reason}).", file=sys.stderr)
+            return 2
+    isolation = namespace_prefix(workdir=workdir)
+    if isolation is None:
+        if args.strict:
+            print("shapa env run: --strict needs a PID namespace (bubblewrap, or unshare with user "
+                  "namespaces enabled), and none can be made here.", file=sys.stderr)
+            return 2
+        print("shapa env run: warning: no PID namespace is available here, so CMD can see the processes "
+              "above it (use --strict to refuse).", file=sys.stderr)
     files = _secret_files(args, workdir)
     if files is None:
         return 2
-    return run_command(cmd, workdir, envsecrets.load_secrets(files))
+    return run_command(cmd, workdir, envsecrets.load_secrets(files), isolation, args.stdin)

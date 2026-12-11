@@ -10,12 +10,19 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from pathlib import Path
 
 import pytest
 
 from shapa import envscrub
 
 PYTHON = sys.executable
+REPO_ROOT = Path(__file__).resolve().parents[1]
+#: These tests run under whatever launched pytest, which may itself be an agent harness: the ancestor check
+#: (tests/test_f41_audit.py covers it against a fake /proc) is switched off for the processes they start.
+NO_PROC = Path("/nonexistent-proc")
+SCRUB = [PYTHON, "-c", "import sys; from shapa import envscrub; envscrub.ancestor_agent = lambda *a, **k: None; "
+                       "sys.exit(envscrub.main(sys.argv[1:]))"]
 SECRET = "sk-fake-abcdefghijklmnopqrstuvwxyz0123456789"
 OLD = time.time() - 3600
 
@@ -53,17 +60,18 @@ class TestOperatorOnly:
         assert reason and name in reason
 
     def test_no_terminal_refuses(self):
-        assert envscrub.agent_refusal({}, False, True)
-        assert envscrub.agent_refusal({}, True, False)
+        assert envscrub.agent_refusal({}, False, True, proc_root=NO_PROC)
+        assert envscrub.agent_refusal({}, True, False, proc_root=NO_PROC)
 
     def test_an_operator_at_a_terminal_passes(self):
         assert envscrub.agent_refusal({"HOME": "/h", "CODEX_HOME": "/h/.codex", "CLAUDE_CONFIG_DIR": "/c"},
-                                      True, True) is None
+                                      True, True, proc_root=NO_PROC) is None
 
     def run_cli(self, world, *extra, env=None):
         repo, store = world
         base = {k: v for k, v in os.environ.items() if k not in envscrub.AGENT_ENV_VARS}
-        return subprocess.run([PYTHON, "-m", "shapa", "env", "scrub", "--roots", str(repo),
+        base["PYTHONPATH"] = str(REPO_ROOT)
+        return subprocess.run([*SCRUB, "--roots", str(repo),
                                "--targets", str(store), *extra],
                               capture_output=True, text=True, env={**base, **(env or {})},
                               stdin=subprocess.DEVNULL, timeout=30, check=False)
@@ -94,7 +102,8 @@ class TestAtATerminal:
         repo, store = world
         env = {k: v for k, v in os.environ.items() if k not in envscrub.AGENT_ENV_VARS}
         env.update(extra_env or {})
-        argv = [PYTHON, "-m", "shapa", "env", "scrub", "--roots", str(repo), "--targets", str(store), *args]
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        argv = [*SCRUB, "--roots", str(repo), "--targets", str(store), *args]
         pid, master = pty.fork()
         if pid == 0:
             os.execvpe(argv[0], argv, env)

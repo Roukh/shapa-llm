@@ -493,7 +493,7 @@ def repeat(args, fn) -> int:
         sigs.append([signature(r) for r in RECORDED[start:]])
     args.suffix = base
     if args.runs > 1:
-        identical = all(s == sigs[0] for s in sigs)
+        identical = bool(sigs[0]) and all(s == sigs[0] for s in sigs)  # runs that recorded nothing agree on nothing
         print(f"{args.runs} runs: {'identical' if identical else 'DIFFERENT'}")
         if args.require_identical and not identical:
             return 1

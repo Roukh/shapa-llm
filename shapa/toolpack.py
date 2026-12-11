@@ -35,6 +35,8 @@ FORMAT = 1
 NAME_RE = re.compile(r"^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$")
 TOOL_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+REGISTRY = "https://registry.npmjs.org/"
+INTEGRITY_RE = re.compile(r"^sha(?:512|384|256)-[A-Za-z0-9+/]+={0,2}$")
 MAX_LOCK_BYTES = 20 * 1024 * 1024
 MAX_PACK_BYTES = 1024 * 1024
 INSTALL_TIMEOUT = 600
@@ -122,6 +124,33 @@ def _check_lock(lock: Path, package: str, version: str, what: str) -> None:
         raise PackError(f"{what}: the lockfile does not resolve {package} at exactly {version}")
     if not isinstance(entry.get("integrity"), str) or not entry["integrity"].startswith("sha"):
         raise PackError(f"{what}: the lockfile has no integrity hash for {package}")
+    for key, item in data["packages"].items():
+        if key:  # "" is the root project, which holds no tarball
+            _check_entry(key, item, what)
+
+
+def _check_entry(key: str, item, what: str) -> None:
+    """One locked package: a registry tarball of exactly its name and version, with an integrity hash. A
+    lockfile that points ``resolved`` at another host, a git repository or a path installs whatever that
+    serves under the pinned name, hash and all."""
+    if not isinstance(item, dict):
+        raise PackError(f"{what}: lockfile entry {key!r} is not an object")
+    name = key.rsplit("node_modules/", 1)[-1] if "node_modules/" in key else ""
+    name = item.get("name") if isinstance(item.get("name"), str) and NAME_RE.fullmatch(item["name"]) else name
+    if item.get("link"):
+        raise PackError(f"{what}: lockfile entry {key!r} is a link, not a registry package")
+    if not NAME_RE.fullmatch(name or ""):
+        raise PackError(f"{what}: lockfile entry {key!r} is not a package under node_modules")
+    if item.get("inBundle"):
+        return  # Inside its parent's tarball, which the parent's integrity covers.
+    version = item.get("version")
+    if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+        raise PackError(f"{what}: lockfile entry {name} has no exact version")
+    if item.get("resolved") != f"{REGISTRY}{name}/-/{name.rsplit('/', 1)[-1]}-{version}.tgz":
+        raise PackError(f"{what}: lockfile entry {name} {version} does not resolve to its tarball on {REGISTRY} "
+                        f"(resolved: {str(item.get('resolved'))[:120]!r})")
+    if not isinstance(item.get("integrity"), str) or not INTEGRITY_RE.fullmatch(item["integrity"]):
+        raise PackError(f"{what}: lockfile entry {name} {version} has no sha integrity hash")
 
 
 def _check_tool(name: str, spec, base: Path) -> dict:
@@ -170,7 +199,7 @@ def load(environ=None) -> dict[str, dict]:
     directory = pack_dir(environ)
     path = directory / "pack.json"
     if directory.is_symlink() or path.is_symlink() or not path.is_file():
-        raise PackError(f"no tool pack at {directory}: set ${PACK_ENV} to a directory holding pack.json "
+        raise PackError(f"no tool pack at {directory}: it must hold pack.json "
                         "(shapa/assets/tool-pack.example shows the shape)")
     try:
         if path.stat().st_size > MAX_PACK_BYTES:
@@ -200,8 +229,27 @@ def installed_version(install_prefix: Path, package: str) -> str | None:
 
 
 def installed(name: str, environ=None) -> bool:
+    """The pinned version is in the prefix AND the prefix was installed from the pack's own lockfile: a
+    prefix written from another lockfile (a planted one) is not the install the pack pins."""
     spec = tool(name, environ)
-    return installed_version(prefix(name, environ), spec["package"]) == spec["version"]
+    target = prefix(name, environ)
+    if installed_version(target, spec["package"]) != spec["version"]:
+        return False
+    lock = target / "package-lock.json"
+    try:
+        return not lock.is_symlink() and lock.read_bytes() == spec["lockfile"].read_bytes()
+    except OSError:
+        return False
+
+
+def install_environ(environ) -> dict[str, str]:
+    """What npm runs with: the search path, the real home and the proxy settings, and none of the caller's
+    ``npm_config_*`` (a registry or script shell of the caller's), ``NODE_OPTIONS`` or ``LD_*``."""
+    env = {name: environ[name] for name in ("PATH", "HOME", "LANG", "TERM") if environ.get(name)}
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+        if os.environ.get(name):  # A proxy is how some machines reach the registry; the hash covers the bytes.
+            env[name] = os.environ[name]
+    return env
 
 
 def install(name: str, environ=None, check: bool = False, run=subprocess.run) -> list[str]:
@@ -233,7 +281,8 @@ def install(name: str, environ=None, check: bool = False, run=subprocess.run) ->
     shutil.copyfile(spec["lockfile"], target / "package-lock.json")
     command = [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", str(target)]
     try:
-        result = run(command, capture_output=True, text=True, timeout=INSTALL_TIMEOUT, check=False)
+        result = run(command, capture_output=True, text=True, timeout=INSTALL_TIMEOUT, check=False,
+                     env=install_environ(environ))
     except (OSError, subprocess.TimeoutExpired) as error:
         return [f"npm ci failed for {package}@{version}: {error}"]
     if result.returncode:

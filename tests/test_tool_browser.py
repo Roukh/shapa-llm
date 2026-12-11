@@ -133,9 +133,9 @@ class TestEnvironment:
                    "CHROME_PATH": "/tmp/chrome", "PUPPETEER_EXECUTABLE_PATH": "/x", "HTTPS_PROXY": "http://evil",
                    "https_proxy": "http://evil", "BASH_ENV": "/x", "PYTHONPATH": "/x", "DYLD_INSERT_LIBRARIES": "/x",
                    "DISPLAY": ":0", "AGENT_BROWSER_HEADED": "1"}
-        kept, dropped = toolbrowser.launcher_env(environ, POLICY)
-        assert kept == {"PATH": "/usr/bin", "HOME": "/h", "AGENT_BROWSER_SESSION": "work", "DISPLAY": ":0",
-                        "AGENT_BROWSER_HEADED": "1"}
+        kept, dropped = toolbrowser.launcher_env(environ, POLICY, home="/h")
+        assert kept == {"PATH": toolbrowser.SAFE_PATH, "HOME": "/h", "AGENT_BROWSER_SESSION": "work",
+                        "DISPLAY": ":0", "AGENT_BROWSER_HEADED": "1"}
         assert "LD_PRELOAD" in dropped and "AGENT_BROWSER_EXECUTABLE_PATH" in dropped
         assert not any("/tmp/evil" in d for d in dropped)
 
@@ -152,6 +152,7 @@ def installed(tmp_path):
     (prefix / "node_modules" / spec["package"]).mkdir(parents=True)
     (prefix / "node_modules" / spec["package"] / "package.json").write_text(
         json.dumps({"name": spec["package"], "version": spec["version"]}))
+    shutil.copyfile(pack / "browser" / "package-lock.json", prefix / "package-lock.json")  # what `install` leaves
     binary = prefix / spec["binaries"][toolbrowser.platform_key()]
     binary.parent.mkdir(parents=True, exist_ok=True)
     binary.write_text("#!/bin/sh\nexit 0\n")

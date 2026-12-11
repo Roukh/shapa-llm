@@ -645,7 +645,7 @@ def step_worker(ctx: Ctx) -> StepResult:
         details.append("npm ci in hosted/")
     who = _wr(ctx, hosted, ["whoami", "--json"])
     if who.rc != 0:
-        return _skip("worker", "no Cloudflare credentials (`wrangler login`, or CLOUDFLARE_API_TOKEN through envrun)")
+        return _skip("worker", "no Cloudflare credentials (`wrangler login`, or CLOUDFLARE_API_TOKEN through shapa env run)")
     listed = _wr(ctx, hosted, ["secret", "list", "-c", cfg.name, "--format", "json"])
     names = parse_secret_names(listed.out) if listed.rc == 0 else None
     if names is None:

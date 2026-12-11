@@ -25,6 +25,11 @@ _REGISTRY_DIR = tempfile.mkdtemp(prefix="shapa-test-registry-")
 os.environ["SHAPA_REGISTRY"] = os.path.join(_REGISTRY_DIR, "wikis.json")
 atexit.register(shutil.rmtree, _REGISTRY_DIR, True)
 
+# A test that starts `python -m shapa` must run THIS checkout's code: in a worktree that shares a venv with
+# another checkout, the interpreter would otherwise import the other tree's install.
+_CHECKOUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ["PYTHONPATH"] = os.pathsep.join(p for p in (_CHECKOUT, os.environ.get("PYTHONPATH")) if p)
+
 _GIT_GLOBAL_DIR = tempfile.mkdtemp(prefix="shapa-test-git-global-")
 _GIT_GLOBAL_CONFIG = os.path.join(_GIT_GLOBAL_DIR, ".gitconfig")
 with open(_GIT_GLOBAL_CONFIG, "w", encoding="utf-8") as f:

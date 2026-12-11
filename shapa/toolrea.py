@@ -17,8 +17,9 @@ LANG, TERM, the caller's REA_* variables and the proxy variables below.
 PID, IPC, UTS, cgroup and network namespaces are private: the tool has only its own loopback, where socat
 relays listen, each through a Unix socket in a fresh 0700 directory under the tool's run state, bound read-only
 into the sandbox:
-- browser DevTools: 127.0.0.1:9222, and each port the tool pack names (``cdp_ports``), leads to the same
-  port on the host's 127.0.0.1;
+- browser DevTools, only when asked: with ``--cdp-port N`` (N must be one of the ports the tool pack allows,
+  its ``cdp_ports``) 127.0.0.1:N leads to the same port on the host's 127.0.0.1. No port is relayed by
+  default: a DevTools connection drives that browser, which reads any file and reaches any private address;
 - the internet: 127.0.0.1:3128 leads to ``toolproxy.py``, an HTTP forward proxy that reaches public addresses
   only. HTTP_PROXY and HTTPS_PROXY (both cases) point at it, NO_PROXY keeps 127.0.0.1 and localhost direct, and
   NODE_USE_ENV_PROXY=1 makes Node's fetch and http/https use it.
@@ -32,7 +33,7 @@ A bind cannot be added to a running sandbox, so the launcher polls the workspace
 sandbox (exit status 3, the file named on stderr) when a secret file appears: one named like a secret file, or a
 small text file shaped like one (two or more NAME=value lines, one named like a credential). The same test
 masks such a file at launch. The launcher is located from the real home of the user and the tool pack, never
-from the environment of its caller, and relays only the DevTools ports the pack names.
+from the environment of its caller, and relays only the DevTools ports the pack allows and the caller names.
 
 Known gaps: a secret copied in and read inside one polling interval is seen before the sandbox stops; a copy
 that is not shaped like an env file (a key file under another name) is not recognised; a DevTools connection can steer that browser (its tabs, cookies and logged-in sessions), so give the
@@ -70,7 +71,6 @@ WATCH_EXIT = 3  # the sandbox was stopped because a secret file appeared in the 
 WATCH_INTERVAL = 1.0
 SNIFF_BYTES = 64 * 1024
 MAX_SCAN_FILES = 20000
-DEFAULT_CDP_PORT = 9222
 PROXY_PORT = 3128  # Inside the sandbox only.
 PROXY_URL = f"http://127.0.0.1:{PROXY_PORT}"
 NO_PROXY = "127.0.0.1,localhost"
@@ -131,13 +131,20 @@ def within(path, parent):
     return path == parent or parent in path.parents
 
 
-def cdp_ports(spec):
-    """The DevTools ports the tool may reach on the host's loopback: 9222 plus the ones the tool pack names
-    (``cdp_ports``, checked by the pack loader). Never the environment's: each port is a door to whatever
-    listens there, and the environment is the caller's."""
-    ports = [DEFAULT_CDP_PORT]
-    ports += [p for p in (spec or {}).get("cdp_ports", []) if p not in ports]
-    return ports, []
+def cdp_ports(spec, requested=()):
+    """(the DevTools ports to relay, the problems): none unless asked for, and only a port the tool pack
+    allows (``cdp_ports``, checked by the pack loader). Never one the environment names, and never a default
+    one: each port is a door to whatever listens on the host there (a browser DevTools port reads host files
+    and reaches private addresses), and the operator's own browser is the likeliest listener."""
+    allowed = list((spec or {}).get("cdp_ports", []))
+    ports, problems = [], []
+    for port in requested:
+        if port not in allowed:
+            problems.append(f"port {port} is not one the tool pack allows for DevTools "
+                            f"(cdp_ports: {allowed or 'none'})")
+        elif port not in ports:
+            ports.append(port)
+    return ports, problems
 
 
 def masks(folders):
@@ -431,8 +438,27 @@ def inner(args, execv=os.execv):
     return 0  # Reached only when a test passes its own execv.
 
 
+def parse_args(argv):
+    """The DevTools ports asked for with ``--cdp-port N``, or None when the arguments are wrong."""
+    requested, args = [], list(argv or [])
+    while args:
+        flag = args.pop(0)
+        if flag == "--cdp-port" and args and args[0].isascii() and args[0].isdigit() and 1 <= int(args[0]) <= 65535:
+            requested.append(int(args.pop(0)))
+        elif flag.startswith("--cdp-port=") and flag[11:].isascii() and flag[11:].isdigit() \
+                and 1 <= int(flag[11:]) <= 65535:
+            requested.append(int(flag[11:]))
+        else:
+            return None
+    return requested
+
+
 def main(argv=None, environ=None, run=run_sandbox):
     from shapa import toolpack
+    requested = parse_args(argv)
+    if requested is None:
+        print("usage: shapa tool rea [--cdp-port N]...", file=sys.stderr)
+        return 2
     # Located from the user's real home and nothing the caller's environment names: the prefix and the
     # workspace are bound into the sandbox, and the ports are doors to the host's loopback.
     environ = toolpack.trusted_environ() if environ is None else environ
@@ -456,7 +482,9 @@ def main(argv=None, environ=None, run=run_sandbox):
         return fail(f"rea's relays need socat in {', '.join(SYSTEM_PATH)}: install socat")
     if not Path(INNER_PYTHON).is_file():
         return fail(f"rea's relays need {INNER_PYTHON}")
-    ports, _ = cdp_ports(spec)
+    ports, problems = cdp_ports(spec, requested)
+    if problems:
+        return fail(f"shapa tool rea: {problems[0]}")
     try:
         targets, reports = ensure_workspace(spec)
     except OSError as error:

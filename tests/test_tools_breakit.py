@@ -362,7 +362,10 @@ class TestLauncherEnvironment:
         (pack / "pack.json").write_text(json.dumps(data))
         env = {"SHAPA_HOME": str(tmp_path / "h"), "SHAPA_TOOL_PACK": str(pack), "PATH": os.environ["PATH"],
                "SHAPA_REA_CDP_PORTS": "5432,6379,2375"}
-        assert toolrea.cdp_ports(toolpack.tool("rea", env)) == ([9222, 9333], [])
+        spec = toolpack.tool("rea", env)
+        assert toolrea.cdp_ports(spec) == ([], [])
+        assert toolrea.cdp_ports(spec, [9333]) == ([9333], [])
+        assert toolrea.cdp_ports(spec, [5432, 6379, 2375])[0] == []
 
     @pytest.mark.parametrize("ports", [[0], [70000], ["9222"], [3128], "9222", [True]])
     def test_a_pack_with_a_bad_port_list_is_refused(self, tmp_path, ports):

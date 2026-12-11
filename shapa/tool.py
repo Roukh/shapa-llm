@@ -20,22 +20,25 @@ from shapa import toolpack
 USAGE = __doc__
 
 
-def _status() -> int:
+def _status(environ) -> int:
     try:
-        tools = toolpack.load()
+        tools = toolpack.load(environ)
     except toolpack.PackError as error:
         print(f"shapa tool: {error}", file=sys.stderr)
         return 1
-    print(f"tool pack: {toolpack.pack_dir()}")
+    print(f"tool pack: {toolpack.pack_dir(environ)}")
     for name, spec in sorted(tools.items()):
-        have = toolpack.installed_version(toolpack.prefix(name), spec["package"])
+        have = toolpack.installed_version(toolpack.prefix(name, environ), spec["package"])
         state = "installed" if have == spec["version"] else f"not installed (found {have})" if have else "not installed"
         print(f"  {name}: {spec['package']} {spec['version']}: {state}")
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, environ=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    # The pack and the prefix come from the user's real home, as the launchers find them: install writes the
+    # tree that `shapa tool browser` later runs outside any sandbox. `environ` is for tests.
+    locate = toolpack.trusted_environ() if environ is None else environ
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(USAGE)
         return 0 if argv else 2
@@ -45,29 +48,29 @@ def main(argv: list[str] | None = None) -> int:
         if len(names) != 1 or names[0] not in toolpack.KNOWN_TOOLS or set(rest) - {names[0], "--check"}:
             print(f"usage: shapa tool install ({'|'.join(toolpack.KNOWN_TOOLS)}) [--check]", file=sys.stderr)
             return 2
-        problems = toolpack.install(names[0], os.environ, check="--check" in rest)
+        problems = toolpack.install(names[0], locate, check="--check" in rest)
         for problem in problems:
             print(f"shapa tool install: {problem}", file=sys.stderr)
         if not problems:
-            print(f"{names[0]} is installed in {toolpack.prefix(names[0])}")
+            print(f"{names[0]} is installed in {toolpack.prefix(names[0], locate)}")
         return 1 if problems else 0
     if sub == "status":
-        return _status()
+        return _status(locate)
     if sub == "rea":
         from shapa import toolrea
 
-        return toolrea.main(rest)
+        return toolrea.main(rest, environ)
     if sub == "browser":
         from shapa import toolbrowser
 
-        return toolbrowser.main(rest)
+        return toolbrowser.main(rest, environ)
     if sub == "browser-check":
         from shapa import envsecrets, toolbrowser
 
         args = rest[1:] if rest[:1] == ["--"] else rest
         cwd = Path.cwd()
         reason = toolbrowser.check(args, path_problem=toolbrowser.path_policy(
-            [envsecrets.repo_root(cwd), toolpack.prefix("browser") / "downloads"], cwd))
+            [envsecrets.repo_root(cwd), toolpack.prefix("browser", locate) / "downloads"], cwd))
         if reason:
             print(reason, file=sys.stderr)
             return 1
