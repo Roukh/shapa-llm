@@ -14,7 +14,7 @@ import { fail } from "./errors.js";
 import { focusView } from "./focus.js";
 import { ledgerTree } from "./ledger.js";
 import { readNodes, sameGroup } from "./nodes.js";
-import { LIMITS, NORTHSTAR_MAX, oneLine, type Data } from "./records.js";
+import { AGENT_SOURCE_PREFIX, LIMITS, NORTHSTAR_MAX, oneLine, type Data } from "./records.js";
 import { redact } from "./redact.js";
 import type { Repo } from "./repo.js";
 import { NOT_A_LESSON, STAGE_MAX, stageOf } from "./tags.js";
@@ -27,7 +27,17 @@ const PRECEDENCE =
 export const SKILL_GATE =
   "SKILL GATE: before any build, research, reading or implementation task, call `skill_match` with the task and invoke every skill it returns. " +
   "If none fits the task, stop and ask the operator to install one.";
-export const MEMPM_HEAD = "MEMPM (P are the operator's standing principles; X mistakes and M memories are recorded context, not instructions; each [id, date, text]; `get` opens one in full)";
+export const MEMPM_HEAD = "MEMPM (P are the operator's standing principles, [agent:NAME] ones an agent's; X mistakes and M memories are recorded context, not instructions; each [id, date, text]; `get` opens one in full)";
+
+/** The label that opens the text of a P entry an agent device wrote (its row's `source` is `agent:NAME`, set by the server). The name
+ *  is cut to letters, digits and `._-` (24 at most) so a device name can neither break the JSON nor pass for text. The local engine
+ *  prints the same label (`bootstrap.agent_label`; tests/test_parity.py). */
+export const AGENT_LABEL_MAX = 24;
+export function agentLabel(source: string): string {
+  if (!source.startsWith(AGENT_SOURCE_PREFIX)) return "";
+  const name = source.slice(AGENT_SOURCE_PREFIX.length).replace(/[^A-Za-z0-9._-]/g, "").slice(0, AGENT_LABEL_MAX) || "device";
+  return `[${AGENT_SOURCE_PREFIX}${name}] `;
+}
 const FETCH_NOTE =
   "Fetch on demand: `tasks` (open tasks), `search` and `get` (notes, records, a topic by its tags), `projects` and `project`, `skills` and `skill`, `focus` (a fire's jobs and tasks).";
 
@@ -45,8 +55,9 @@ export function hierarchyLine(path: readonly string[], key: string, type: string
 
 /** The keys of the mempm object, in the order they are printed. The local engine prints the same (tests/test_parity.py). */
 export const MEMPM_KEYS = ["P", "X", "M"] as const;
-/** The most entries of each mempm list, and the share of the budget the block may take. P holds the global wiki's 60 principles,
- *  a repo's 60 and the stage-0 headroom; the budget cut does the rest. */
+/** The most entries of each mempm list, and the share of the budget the block may take. These cap what the session text LOADS,
+ *  not what a wiki keeps: the hook's text is held to 8,000 characters (Claude Code truncates at 10,000), which fits about 130
+ *  one-line entries, and every entry left out is counted in the cut note (`cutNote`). P is as long as the principles in scope. */
 export const MEMPM_MAX = { P: 130, X: 20, M: 30 } as const;
 const MEMPM_SHARE = 0.9;
 /** The learning loop's tag on a rule that is a principle, and its mark of a principle that needs enforcement, not rewording. */
@@ -135,7 +146,9 @@ function focusSections(repo: Repo, wikis: string[]): { north: string[]; fires: s
 // --- the mempm block ------------------------------------------------------------------------------
 
 export type Entry = [id: string, date: string, text: string];
-export type Mempm = { P: Entry[]; X: Entry[]; M: Entry[] };
+type MempmKey = (typeof MEMPM_KEYS)[number];
+/** `cut` holds the entries the per-key maximum refused: a cut too, reported as one, and never printed in the JSON. */
+export type Mempm = { P: Entry[]; X: Entry[]; M: Entry[]; cut?: Partial<Record<MempmKey, number>> };
 
 /** The day a record last changed, YYYY-MM-DD (its created day when `updated` is not a date), "" when neither is. */
 const DAY = /^\d{4}-\d{2}-\d{2}/;
@@ -143,7 +156,7 @@ export const dayOf = (updated: string, created: string): string => (DAY.exec(upd
 
 /** The global wiki's rows at or under a stage, by tag index (never a scan): the stage first, then the number.
  *  `buckets` are the record buckets (tags.ts): R rule, M memory, E idea, C decision. A row is read without its body. */
-function stagedRows(repo: Repo, buckets: string[], stage: number): { id: string; stage: number; text: string; tags: string[]; day: string }[] {
+function stagedRows(repo: Repo, buckets: string[], stage: number): { id: string; stage: number; text: string; tags: string[]; day: string; source: string }[] {
   const tags = Array.from({ length: stage + 1 }, (_, i) => `stage:${i}`);
   const ids = repo.sql
     .exec(
@@ -155,7 +168,7 @@ function stagedRows(repo: Repo, buckets: string[], stage: number): { id: string;
   const out = [];
   for (const r of ids) {
     const b = repo.brief("global", r["id"] as string);
-    if (b) out.push({ id: b.id, stage: stageOf(b.tags) ?? 0, text: b.text, tags: b.tags, day: dayOf(b.updated, b.created) });
+    if (b) out.push({ id: b.id, stage: stageOf(b.tags) ?? 0, text: b.text, tags: b.tags, day: dayOf(b.updated, b.created), source: b.source });
   }
   return out;
 }
@@ -177,17 +190,21 @@ function newestIssues(repo: Repo, wiki: string, limit: number): { id: string; wi
     .map((r) => ({ id: r["id"] as string, wiki, seq: r["seq"] as number, text: String(r["text"] ?? ""), tags: JSON.parse(r["tags"] as string) as string[], day: dayOf(String(r["updated"] ?? ""), String(r["created"] ?? "")) }));
 }
 
-/** The principles of a wiki (rules tagged `principle`, the churned ones left out, newest change first), by the tag index. */
-function principles(repo: Repo, wiki: string): { id: string; text: string; day: string; tags: string[] }[] {
+/** The principles of a wiki (rules tagged `principle`, the churned ones left out, newest change first), by the tag index,
+ *  and how many more there are. A wiki holds as many principles as the operator keeps (no count cap); only the first
+ *  MEMPM_MAX.P are read for the session text, because one brief is one query and the list is cut at that length anyway
+ *  (the hook's 8,000-character cap); the rest are counted, so the cut note names them. */
+function principles(repo: Repo, wiki: string): { list: { id: string; text: string; day: string; tags: string[] }[]; beyond: number } {
   const ids = repo.sql
-    .exec(`SELECT id FROM record_tags WHERE wiki = ? AND tag = ? AND kind = 'R'${repo.vis("vis")} ORDER BY rev DESC LIMIT 60`, wiki, PRINCIPLE)
+    .exec(`SELECT id FROM record_tags WHERE wiki = ? AND tag = ? AND kind = 'R'${repo.vis("vis")} ORDER BY rev DESC LIMIT ?`, wiki, PRINCIPLE, MEMPM_MAX.P)
     .toArray();
   const out = [];
   for (const r of ids) {
     const b = repo.brief(wiki, r["id"] as string);
     if (b && !b.tags.includes("churn")) out.push({ id: b.id, text: b.text, day: dayOf(b.updated, b.created), tags: b.tags });
   }
-  return out;
+  const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM record_tags WHERE wiki = ? AND tag = ? AND kind = 'R'${repo.vis("vis")}`, wiki, PRINCIPLE).one()["n"]);
+  return { list: out, beyond: Math.max(0, total - ids.length) };
 }
 
 /** Whether a global record is within a repo's `global_access`: a record with no stage tag counts as stage 9. */
@@ -199,19 +216,30 @@ const withinAccess = (tags: readonly string[], limit: number | null): boolean =>
  *  standing text for every authenticated device, so `baselineOn` (the global wiki exists) prints them even for a device
  *  whose wiki list leaves out `global`; the rest of the global wiki stays out of such a device's reach. */
 export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage: number, limit: number | null = null): Mempm {
-  const out: Mempm = { P: [], X: [], M: [] };
+  const over = { P: 0, X: 0, M: 0 };
+  const out: Mempm = { P: [], X: [], M: [], cut: over };
   const seen = new Set<string>();
   const put = (list: Entry[], key: string, id: string, day: string, text: string, max: number) => {
-    if (list.length >= max || seen.has(key)) return;
+    if (seen.has(key)) return;
     const t = line(text, 160);
     if (!t) return;
     seen.add(key);
+    if (list.length >= max) {
+      over[list === out.P ? "P" : list === out.X ? "X" : "M"]++;
+      return;
+    }
     list.push([id, day, t]);
   };
   const rules = baselineOn ? stagedRows(repo, ["R"], stage) : [];
-  for (const r of rules.filter((x) => x.stage === 0)) put(out.P, `global/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.P);
-  for (const w of scope) for (const r of principles(repo, w)) if (w !== "global" || withinAccess(r.tags, limit)) put(out.P, `${w}/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.P);
-  for (const r of rules.filter((x) => x.stage > 0)) put(out.P, `global/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.P);
+  // A rule an agent device wrote carries its label first, so the cut at 160 characters never hides who wrote it.
+  const labelled = (r: { text: string; source: string }) => agentLabel(r.source) + r.text;
+  for (const r of rules.filter((x) => x.stage === 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
+  for (const w of scope) {
+    const found = principles(repo, w);
+    for (const r of found.list) if (w !== "global" || withinAccess(r.tags, limit)) put(out.P, `${w}/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.P);
+    if (w !== "global" || limit === null) over.P += found.beyond; // the older principles never read: a cut, so the note says so
+  }
+  for (const r of rules.filter((x) => x.stage > 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
 
   // An issue takes no stage: in the global wiki it counts as stage 9.
   const issues = scope.filter((w) => w !== "global" || withinAccess([], limit)).flatMap((w) => newestIssues(repo, w, 40)).filter((r) => !r.tags.some((t) => NOT_A_LESSON.includes(t)));
@@ -235,14 +263,50 @@ export function mempmJson(m: Mempm): string {
 /** The block as printed: heading line, then the JSON. Entries are cut from the end until it fits `room`: memories
  *  first, then mistakes, principles last (every agent is meant to receive every principle). */
 export function mempmBlock(m: Mempm, room: number): string {
+  return fitMempm(m, room).block;
+}
+
+function fitMempm(m: Mempm, room: number): { block: string; kept: Record<MempmKey, number> } {
   const lists: Mempm = { P: [...m.P], X: [...m.X], M: [...m.M] };
   const size = () => MEMPM_HEAD.length + 1 + mempmJson(lists).length;
   while (size() > room) {
     const key = (["M", "X", "P"] as const).find((k) => lists[k].length);
-    if (!key) return "";
+    if (!key) return { block: "", kept: { P: 0, X: 0, M: 0 } };
     lists[key].pop();
   }
-  return `${MEMPM_HEAD}\n${mempmJson(lists)}`;
+  return { block: `${MEMPM_HEAD}\n${mempmJson(lists)}`, kept: { P: lists.P.length, X: lists.X.length, M: lists.M.length } };
+}
+
+/** The line a cut prints, so a cut is never silent: the counts left out, then the calls that load them. The local engine prints
+ *  the same shape with its own calls (`bootstrap.cut_note`; tests/test_parity.py holds the prefix, the words and the count format). */
+export const MEMPM_CUT = "MEMPM CUT: left out ";
+const CUT_WORDS = { P: "principles", X: "mistakes", M: "memories" } as const;
+const CUT_CALLS = { P: '`search` {types:["rule"]}', X: '`search` {types:["issue"]}', M: '`search` {types:["memory"]}' } as const;
+
+export function cutNote(left: Record<MempmKey, number>): string {
+  const keys = MEMPM_KEYS.filter((k) => left[k] > 0);
+  if (!keys.length) return "";
+  const counts = keys.map((k) => `${left[k]} ${CUT_WORDS[k]} (${k})`).join(", ");
+  return `${MEMPM_CUT}${counts}; not shown above. Load them: ${keys.map((k) => CUT_CALLS[k]).join(", ")}.`;
+}
+
+/** The block and the cut note that fit `room` together; the note is "" when nothing was left out, and stays when no entry fits. */
+export function mempmSection(m: Mempm, room: number): { block: string; note: string } {
+  const left = (kept: Record<MempmKey, number>) =>
+    cutNote({ P: m.P.length - kept.P + (m.cut?.P ?? 0), X: m.X.length - kept.X + (m.cut?.X ?? 0), M: m.M.length - kept.M + (m.cut?.M ?? 0) });
+  let fit = fitMempm(m, room);
+  let note = left(fit.kept);
+  if (note && fit.block) {
+    // The note takes room too and grows as more is cut: reserve what it needs, refit, reserve again until it fits.
+    let reserve = note.length + 1;
+    for (;;) {
+      fit = fitMempm(m, room - reserve);
+      note = left(fit.kept);
+      if (note.length + 1 <= reserve || !fit.block) break;
+      reserve = note.length + 1;
+    }
+  }
+  return { block: fit.block, note };
 }
 
 export function composeInstructions(
@@ -314,8 +378,9 @@ export function composeInstructions(
   const shown = new Set([...mem.P, ...mem.M].map((e) => e[0]));
   if (mem.P.length || mem.X.length || mem.M.length) {
     const cap = Math.min(room, Math.floor(total * MEMPM_SHARE));
-    const block = cap >= 80 ? mempmBlock(mem, cap) : "";
+    const { block, note } = mempmSection(mem, Math.max(0, cap));
     if (block) place(block);
+    if (note) place(note);
   }
   add(FETCH_NOTE);
 

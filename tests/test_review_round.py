@@ -194,7 +194,8 @@ def test_a_smaller_budget_cuts_the_mempm_never_the_northstar_the_fires_or_the_ga
     assert "A repo northstar that is never cut" in small
     for n in (1, 2, 3):
         assert f"{n}. F" in small
-    assert mempm(small) == {"P": [], "X": [], "M": []} and "MEMPM" not in small
+    assert mempm(small) == {"P": [], "X": [], "M": []} and "MEMPM (" not in small
+    assert "MEMPM CUT: left out " in small                      # the block is gone and the text says what went
     assert bootstrap.SKILL_GATE in small and "WRITE BACK" in small and "</shapa-memory>" in small
 
 

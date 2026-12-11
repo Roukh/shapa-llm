@@ -47,7 +47,7 @@ async function seed(): Promise<World> {
   const feature = await create(op, w, { type: "feature", title: "VISIBLE-FEATURE" });
   const job = await create(op, w, { type: "job", title: "VISIBLE-JOB", parent: feature.body.id });
   // A note is visible to a baseline device only with the access marker stage:0; the other two are hidden from it.
-  const note = await create(op, w, { type: "note", path: "research/visible.md", body: "VISIBLE-NOTE", tags: ["shared-tag", "stage:0"] });
+  const note = await create(op, w, { type: "note", path: "arch/visible.md", body: "VISIBLE-NOTE", tags: ["shared-tag", "stage:0"] });
   expect((await create(op, w, { type: "note", path: "research/hidden-plain.md", body: `${HIDDEN}-NOTE`, tags: ["hidden-only-tag", "shared-tag"] })).status).toBe(201);
   expect((await create(op, w, { type: "note", path: "research/hidden-project.md", body: `${HIDDEN}-PROJECT-NOTE`, tags: [`project:${project}`] })).status).toBe(201);
   const doc = await create(op, w, { type: "document", title: "VISIBLE-DOC", body: "text", project, tags: ["shared-tag"] });
@@ -174,7 +174,7 @@ describe("reach: what a baseline device reads", () => {
         expect((await get(`/v1/get?id=${id}&wiki=${s.w}`, c.token)).body.matches).toEqual([]);
         expect((await get(rec(s.w, `/${id}/related`), c.token)).status).toBe(404);
         for (const body of [{ summary: "edit" }, { tags: ["x"] }]) expect((await send("PATCH", rec(s.w, `/${id}`), { token: c.token, body })).status, `${c.name} patch ${id}`).toBe(404);
-        expect((await send("DELETE", rec(s.w, `/${id}`), { token: c.token })).status).toBe(403); // never deletes, hidden or not
+        expect((await send("DELETE", rec(s.w, `/${id}`), { token: c.token })).status).toBe(404); // a hidden record answers a delete like a missing one
       }
       expect((await get(`/v1/wikis/${s.w}/skills/hidden-skill?version=1`, c.token)).status).toBe(404);
       expect((await get(`/v1/wikis/${s.w}/skills`, c.token)).body.skills).toEqual([]);
@@ -283,6 +283,7 @@ describe("reach: what a baseline device reads", () => {
         projects: [{ wiki: w }, {}],
         project: [{ key: s.project, wiki: w }],
         wikis: [{}],
+        serial: [{ serial: "S1" }, { serial: "S99999" }],
       };
       expect(reads, "a read tool has no reach test: add it to this table").toEqual(Object.keys(calls).sort());
       for (const [name, argsList] of Object.entries(calls)) {
@@ -329,16 +330,21 @@ describe("reach: what a baseline device writes", () => {
     }
   });
 
-  it("never writes a rule, memory, issue or skill version, at any stage, a proposal included", async () => {
+  it("never writes a memory or a new issue, at any stage, a proposal included, and no rule above stage 0", async () => {
     const s = await seed();
     for (const c of await callers()) {
       const t = c.token;
-      for (const type of ["rule", "memory", "issue"]) {
+      for (const type of ["memory", "issue"]) {
         for (const tags of [undefined, ["stage:0"], ["stage:1"], ["stage-proposed:0"], ["idea"]]) {
           const r = await create(t, s.w, { type, summary: `try ${type}`, ...(tags ? { tags } : {}) });
           expect(r.status, `${c.name} ${type} ${JSON.stringify(tags)}`).toBe(403);
-          expect(r.body.error.message).toBe("this device writes notes, tasks, ideas, decisions and files");
+          expect(r.body.error.message).toBe("this device writes rules, notes, tasks, ideas, decisions and files");
         }
+      }
+      // a rule is writable, with stage:0 or none; any other stage is the operator's
+      for (const tags of [["stage:1"], ["stage:9"], ["stage-proposed:0"]]) {
+        const r = await create(t, s.w, { type: "rule", summary: `try rule ${JSON.stringify(tags)}`, tags });
+        expect([400, 403], `${c.name} rule ${JSON.stringify(tags)}`).toContain(r.status);
       }
       for (const type of ["feature", "job"]) expect((await create(t, s.w, { type, title: "x" })).status, type).toBe(403);
       // an idea or decision may not carry a stage, nor be turned into a memory
@@ -347,10 +353,8 @@ describe("reach: what a baseline device writes", () => {
       const idea = (await create(t, "global", { type: "idea", summary: `turn ${freshKey()}` })).body;
       expect((await send("PATCH", rec("global", `/${idea.id}`), { token: t, body: { tags: [] } })).status).toBe(403);
       expect((await send("PATCH", rec("global", `/${idea.id}`), { token: t, body: { tags: ["idea", "stage:0"] } })).status).toBe(403);
-      // the visible stage-0 rule is read-only for it, and so is a skill version
+      // the visible stage-0 rule is read-only for it (a skill edit is a new version: agent-reach.test.ts)
       expect((await send("PATCH", rec("global", `/${s.visible.rule}`), { token: t, body: { summary: "rewritten" } })).status).toBe(403);
-      expect((await send("PATCH", rec("global", `/D${800 + seeds}`), { token: t, body: { body: "rewritten" } })).status).toBe(403);
-      expect((await tool(t, "save", { wiki: s.w, type: "rule", summary: "x" })).text).toMatch(/^forbidden:/);
       expect((await tool(t, "save", { wiki: s.w, type: "memory", summary: "x" })).isError).toBe(true);
       expect((await tool(t, "update", { wiki: "global", id: s.visible.rule, summary: "x" })).isError).toBe(true);
       expect((await tool(t, "ledger_add", { wiki: s.w, kind: "feature", title: "x" })).isError).toBe(true);
@@ -362,7 +366,7 @@ describe("reach: what a baseline device writes", () => {
     }
   });
 
-  it("never sets the focus, closes a feature or job, or deletes anything", async () => {
+  it("never sets the focus, closes a feature or job, or deletes without a survivor", async () => {
     const s = await seed();
     for (const c of await callers()) {
       const t = c.token;
@@ -377,7 +381,14 @@ describe("reach: what a baseline device writes", () => {
       // the focus record itself, by alias, is not a document to edit
       expect((await send("PATCH", rec(s.w, "/focus"), { token: t, body: { body: "{\"northstar\":\"x\"}" } })).status).toBe(403);
       for (const id of [s.visible.task, s.visible.note, s.visible.doc, s.visible.idea]) {
-        expect((await send("DELETE", rec(s.w, `/${encodeURIComponent(id)}`), { token: t })).status, `delete ${id}`).toBe(403);
+        const r = await send("DELETE", rec(s.w, `/${encodeURIComponent(id)}`), { token: t });
+        expect(r.status, `delete ${id}`).toBe(400);
+        expect(r.body.error.message).toMatch(/name a survivor/);
+        expect((await get(rec(s.w, `/${encodeURIComponent(id)}`), s.op)).status).toBe(200);
+      }
+      // the operator's feature and job are not an agent's to delete, survivor or not
+      for (const id of [s.visible.feature, s.visible.job]) {
+        expect((await send("DELETE", `${rec(s.w, `/${id}`)}?survivor=${s.visible.task}`, { token: t })).status, `delete ${id}`).toBe(403);
       }
       const focus = (await get(`/v1/wikis/${s.w}/focus`, s.op)).body;
       expect(focus.northstar).toBe("VISIBLE-NORTH");
@@ -396,7 +407,7 @@ describe("reach: what a baseline device writes", () => {
     for (const c of cs) {
       for (const ref of ["session-instructions.md", "session-instructions", "response-style.md", "response-style"]) {
         expect((await send("PATCH", rec("global", `/${ref}`), { token: c.token, body: { body: "planted" } })).status, `${c.name} hidden patch ${ref}`).toBe(404);
-        expect((await send("DELETE", rec("global", `/${ref}`), { token: c.token })).status, `${c.name} hidden delete ${ref}`).toBe(403);
+        expect((await send("DELETE", rec("global", `/${ref}`), { token: c.token })).status, `${c.name} hidden delete ${ref}`).toBe(404);
       }
     }
     // the operator marks them stage:0 (readable to a baseline device): the printed-notes guard still holds

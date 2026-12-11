@@ -24,6 +24,7 @@ import type { CreateIn, Kind, PatchIn, RecordWire, Scope, SyncResponseOut } from
 import { Repo } from "./repo.js";
 import { migrate } from "./schema.js";
 import { search, getAcross } from "./search.js";
+import { serialBundle } from "./serial.js";
 import { sync } from "./sync.js";
 import { listWikis, putWiki, type WikiInfo } from "./wikis.js";
 
@@ -156,6 +157,12 @@ export class ShapaStore extends DurableObject<Env> {
     return this.act(cred, (repo, d) => skills.matchTask(repo, d, text, wiki));
   }
 
+  /** The bundle of one serial (S plus digits): its agent task, repo, rules, skills, and the northstar and fires for the
+   *  session only. Read-only: the focus record is never touched. Every device; a baseline one reads what its view shows. */
+  serial(cred: Cred, serial: string): Out<{ text: string; resolved: boolean }> {
+    return this.act(cred, (repo, d) => serialBundle(repo, d, serial));
+  }
+
   search(cred: Cred, q: { query: string; k: number; wiki?: string; types?: string[]; tags?: string[] }): Out<ReturnType<typeof search>> {
     return this.act(cred, (repo, d) => search(repo, d, q));
   }
@@ -239,13 +246,14 @@ export class ShapaStore extends DurableObject<Env> {
     return this.act(cred, (repo, d) => ledger.close(repo, d, wiki, ref, reason, gitRef));
   }
 
-  remove(cred: Cred, wiki: string, ref: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.deleteRecord(repo, d, wiki, ref));
+  remove(cred: Cred, wiki: string, ref: string, survivor?: string): Out<RecordWire> {
+    return this.act(cred, (repo, d) => ledger.deleteRecord(repo, d, wiki, ref, survivor));
   }
 
-  /** Delete a record this device wrote (the MCP `delete` tool): no delete scope needed, never another device's record. */
-  removeOwn(cred: Cred, wiki: string, ref: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.deleteOwn(repo, d, wiki, ref));
+  /** The MCP `delete` tool: no delete scope needed. An agent (baseline) device names a survivor and may delete what it can
+   *  read; a full device deletes only a record it wrote. */
+  removeOwn(cred: Cred, wiki: string, ref: string, survivor?: string): Out<RecordWire> {
+    return this.act(cred, (repo, d) => ledger.deleteOwn(repo, d, wiki, ref, survivor));
   }
 
   sync(cred: Cred, wiki: string, req: Parameters<typeof sync>[3]): Out<SyncResponseOut> {

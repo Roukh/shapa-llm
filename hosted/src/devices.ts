@@ -5,7 +5,7 @@
 import { ApiError } from "./errors.js";
 import { SCOPES, WIKI_KEY_RE, nowIso, type Scope } from "./records.js";
 
-/** What a device may read and write (hosted.md, "Reach"): `full` is the operator's own machine and its agents;
+/** What a device may read and write (hosted-reach.md, "Reach"): `full` is the operator's own machine and its agents;
  *  `baseline` (every OAuth grant, and a token minted so) reads stage 0 and writes notes, tasks, ideas and files. */
 export const REACHES = ["full", "baseline"] as const;
 export type Reach = (typeof REACHES)[number];

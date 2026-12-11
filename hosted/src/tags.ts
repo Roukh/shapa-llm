@@ -4,7 +4,7 @@
 // relation index (relations.ts), the session text, the stage gate and the reach filter all read
 // from here.
 
-import { NODE_TAG, PROJECT_PREFIX, RANK_PREFIX, REPO_PREFIX, cmp, type Kind } from "./records.js";
+import { NODE_TAG, PROJECT_PREFIX, RANK_PREFIX, REPO_PREFIX, SERIAL_PREFIX, cmp, type Kind } from "./records.js";
 
 export const STAGE_MAX = 9;
 export const STAGE_PREFIX = "stage:";
@@ -20,12 +20,12 @@ const STAGE_RE = /^stage:([0-9])$/;
 
 /** The learning loop's own tags (`shapa learn` writes them on a principle and on a correction): the same list as the
  *  local engine's `db.LEARNING_TAGS` and `db.LEARNING_TAG_PREFIXES` (tests/test_parity.py keeps the two equal). */
-export const LEARNING_TAGS: readonly string[] = ["principle", "churn", "violation", "repeat", "repeat-checked", "blocked", "learned", "meta-learning", "dismissed", "soft", "fire", "promote"];
+export const LEARNING_TAGS: readonly string[] = ["correction", "principle", "churn", "violation", "repeat", "repeat-checked", "blocked", "learned", "meta-learning", "dismissed", "soft", "fire", "promote"];
 export const LEARNING_PREFIXES: readonly string[] = ["violations:", "revisions:", "repeats:", "serves:", "repeat-of:", "last-seen:", "evidence:", "learned-at:", "generalized-into:"];
 
 /** Tags that are the engine's, not topics: never listed in TOPICS or the tag index (unless asked). */
 export const SYSTEM_TAGS: readonly string[] = ["skill", "focus", NODE_TAG, "human_task", "agent_task", IDEA_TAG, DECISION_TAG, ...LEARNING_TAGS];
-export const SYSTEM_PREFIXES: readonly string[] = [STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", RANK_PREFIX, PROJECT_PREFIX, REPO_PREFIX, ...LEARNING_PREFIXES];
+export const SYSTEM_PREFIXES: readonly string[] = [STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", RANK_PREFIX, PROJECT_PREFIX, REPO_PREFIX, SERIAL_PREFIX, ...LEARNING_PREFIXES];
 
 export function isSystemTag(tag: string): boolean {
   return SYSTEM_TAGS.includes(tag) || SYSTEM_PREFIXES.some((p) => tag.startsWith(p));
@@ -61,6 +61,14 @@ export function stageOf(tags: readonly string[]): number | null {
 }
 
 export const hasBaseline = (tags: readonly string[]): boolean => tags.includes(BASELINE_TAG);
+
+/** The folder whose notes never carry the access marker (operator, 2026-12-10): a baseline device never reads research. */
+export const RESEARCH_PREFIX = "research/";
+/** Whether a record is a note under `research/`. Note ids are validated ASCII paths (`isNoteId`: one lowercase `research/`
+ *  folder, a plain file name), so a prefix test is exact: `Research/x.md`, `./research/x.md` and `research/../x.md` are no note id at all. */
+export const isResearchNote = (kind: Kind, id: string): boolean => kind === "N" && id.startsWith(RESEARCH_PREFIX);
+export const withoutMarker = (tags: readonly string[]): string[] => tags.filter((t) => t !== BASELINE_TAG);
+export const RESEARCH_MARKER_NOTICE = "notes under research/ never carry stage:0: the marker was not stored";
 
 /** `rank:N` (1-999) on a feature or task: lower first. */
 export function rankOf(tags: readonly string[]): number | null {

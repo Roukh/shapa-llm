@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MEMPM_HEAD, MEMPM_KEYS, MEMPM_MAX, mempmBlock, mempmJson, type Mempm } from "../src/instructions.js";
+import { MEMPM_CUT, MEMPM_HEAD, MEMPM_KEYS, MEMPM_MAX, cutNote, mempmBlock, mempmJson, mempmSection, type Mempm } from "../src/instructions.js";
 
 // The same entries and the same expected text as tests/test_parity.py, so the Worker's and the local engine's blocks
 // stay one shape. The escapes are built from a backslash and hex digits, never typed.
@@ -30,5 +30,37 @@ describe("the mempm block", () => {
     expect(got.P).toEqual(full.P.slice(0, got.P.length));
     expect(got.P.length + got.M.length).toBeLessThan(full.P.length + full.M.length);
     expect(mempmBlock(full, MEMPM_HEAD.length + 10)).toBe("");
+  });
+
+  it("fits block, joint and note in the room across a sweep, with exact counts (the local engine's sweep, same entries)", () => {
+    const entries = (n: number, tag: string): [string, string, string][] => Array.from({ length: n }, (_, i) => [`${tag}${i + 1}`, "2026-11-20", `${tag} entry ${i + 1} ${"w".repeat(100)}`]);
+    const m: Mempm = { P: entries(60, "P"), X: entries(25, "X"), M: entries(40, "M"), cut: { M: 7 } };
+    const smallest = cutNote({ P: 60, X: 25, M: 47 }).length + 1;
+    for (let room = smallest; room < 12_000; room += 7) {
+      const { block, note } = mempmSection(m, room);
+      const kept = block ? (JSON.parse(block.split("\n")[1]!) as Mempm) : { P: [], X: [], M: [] };
+      const gone = { P: 60 - kept.P.length, X: 25 - kept.X.length, M: 40 - kept.M.length + 7 };
+      expect(note, `room ${room}`).toBe(cutNote(gone));
+      expect(block.length + (block && note ? 1 : 0) + note.length, `room ${room}`).toBeLessThanOrEqual(room);
+    }
+    expect(mempmSection(m, 5).block).toBe("");
+    expect(mempmSection(m, 5).note).toBe(cutNote({ P: 60, X: 25, M: 47 }));
+    expect(cutNote({ P: 3, X: 0, M: 2 }).startsWith("MEMPM CUT: left out 3 principles (P), 2 memories (M); not shown above. Load them: ")).toBe(true);
+  });
+
+  it("says what a cut left out: exact counts, one line, never when nothing was cut, and the maximum's refusals count", () => {
+    const entries = (n: number): [string, string, string][] => Array.from({ length: n }, (_, i) => [`R${i}`, "2026-11-20", `text number ${i}`]);
+    const full: Mempm = { P: entries(20), X: entries(5), M: entries(20) };
+    const whole = mempmSection(full, 100_000);
+    expect(whole.note).toBe("");
+    const room = whole.block.length - 300;
+    const cut = mempmSection(full, room);
+    const got = JSON.parse(cut.block.split("\n")[1]!) as Mempm;
+    expect(cut.block.length + 1 + cut.note.length).toBeLessThanOrEqual(room);
+    expect(cut.note.startsWith(MEMPM_CUT)).toBe(true);
+    expect(cut.note).toContain(`${full.M.length - got.M.length} memories (M)`);
+    expect(cut.note).not.toContain("\n");
+    expect(mempmSection(full, 10)).toEqual({ block: "", note: cutNote({ P: 20, X: 5, M: 20 }) });
+    expect(mempmSection({ ...full, X: [], P: [], M: [], cut: { X: 7 } }, 100_000).note).toContain("7 mistakes (X)");
   });
 });

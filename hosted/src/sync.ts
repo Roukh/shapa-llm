@@ -14,7 +14,7 @@ import { syncGate } from "./projects.js";
 import { backlinkProject, projectLinks } from "./projectapi.js";
 import { activationGate } from "./skills.js";
 import { budgetProblem, gateStage, kindProblem, mayBaseline, tagProblem } from "./gates.js";
-import { guardNodeSync, guardPrinted, storedNames } from "./reach.js";
+import { guardNodeSync, guardPrinted, guardSerial, storedNames } from "./reach.js";
 import { projectKeyOf } from "./tags.js";
 import { projectOf } from "./records.js";
 import { piiSyncGate } from "./piigate.js";
@@ -102,6 +102,7 @@ function applyPut(
   try {
     guardPrinted(d, wiki, [n.id, n.alias, n.data["alias"], ...(target ? storedNames(target) : [])]);
     guardNodeSync(d, n.tags, n.alias, target?.tags);
+    guardSerial(d, target?.tags ?? [], n.tags, true);
   } catch (e) {
     if (e instanceof ApiError) return { id: n.id, status: "rejected", rev: target?.rev ?? 0, error: e.message };
     throw e;

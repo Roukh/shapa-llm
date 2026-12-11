@@ -12,8 +12,7 @@ KEY is ``global`` or a repo wiki's key (its checkout's directory name). One call
 
 1. Validate everything first and write nothing on any error: every principle and mistake is one rule
    (``db.check_atomic_rule``; a memory states a fact and is not held to it), every text holds no personal data (the gate of :mod:`shapa.pii`), every date and id is well formed, no id is both
-   deleted and kept, the principle count stays inside :data:`learn.MAX_PRINCIPLES`, and a ledger item or a
-   document is never deleted. A deleted id the wiki does not hold is reported, not fatal.
+   deleted and kept, and a ledger item or a document is never deleted. A deleted id the wiki does not hold is reported, not fatal.
 2. Delete the listed rows (tombstoned as usual), write the principles as ``principle`` rule rows (the shape
    ``learn apply --new`` makes: one evidence line), the mistakes as issues that still carry a lesson (what the
    session start's X list reads: no ``correction``, ``learned``, ``soft`` or ``dismissed`` tag), the memories as
@@ -234,8 +233,6 @@ def import_curated(src, key: str, *, cwd=None, scope: str | None = None, dry_run
     raw_p, raw_m = block.get("principles") or [], block.get("memories") or []
     if not isinstance(raw_p, list) or not isinstance(raw_m, list):
         raise db.LedgerError("principles and memories are lists")
-    if len(raw_p) > learn.MAX_PRINCIPLES:
-        problems.append(f"{len(raw_p)} principles and mistakes: a wiki keeps at most {learn.MAX_PRINCIPLES}")
     for i, raw in enumerate(raw_p):
         cls = raw.get("class") if isinstance(raw, dict) else None
         if cls not in CLASSES:
@@ -268,7 +265,6 @@ def import_curated(src, key: str, *, cwd=None, scope: str | None = None, dry_run
             if not db._stored(conn, rid):
                 kept_missing.append(rid)
         gone = set(present)
-        live = [r for r in learn.live_principles(conn) if r not in gone]
         have = {}
         for kind in ("R", "I", "M"):
             for rid, summary in conn.execute("SELECT id, summary FROM mri WHERE kind = ?", (kind,)):
@@ -283,9 +279,6 @@ def import_curated(src, key: str, *, cwd=None, scope: str | None = None, dry_run
             seen.add(k)
             p.existing = have.get(k)
             fresh.append(p)
-        if sum(1 for p in fresh if p.cls == "principle" and p.existing is None) + len(live) > learn.MAX_PRINCIPLES:
-            problems.append(f"the wiki would hold {len(live)} principles beside the new ones: at most "
-                            f"{learn.MAX_PRINCIPLES} (delete or merge some)")
         if problems:
             raise ImportRefused(problems)
 

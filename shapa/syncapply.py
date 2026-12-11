@@ -196,8 +196,9 @@ class _Apply:
             return
         # the file carries no tags: keep the server's, so a local edit pushes them back (the access marker stays)
         held = self.state.setdefault("note_tags", {})
-        if rec["tags"]:
-            held[rid] = list(rec["tags"])
+        kept = syncrec.note_tags(rid, rec["tags"])
+        if kept:
+            held[rid] = kept
         else:
             held.pop(rid, None)
         self.written.append(rec)

@@ -2,8 +2,9 @@
 // tagged `skill`, `skill:NAME`, `v:N` and `status:active|pending|previous`; the body is a SKILL.md
 // (frontmatter with the name and a one-line description, then the text). The Worker reads them,
 // and files a *pending* new version when a memory, rule or issue saved through REST or MCP names
-// a skill; it never activates one, and no REST or MCP edit touches a skill version (the
-// operator activates with `shapa skill activate`, which reaches the store through sync).
+// a skill; a lesson never activates one. The one REST/MCP edit of a skill is an AGENT device's (skilledit.ts):
+// a new active version beside the one it replaces, which the operator rolls back with `shapa skill activate`
+// (which reaches the store through sync).
 //
 // Skill FILES are the source of truth (the operator's library, and a repo's `.shapa/skills/`): the
 // local `shapa skill mirror` writes them as these versions, and they reach this store as ordinary
@@ -47,7 +48,7 @@ export function splitSkill(text: string): { fields: Record<string, string>; body
   return { fields, body: text.slice(m[0].length).trim() };
 }
 
-const compose = (name: string, description: string, body: string): string => `---\nname: ${name}\ndescription: ${description}\n---\n${body}`;
+export const compose = (name: string, description: string, body: string): string => `---\nname: ${name}\ndescription: ${description}\n---\n${body}`;
 
 /** A skill version's name, number and status from its tags alone (no body is read), or null. */
 export function headOf(tags: readonly string[]): { name: string; version: number; status: SkillStatus } | null {
@@ -123,7 +124,7 @@ const MATCH_POOL = 2000;       // active skills of one wiki looked at
 /** The active skills of a wiki as match candidates, through the device's view (a baseline device sees every
  *  active skill, never a pending or previous version). Read from the tag index and a body prefix: a skill body
  *  may be 1 MB, and a whole library is matched at once. The highest active version of each name. */
-function activeCandidates(repo: Repo, wiki: string): Candidate[] {
+export function activeCandidates(repo: Repo, wiki: string): Candidate[] {
   const ids = repo.sql
     .exec(`SELECT id FROM record_tags WHERE wiki = ? AND tag = 'status:active' AND kind = 'S'${repo.vis("vis")} ORDER BY seq LIMIT ?`, wiki, MATCH_POOL)
     .toArray();

@@ -249,13 +249,13 @@ describe("the delete tool removes only the caller's own records", () => {
     expect((await tool(agent, "delete", { wiki: w, id })).isError).toBe(true);   // already gone
   });
 
-  it("is refused to a baseline device, which never deletes", async () => {
+  it("is refused to a baseline device that names no survivor (agent-reach.test.ts holds the rest)", async () => {
     const { w, base } = await world();
     const mine = await tool(base, "save", { wiki: w, type: "idea", summary: "a baseline idea" });
     const id = /^Saved (\S+)/.exec(mine.text)![1]!;
     const r = await tool(base, "delete", { wiki: w, id });
     expect(r.isError).toBe(true);
-    expect(r.text).toMatch(/^forbidden/);
+    expect(r.text).toMatch(/^invalid: name a survivor/);
   });
 
   it("is refused once someone else edited the record, and for the engine's records and stage 0", async () => {

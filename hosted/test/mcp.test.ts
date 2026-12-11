@@ -3,7 +3,7 @@ import { BASE, call, get, mint, mintAll, rec, send, setup, wiki } from "./helper
 import { INIT, rpc, tool } from "./mcp-helpers.js";
 import { oauthLogin } from "./oauth-helpers.js";
 
-const TOOLS = ["session_start", "search", "get", "save", "update", "ledger_list", "ledger_add", "ledger_set", "wikis", "focus", "focus_set", "skills", "skill", "skill_match", "tags", "related", "tasks", "projects", "project", "project_new", "project_add", "delete"];
+const TOOLS = ["session_start", "search", "get", "save", "update", "ledger_list", "ledger_add", "ledger_set", "wikis", "focus", "focus_set", "skills", "skill", "skill_match", "serial", "tags", "related", "tasks", "projects", "project", "project_new", "project_add", "delete"];
 
 describe("MCP: discovery", () => {
   it("publishes the protected resource and challenges an unauthenticated caller", async () => {
@@ -195,7 +195,7 @@ describe("MCP: OAuth tokens", () => {
     expect(w.text).toMatch(/^forbidden:/);
 
     const rw = await oauthLogin({ name: "Chat writer" });
-    // an OAuth grant is baseline: it writes ideas and decisions, never a plain memory (hosted.md, "Reach")
+    // an OAuth grant is baseline: it writes ideas and decisions, never a plain memory (hosted-reach.md, "Reach")
     expect((await tool(rw.access, "save", { wiki: a.w, type: "memory", summary: "from a chat app" })).isError).toBe(true);
     expect((await tool(rw.access, "save", { wiki: a.w, type: "idea", summary: "from a chat app" })).isError).toBe(false);
     const rec1 = (await get(rec(a.w, "/M1"), a.token)).body;

@@ -189,6 +189,9 @@ def cmd_mcp(args) -> int:
 def cmd_status(args) -> int:
     creds = syncstate.load_credentials()
     out: dict = {"logged_in": creds is not None, "wikis": [], "global_store": _global_store()}
+    last = syncstate.read_hook_record()
+    if last is not None:
+        out["last_hook"] = {"line": last[0] or "moved nothing, failed at nothing", "age_s": last[1]}
     code = 0
     if creds is None:
         code = 1 if args.check else 0
@@ -216,7 +219,8 @@ def cmd_status(args) -> int:
         print(json.dumps(out, indent=2))
         return code
     if creds is None:
-        print("not logged in")
+        print("not logged in" + (" (a login is stored but its token cannot be read here)"
+                                 if (syncstate.remote_dir() / syncstate.CONFIG_NAME).exists() else ""))
         return code
     print(f"logged in as {creds.device} ({creds.device_id}) at {creds.url}")
     if out["global_store"] == "hosted":
@@ -227,6 +231,8 @@ def cmd_status(args) -> int:
             continue
         pending = "no database" if w["pending"] is None else f"{w['pending']} pending"
         print(f"  {w['key']}: {pending}, last sync {w['last_sync'] or 'never'}")
+    if "last_hook" in out:
+        print(f"last sync hook, {out['last_hook']['age_s']} s ago: {clean_text(out['last_hook']['line'], 200)}")
     if args.check:
         print(f"server: {out['server']}" + (f" ({out['error']})" if out.get("error") else ""))
     return code
@@ -387,8 +393,9 @@ def build_parser() -> argparse.ArgumentParser:
     dv.add_argument("--mint", default=None, metavar="NAME",
                     help="mint a device token and write it to --env-file as --env-var (never printed)")
     dv.add_argument("--reach", default="baseline", choices=REACHES,
-                    help="with --mint: baseline reads stage 0 and writes notes, tasks, ideas, "
-                         "decisions and files (default); full is a device like this machine")
+                    help="with --mint: baseline reads stage 0 and writes rules (stage 0 included), "
+                         "notes, tasks, ideas, decisions and files, edits issues and skills, and "
+                         "deletes with a survivor (default); full is a device like this machine")
     dv.add_argument("--wikis", default=None, metavar="KEYS",
                     help="with --mint: comma list of wiki keys the device may use (default: all)")
     dv.add_argument("--scopes", default="read,write", help="with --mint (default read,write)")

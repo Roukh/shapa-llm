@@ -8,7 +8,7 @@
 // text ever serves, and an edit of a stored stage:0 record is refused.
 
 import type { Device } from "./devices.js";
-import { Invalid, LIMITS, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
+import { Invalid, LIMITS, SERIAL_PREFIX, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
 import type { Repo, Stored } from "./repo.js";
 import { splitSkill } from "./skills.js";
 import {
@@ -25,6 +25,8 @@ const folded = (t: unknown): string => String(t ?? "").split(/\s+/).filter(Boole
 const canon = canonTag;
 
 const STAGE_TAG_RE = /^stage:[0-9]$/;
+/** The local engine's `db._SERIAL_TAG_RE`, exactly (tests/test_parity.py holds the two equal). */
+export const SERIAL_TAG_RE = /^serial:S[1-9][0-9]{0,8}$/;
 const stagedKind = (kind: Kind, tags: readonly string[]) => kind === "R" || kind === "M" || (kind === "D" && tags.includes("skill"));
 
 export interface TagCtx {
@@ -79,6 +81,10 @@ function projectAndOwnerProblem(tags: string[], c: TagCtx): string | null {
   }
   const human = tags.includes("human_task");
   const agent = tags.includes("agent_task");
+  const serials = tags.filter((t) => t.startsWith(SERIAL_PREFIX));
+  if (serials.some((t) => !SERIAL_TAG_RE.test(t))) return "invalid serial tag: serial:S followed by a number";
+  if (new Set(serials).size > 1) return "a record carries one serial";
+  if (serials.length && (c.kind !== "T" || c.wikiKind !== "global" || !agent)) return "a serial goes on an agent_task of the global wiki";
   if ((human || agent) && c.kind !== "T") return "the tags human_task and agent_task apply to tasks only";
   if (human && agent) return "a task is a human_task or an agent_task, not both";
   if (c.kind === "T" && c.wikiKind === "global" && !human && !agent) return "a task in the global wiki is a human_task or an agent_task";
@@ -105,15 +111,20 @@ export interface GateIn {
   privileged: boolean;
   /** The record's kind: a note's `stage:0` is an access marker, not the baseline, and is never gated here. */
   kind?: Kind;
+  /** An agent device (baseline reach) writes a rule: its `stage:0` is stored as written (the personal-data gate and the
+   *  baseline budget still apply to it, and `budgetProblem` is the caller's). Never true for a sync put. */
+  agent?: boolean;
 }
 export type GateOut = { tags: string[]; notice?: string } | { error: string };
 
-/** The stage-0 rule: refuse any change of a stored stage:0 record, and keep a new or retagged `stage:0` out of the baseline. */
+/** The stage-0 rule: refuse any change of a stored stage:0 record, and keep a new or retagged `stage:0` out of the baseline
+ *  (except a rule written by an agent device, which is the operator's own agent: T123). */
 export function gateStage(g: GateIn): GateOut {
   if (g.kind === "N") return { tags: [...g.next] };
   if (g.privileged) return { tags: [...g.next] };
   if (g.stored && hasBaseline(g.stored)) return { error: BASELINE_EDIT_REFUSAL };
   if (!hasBaseline(g.next)) return { tags: [...g.next] };
+  if (g.agent && g.kind === "R") return { tags: [...g.next] };
   const tags = normTags([...g.next.filter((t) => t !== BASELINE_TAG), PROPOSED_TAG]);
   return { tags, notice: "stage:0 is the operator's: stored as stage-proposed:0 for review (the operator sets stage 0 with `shapa stage set`)" };
 }

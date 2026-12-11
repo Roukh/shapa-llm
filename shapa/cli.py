@@ -198,6 +198,11 @@ commands:
                  logout
   correction     UserPromptSubmit hook: an operator correction ("no",
                  "wrong", "not like this") becomes an issue row
+  serial set|list|show|--hook
+                 a builder starts a session by typing one serial (S17) alone:
+                 `set T<n>` gives a global agent_task its serial; the hook (or
+                 the MCP tool `serial`) prints the task, its repo, rules,
+                 skills, northstar and fires for that session only
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)
@@ -521,6 +526,11 @@ def main(argv: list[str] | None = None) -> None:
         from shapa import node
 
         node.main(rest)
+        return
+    if cmd == "serial":
+        from shapa import serial
+
+        serial.main(rest)
         return
     if cmd in ("hierarchy", "repo"):
         from shapa import hierarchy

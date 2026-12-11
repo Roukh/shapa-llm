@@ -6,7 +6,7 @@
 
 import { cmp, type Kind, type Link } from "./records.js";
 import {
-  BASELINE_TAG, BUCKET_NAMES, PROPOSED_TAG, RANK_NONE, baseVisible, bucketOf, rankOf, systemTagSql,
+  BASELINE_TAG, BUCKET_NAMES, PROPOSED_TAG, RANK_NONE, RESEARCH_PREFIX, baseVisible, bucketOf, rankOf, systemTagSql, withoutMarker,
   type Bucket,
 } from "./tags.js";
 
@@ -140,6 +140,33 @@ export function quarantineLegacyStage(sql: SqlStorage): void {
     // the full-text index holds the tags too (a live record only): a stale stage:0 there would still match a tag search
     sql.exec(`UPDATE fts SET tags = ? WHERE rowid = ?`, tags.join(" "), r["seq"] as number);
   }
+}
+
+/** The one-time relabel behind "research notes never carry the access marker" (operator, 2026-12-10): takes `stage:0` off
+ *  every stored note under `research/`, bumps its rev (so a syncing device pulls the change) and moves it out of a baseline
+ *  device's view (`base_vis`, the tag index and the counts). Content, `updated` and device are left alone. Idempotent: a
+ *  second run finds no marker and writes nothing. Returns the number of notes changed. */
+export function dropResearchMarkers(sql: SqlStorage): number {
+  const rows = sql
+    .exec(
+      `SELECT seq, wiki, id, kind, rev, deleted, tags, links, json_extract(data, '$.status') AS status FROM records
+         WHERE kind = 'N' AND substr(id, 1, ?) = ? AND EXISTS (SELECT 1 FROM json_each(records.tags) WHERE value = ?)`,
+      RESEARCH_PREFIX.length, RESEARCH_PREFIX, BASELINE_TAG,
+    )
+    .toArray();
+  for (const r of rows) {
+    const seq = r["seq"] as number;
+    const old: IndexRow = {
+      wiki: r["wiki"] as string, id: r["id"] as string, seq, kind: r["kind"] as Kind, rev: r["rev"] as number, deleted: r["deleted"] === 1,
+      tags: JSON.parse(r["tags"] as string) as string[], links: JSON.parse(r["links"] as string) as Link[], status: String(r["status"] ?? ""),
+    };
+    const tags = withoutMarker(old.tags);
+    const rev = Number(sql.exec(`UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rev' RETURNING value`).one()["value"]);
+    sql.exec(`UPDATE records SET tags = ?, rev = ?, base_vis = ? WHERE seq = ?`, JSON.stringify(tags), rev, baseVisible(old.kind, tags, old.wiki) ? 1 : 0, seq);
+    sql.exec(`UPDATE fts SET tags = ? WHERE rowid = ?`, tags.join(" "), seq);
+    reindexRelations(sql, old, { ...old, tags, rev });
+  }
+  return rows.length;
 }
 
 // --- reads --------------------------------------------------------------------------------------

@@ -430,7 +430,7 @@ def _corrections_in(conn, ctx: dict, s: str, u: str) -> list[tuple]:
     correction tag (kept in *ctx* for the other windows of a report), then the flags of the ones in the window."""
     if "corr" not in ctx:
         ctx["corr"] = conn.execute("SELECT m.id, m.created, m.session FROM tags c JOIN mri m ON m.id = c.id "
-                                   "WHERE c.tag = 'correction'").fetchall()
+                                   "WHERE c.tag = 'correction' AND c.id >= 'I' AND c.id < 'J'").fetchall()
     inside = {r[0]: r[2] for r in ctx["corr"] if s <= r[1] < u}
     flags: dict[str, set] = {}
     ids = list(inside)

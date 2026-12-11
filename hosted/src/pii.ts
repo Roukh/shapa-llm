@@ -138,7 +138,8 @@ function base64Texts(text: string): string[] {
   return out;
 }
 
-function views(text: string, depth = 0): string[] {
+/** The text as the patterns see it: normalised, then its decoded layers (entities, %XX, escapes, base64 and hex text). */
+export function views(text: string, depth = 0): string[] {
   const base = normalize(text);
   const seen: string[] = [base];
   const add = (v: string): void => { if (v && !seen.includes(v)) seen.push(v); };

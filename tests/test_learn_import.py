@@ -98,12 +98,10 @@ def test_a_row_in_both_delete_and_keep_is_refused(wikis, tmp_path):
     assert any(r.id == rid for r in rows_of(wikis.global_wiki, "M"))
 
 
-def test_more_than_the_principle_cap_is_refused(wikis, tmp_path):
-    many = [entry(f"Keep area number {i} aligned with the written plan.") for i in range(learn.MAX_PRINCIPLES + 1)]
-    with pytest.raises(learnimport.ImportRefused) as exc:
-        run(wikis, dump(tmp_path, "global", principles=many))
-    assert any(str(learn.MAX_PRINCIPLES) in p for p in exc.value.problems)
-    assert rows_of(wikis.global_wiki, "R") == []
+def test_an_import_of_more_than_sixty_principles_is_taken(wikis, tmp_path):
+    many = [entry(f"Keep area number {i} aligned with the written plan.") for i in range(61)]
+    run(wikis, dump(tmp_path, "global", principles=many))
+    assert len(rows_of(wikis.global_wiki, "R")) == 61
 
 
 def test_a_ledger_item_is_never_deleted(wikis, tmp_path):

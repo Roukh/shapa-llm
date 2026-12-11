@@ -1,4 +1,4 @@
-// A note is visible to a baseline device only with the access marker `stage:0` (hosted.md, "Reach"), and a project keeps one
+// A note is visible to a baseline device only with the access marker `stage:0` (hosted-reach.md, "Reach"), and a project keeps one
 // note. The marker is not the baseline: it costs no budget and is never printed in the BASELINE section.
 
 import { runInDurableObject } from "cloudflare:test";
@@ -32,23 +32,23 @@ describe("note access: what a baseline device reads", () => {
     const { op, w, base } = await world();
     const k = freshKey();
     const proj = `proj-${k}`;
-    expect((await create(op, w, note(`research/open-${k}.md`, { body: `OPENNOTE ${k}`, tags: ["stage:0", `shared-${k}`] }))).status).toBe(201);
-    expect((await create(op, w, note(`research/plain-${k}.md`, { body: `PLAINNOTE ${k}`, tags: [`shared-${k}`, `project:${proj}`] }))).status).toBe(201);
+    expect((await create(op, w, note(`arch/open-${k}.md`, { body: `OPENNOTE ${k}`, tags: ["stage:0", `shared-${k}`] }))).status).toBe(201);
+    expect((await create(op, w, note(`arch/plain-${k}.md`, { body: `PLAINNOTE ${k}`, tags: [`shared-${k}`, `project:${proj}`] }))).status).toBe(201);
     const idea = await create(op, w, { type: "idea", summary: `idea ${k}`, tags: [`shared-${k}`], project: proj });
 
-    expect((await read(base, w, `research/open-${k}.md`)).status).toBe(200);
-    const hidden = await read(base, w, `research/plain-${k}.md`);
-    const missing = await read(base, w, `research/missing-${k}.md`);
+    expect((await read(base, w, `arch/open-${k}.md`)).status).toBe(200);
+    const hidden = await read(base, w, `arch/plain-${k}.md`);
+    const missing = await read(base, w, `arch/missing-${k}.md`);
     expect(hidden.status).toBe(404);
     expect(hidden.body.error.message.replace(`plain-${k}`, "X")).toBe(missing.body.error.message.replace(`missing-${k}`, "X"));
-    expect((await read(op, w, `research/plain-${k}.md`)).status).toBe(200);
+    expect((await read(op, w, `arch/plain-${k}.md`)).status).toBe(200);
 
     const listed = (await get(rec(w, "?kind=N"), base)).body.records as { id: string }[];
-    expect(listed.map((r) => r.id)).toEqual([`research/open-${k}.md`]);
-    expect((await get(rec(w, `?kind=N&tag=shared-${k}`), base)).body.records.map((r: { id: string }) => r.id)).toEqual([`research/open-${k}.md`]);
+    expect(listed.map((r) => r.id)).toEqual([`arch/open-${k}.md`]);
+    expect((await get(rec(w, `?kind=N&tag=shared-${k}`), base)).body.records.map((r: { id: string }) => r.id)).toEqual([`arch/open-${k}.md`]);
     expect((await get(rec(w, `?tag=shared-${k}`), base)).text).not.toContain("PLAINNOTE");
     expect((await get("/v1/wikis", base)).body.wikis.find((x: { key: string }) => x.key === w).counts.note).toBe(1);
-    expect((await get(`/v1/get?id=${encodeURIComponent(`research/plain-${k}.md`)}&wiki=${w}`, base)).body.matches).toEqual([]);
+    expect((await get(`/v1/get?id=${encodeURIComponent(`arch/plain-${k}.md`)}&wiki=${w}`, base)).body.matches).toEqual([]);
 
     for (const url of [`/v1/search?q=PLAINNOTE&wiki=${w}`, `/v1/search?tags=shared-${k}&wiki=${w}&k=50`, `/v1/search?tags=project:${proj}&wiki=${w}`, `/v1/search?q=plain&types=note&wiki=${w}`]) {
       const r = await get(url, base);
@@ -56,7 +56,7 @@ describe("note access: what a baseline device reads", () => {
       expect(JSON.stringify(r.body.results), url).not.toContain(`plain-${k}`);
     }
     const shared = (await get(`/v1/search?tags=shared-${k}&wiki=${w}&k=50`, base)).body.results as { id: string }[];
-    expect(shared.map((r) => r.id).sort()).toEqual([`research/open-${k}.md`, idea.body.id].sort());
+    expect(shared.map((r) => r.id).sort()).toEqual([`arch/open-${k}.md`, idea.body.id].sort());
 
     const tags = (await get(`/v1/tags?wiki=${w}&system=1`, base)).body.tags as { tag: string; counts: Record<string, number> }[];
     expect(tags.find((x) => x.tag === `shared-${k}`)!.counts).toEqual({ note: 1, memory: 1 });
@@ -64,7 +64,7 @@ describe("note access: what a baseline device reads", () => {
     expect(JSON.stringify((await get(`/v1/projects/${proj}?wiki=${w}`, base)).body)).not.toContain("PLAINNOTE");
     const rel = (await get(rec(w, `/${idea.body.id}/related`), base)).text;
     expect(rel).not.toContain(`plain-${k}`);
-    expect((await get(rec(w, `/${encodeURIComponent(`research/plain-${k}.md`)}/related`), base)).status).toBe(404);
+    expect((await get(rec(w, `/${encodeURIComponent(`arch/plain-${k}.md`)}/related`), base)).status).toBe(404);
     // the operator's full view of it is unchanged
     expect((await get(`/v1/search?tags=shared-${k}&wiki=${w}&k=50`, op)).body.results).toHaveLength(3);
   });
@@ -74,7 +74,7 @@ describe("note access: what a baseline device reads", () => {
     await wiki(op, "global", "global");
     const k = freshKey();
     const big = "x".repeat(BASELINE_BUDGET + 500);
-    expect((await create(op, "global", note(`research/big-${k}.md`, { body: `NOTEMARK-${k} ${big}`, tags: ["stage:0"] }))).status).toBe(201);
+    expect((await create(op, "global", note(`arch/big-${k}.md`, { body: `NOTEMARK-${k} ${big}`, tags: ["stage:0"] }))).status).toBe(201);
     // the baseline still takes a stage-0 rule: the note's characters are no part of the budget
     const r = await sync(op, "global", { ops: [put(row("R9301", `S0-RULE-${k}`, { tags: ["stage:0"] }))] });
     expect(r.body.results[0].status).toBe("accepted");
@@ -171,19 +171,26 @@ describe("note access: who sets stage:0", () => {
     expect((await create(base, w, note(`many-${k}.md`, { tags: many }))).body.tags).toContain("stage:0");
   });
 
-  it("never lets a baseline device remove stage:0 from a note, set another stage tag, or mark a hidden note", async () => {
+  it("lets a baseline device remove stage:0 from a note it reads (T123: the note then drops out of baseline views), never set another stage tag, or mark a hidden note", async () => {
     const { op, w, base } = await world();
     const k = freshKey();
     await create(base, w, note(`mine-${k}.md`, { tags: ["topic"] }));
-    for (const tags of [["topic"], [], ["x"]]) {
-      const r = await patch(base, w, `mine-${k}.md`, { tags });
-      expect(r.status, JSON.stringify(tags)).toBe(403);
-      expect((await tool(base, "update", { wiki: w, id: `mine-${k}.md`, tags })).isError).toBe(true);
-    }
-    expect((await read(base, w, `mine-${k}.md`)).body.tags).toEqual(["stage:0", "topic"]);
     expect((await patch(base, w, `mine-${k}.md`, { tags: ["stage:0", "other"] })).status).toBe(200);
+    // dropping the marker is allowed, over REST and over MCP; the note is then hidden from baseline devices and still the operator's
+    const gone = await patch(base, w, `mine-${k}.md`, { tags: ["other"] });
+    expect(gone.status).toBe(200);
+    expect(gone.body.tags).toEqual(["other"]);
+    expect((await read(base, w, `mine-${k}.md`)).status).toBe(404);
+    expect((await read(op, w, `mine-${k}.md`)).body.tags).toEqual(["other"]);
+    await create(base, w, note(`via-mcp-${k}.md`, { tags: ["topic"] }));
+    expect((await tool(base, "update", { wiki: w, id: `via-mcp-${k}.md`, tags: ["topic"] })).isError).toBe(false);
+    expect((await read(base, w, `via-mcp-${k}.md`)).status).toBe(404);
+    // the marker comes back only from a full device; a baseline device cannot put it on a note it can no longer read
+    expect((await patch(base, w, `mine-${k}.md`, { tags: ["stage:0"] })).status).toBe(404);
+    expect((await patch(op, w, `mine-${k}.md`, { tags: ["stage:0"] })).status).toBe(200);
+    await create(base, w, note(`other-mine-${k}.md`, { tags: ["topic"] }));
     for (const tags of [["stage:0", "stage:1"], ["stage:0", "stage-proposed:0"], ["stage:1"], ["stage-proposed:0"]]) {
-      expect([400, 403], JSON.stringify(tags)).toContain((await patch(base, w, `mine-${k}.md`, { tags })).status);
+      expect([400, 403], JSON.stringify(tags)).toContain((await patch(base, w, `other-mine-${k}.md`, { tags })).status);
       expect([400, 403]).toContain((await create(base, w, note(`other-${k}.md`, { tags }))).status);
     }
     // a hidden note is out of its reach: it cannot mark it, edit it or tell it from a missing one

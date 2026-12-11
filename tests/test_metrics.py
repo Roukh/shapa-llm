@@ -133,16 +133,18 @@ def test_fire_features_closed_and_their_lead_time_and_jobs_per_feature(wikis):
 
 
 def test_closed_work_survives_the_sweep_through_the_archive(wikis):
-    work(wikis, fire_jobs=2, off_jobs=2)
+    # The sweep drops raw events older than RAW_DAYS, so the work must be recent, not pinned to the fixed T0.
+    start = (metrics._utc() - at(0)).days - 5
+    work(wikis, fire_jobs=2, off_jobs=2, start=start)
     c = wikis.conn()
-    other = db.add_item(c, "F", "Later feature", now=at(2))
+    other = db.add_item(c, "F", "Later feature", now=at(start + 2))
     c.close()
     from shapa import ledger
     ledger.run_sweep(wikis.wiki, keep_closed_since="2099-01-01T00:00:00Z")
     c = wikis.conn()
     assert db.items(c, status="closed") == []                    # the sweep took them
     c.close()
-    m = metrics.compute(wikis.wiki, at(-1), at(3))
+    m = metrics.compute(wikis.wiki, at(start - 1), at(start + 3))
     assert m["jobs"]["closed"] == 4 and m["jobs"]["closed_off_fire"] == 2    # still measured
     assert other
 

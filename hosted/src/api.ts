@@ -4,9 +4,9 @@
 
 import { createRoute, z, type OpenAPIHono } from "@hono/zod-openapi";
 import { store } from "./auth.js";
-import { unwrap } from "./errors.js";
+import { ApiError, unwrap } from "./errors.js";
 import {
-  CloseBody, CreateBody, ErrorBody, FocusOut, FocusPromote, FocusPut, KINDS, LIMITS, PatchBody, ProjectCardOut, ProjectItemBody, ProjectItemOut,
+  CloseBody, CreateBody, ErrorBody, FocusOut, FocusPromote, FocusPut, KINDS, LIMITS, PATCH_FIELD_NAMES, PatchBody, strayPatchFields, ProjectCardOut, ProjectItemBody, ProjectItemOut,
   ProjectNewBody, ProjectOut, ProjectsOut, RecordOut, RecordWithWiki, RelatedOut, SearchOut, SkillSummary, SkillVersionOut, SyncRequest, SyncResponse,
   TagsOut, TasksOut, WIKI_KEY_RE, WikiOut, WikiPut, type Kind,
 } from "./records.js";
@@ -333,6 +333,10 @@ export function registerV1(app: App): void {
     }),
     async (c) => {
       const { wiki, id } = c.req.valid("param");
+      const stray = strayPatchFields(await c.req.json());
+      if (stray.length) {
+        throw new ApiError("invalid", `unknown field(s) ${stray.map((k) => JSON.stringify(k.slice(0, 40))).join(", ")}: this call takes its fields at the top level of the body (nothing nested under "data"): ${PATCH_FIELD_NAMES}`);
+      }
       const r = await unwrap(store(c.env).patch(cred(c), wiki, id, c.req.valid("json")));
       if (r.notice) c.header("X-Shapa-Notice", r.notice);
       if (r.warnings?.length) c.header("X-Shapa-Warning", r.warnings.join(" | "));
@@ -370,13 +374,17 @@ export function registerV1(app: App): void {
 
   app.openapi(
     createRoute({
-      method: "delete", path: "/v1/wikis/{wiki}/records/{id}", tags: tag, security, summary: "Tombstone a record (needs the delete scope)",
-      request: { params: z.object({ wiki: wikiParam, id: idParam }) },
+      method: "delete", path: "/v1/wikis/{wiki}/records/{id}", tags: tag, security,
+      summary: "Tombstone a record (needs the delete scope; an agent device names a survivor, and the tombstone logs who and which)",
+      request: {
+        params: z.object({ wiki: wikiParam, id: idParam }),
+        query: z.object({ survivor: z.string().max(120).optional().openapi({ description: "The id of a live record of the same wiki that stays. Required from an agent (baseline) device; optional otherwise, and then logged on the tombstone." }) }),
+      },
       responses: { 200: body(RecordOut, "The tombstone"), 404: err("Not found"), ...errors },
     }),
     async (c) => {
       const { wiki, id } = c.req.valid("param");
-      return c.json(await unwrap(store(c.env).remove(cred(c), wiki, id)), 200);
+      return c.json(await unwrap(store(c.env).remove(cred(c), wiki, id, c.req.valid("query").survivor)), 200);
     },
   );
 

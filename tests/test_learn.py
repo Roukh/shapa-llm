@@ -414,7 +414,7 @@ def test_a_principle_learned_in_repo_a_is_a_violation_in_repo_b_and_served_there
     text = bootstrap.build_context(start=b)
     assert [e[0::2] for e in mempm(text)["P"]] == [["R1", PNPM_RULE]]
     c = make_repo(tmp_path, "repo-c")
-    small = bootstrap.build_context(start=c, budget=2400)
+    small = bootstrap.build_context(start=c, budget=2450)  # the MEMPM head names the [agent:NAME] label: 27 characters more than it was
     assert PNPM_RULE in small and len(small) <= 2600
 
 
@@ -589,28 +589,50 @@ def test_a_churned_principle_cannot_be_routed_around_with_new(wikis):
         learn.apply(wikis.repo, "I6", "Always use npm for worktree installs and never pnpm.", now=at(6))
 
 
-def test_the_principle_cap_holds_until_two_are_merged(wikis, monkeypatch):
-    assert learn.MAX_PRINCIPLES == 60
-    monkeypatch.setattr(learn, "MAX_PRINCIPLES", 4)
+def test_no_count_cap_stops_a_new_principle_and_merge_still_folds_two(wikis):
+    assert not hasattr(learn, "MAX_PRINCIPLES")
     topics = ["tabs versus spaces in python files", "database migration numbering", "image alt text on landing pages",
               "release notes written weekly", "the staging cache warmed daily"]
-    for i, t in enumerate(topics[:4]):
+    for i, t in enumerate(topics):
         correct(wikis.repo, f"No, wrong, remember {t}.", now=at(0, minutes=i))
         apply(wikis.repo, f"I{i + 1}", f"Keep {t} consistent.", now=at(0, minutes=i))
     gc = wikis.conn(wikis.global_wiki)
-    assert len(learn.live_principles(gc)) == 4
+    for i in range(70):  # past the old 60: a plain principle row each, as `learn apply --new` leaves one
+        db.add_row(gc, "R", f"Review item number {i} against the written checklist before it merges.", "", tags=["principle"], source="learn")
+    assert len(learn.live_principles(gc)) == 75
     gc.close()
-    correct(wikis.repo, f"No, wrong, remember {topics[4]}.", now=at(1))
-    with pytest.raises(db.LedgerError, match="merge two first"):
-        apply(wikis.repo, "I5", f"Keep {topics[4]} consistent.", now=at(1))
-    assert len(rows(wikis.global_wiki, "R")) == 4
+    correct(wikis.repo, "No, wrong, remember the favicon export sizes.", now=at(1))
+    apply(wikis.repo, "I6", "Export every favicon at the sizes the manifest lists.", now=at(1))
+    assert len(learn.live_principles(wikis.conn(wikis.global_wiki))) == 76
     res = learn.merge(wikis.repo, "R4", "R3", wiki="global")
     assert res == {"merged": "R4", "into": "R3", "wiki": "global"}
-    assert len(rows(wikis.global_wiki, "R")) == 3
     merged = [r for r in rows(wikis.global_wiki, "R") if r.id == "R3"][0]
     assert "- I3 my-repo" in merged.body and "- I4 my-repo" in merged.body      # evidence combined
-    apply(wikis.repo, "I5", f"Keep {topics[4]} consistent.", now=at(1))
-    assert len(rows(wikis.global_wiki, "R")) == 4
+    assert len(learn.live_principles(wikis.conn(wikis.global_wiki))) == 75
+
+
+@pytest.mark.parametrize("wiki, src, dst", [("repo", "R1", "global/R2"), (None, "repo/R1", "global/R2"),
+                                            ("global", "R1", "repo/R2")])
+def test_a_merge_across_two_wikis_is_refused_not_folded_into_one_of_them(wikis, wiki, src, dst):
+    for w, text in ((wikis.wiki, "Install packages with npm inside a worktree, never with pnpm."),
+                    (wikis.global_wiki, "Keep the page header above the fold on mobile screens.")):
+        c = wikis.conn(w)
+        db.add_row(c, "R", text, "", tags=["principle"], source="learn")
+        db.add_row(c, "R", text + " Twice.", "", tags=["principle"], source="learn")
+        c.close()
+    with pytest.raises(db.LedgerError, match="one wiki"):
+        learn.merge(wikis.repo, src, dst, wiki=wiki)
+    assert len(rows(wikis.wiki, "R")) == 2 and len(rows(wikis.global_wiki, "R")) == 2
+
+
+def test_a_merge_with_the_same_wiki_named_twice_still_works(wikis):
+    c = wikis.conn(wikis.global_wiki)
+    db.add_row(c, "R", "Install packages with npm inside a worktree, never with pnpm.", "", tags=["principle"],
+               source="learn")
+    db.add_row(c, "R", "Use npm, not pnpm, to install packages in a worktree.", "", tags=["principle"], source="learn")
+    c.close()
+    res = learn.merge(wikis.repo, "global/R2", "global/R1", wiki="global")
+    assert res == {"merged": "R2", "into": "R1", "wiki": "global"}
 
 
 def test_a_churned_principle_is_not_merged_away(wikis):

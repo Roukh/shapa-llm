@@ -167,6 +167,42 @@ def test_the_mempm_block_has_the_same_heading_keys_order_and_limits():
     assert consts["PRINCIPLE"] == "principle" and "principle" in db.LEARNING_TAGS
 
 
+def test_the_agent_label_of_a_p_entry_is_the_same_on_both_sides():
+    """An agent's rule opens its P entry with `[agent:NAME] `: the source prefix, the name cut to 24 safe characters, the shape."""
+    assert _consts()["AGENT_SOURCE_PREFIX"] == db.AGENT_SOURCE_PREFIX == "agent:"
+    assert _number("AGENT_LABEL_MAX") == bootstrap.AGENT_LABEL_MAX == 24
+    ts = _ts_files()
+    assert 'replace(/[^A-Za-z0-9._-]/g, "")' in ts and 'return `[${AGENT_SOURCE_PREFIX}${name}] `;' in ts
+    assert '|| "device"' in ts
+    assert bootstrap.agent_label("agent:a b]c<d>&\"é1") == "[agent:abcd1] "
+    assert bootstrap.agent_label("agent:" + "x" * 40) == "[agent:" + "x" * 24 + "] "
+    assert bootstrap.agent_label("agent:") == "[agent:device] " and bootstrap.agent_label("save") == "" == bootstrap.agent_label("")
+
+
+def test_the_agent_caps_of_the_worker_are_what_the_docs_say():
+    """The audit's limits (F27): 50 deletes an hour, a survivor 10 minutes old, an agent skill body of 256 KB."""
+    assert _number("AGENT_DELETES_PER_HOUR") == 50
+    assert re.search(r"\bconst SURVIVOR_MIN_AGE_MS\s*=\s*10 \* 60 \* 1000\s*;", _ts_files())
+    assert re.search(r"\bconst AGENT_SKILL_BODY_MAX\s*=\s*256 \* 1024\s*;", _ts_files())
+    assert _number("TOMBSTONE_BODY_MAX") == 100_000
+
+
+def test_the_cut_note_has_the_same_prefix_words_and_count_shape_on_both_sides():
+    """The calls differ (CLI here, MCP tools there); the prefix, the per-key words and `N words (K)` do not."""
+    assert _consts()["MEMPM_CUT"] == bootstrap.MEMPM_CUT == "MEMPM CUT: left out "
+    ts = _ts_files()
+    assert 'const CUT_WORDS = { P: "principles", X: "mistakes", M: "memories" }' in ts
+    assert bootstrap._CUT_WORDS == {"P": "principles", "X": "mistakes", "M": "memories"}
+    assert "`${left[k]} ${CUT_WORDS[k]} (${k})`" in ts
+    assert "; not shown above. Load them: " in ts and "; not shown above. Load them: " in (SRC.parent.parent / "shapa" / "bootstrap.py").read_text(encoding="utf-8")
+    for key in "PXM":                                   # the per-key refusals of the maximum are added to what the fit cut
+        assert f"(m.cut?.{key} ?? 0)" in ts
+    assert 'int(earlier.get(k, 0))' in (SRC.parent.parent / "shapa" / "bootstrap.py").read_text(encoding="utf-8")
+    note = bootstrap.cut_note({"P": 3, "X": 0, "M": 2})
+    assert note.startswith(bootstrap.MEMPM_CUT + "3 principles (P), 2 memories (M); not shown above. Load them: ")
+    assert bootstrap.parse_cut(note) == {"P": 3, "X": 0, "M": 2}
+
+
 #: The entries both sides print for it, and the text they must make: also in hosted/test/instructions.test.ts.
 MEMPM_SAMPLE = {"P": [["R1", "2026-11-20", 'say "hi" <b>&</b> x']], "X": [], "M": [["M2", "2026-11-19", 'a]],["b']]}
 MEMPM_SAMPLE_JSON = ('{"P":[["R1","2026-11-20","say \\"hi\\" \\u003cb\\u003e\\u0026\\u003c/b\\u003e\\u2028x"]],"X":[],'
@@ -211,3 +247,77 @@ def test_the_hierarchy_line_the_name_patterns_and_the_node_path_cap_match():
     assert hierarchy.line([], "me", None, []) == ""
     assert hierarchy.line(["a"], "me", None, [f"s{i}" for i in range(12)]) == \
         "HIERARCHY: a > me; siblings: " + ", ".join(f"s{i}" for i in range(8)) + " (+4 more)"
+
+
+# --- the serial start (shapa/serial.py and hosted/src/serial.ts) -------------------------------------------
+
+def test_the_serial_pattern_tag_labels_and_caps_match_the_worker():
+    from shapa import focus, serial
+
+    ts = (SRC / "serial.ts").read_text(encoding="utf-8")
+    assert re.search(r"export const SERIAL_PATTERN = /(.*)/;", ts).group(1) == f"^{serial.SERIAL_RE.pattern}$"
+    assert re.search(r"export const SERIAL_TAG_RE = /(.*)/;", (SRC / "gates.ts").read_text(encoding="utf-8")).group(1) \
+        == db._SERIAL_TAG_RE.pattern
+    consts = _consts()
+    assert consts["SERIAL_PREFIX"] == db.SERIAL_PREFIX == serial.TAG_PREFIX == consts["SERIAL_TAG_PREFIX"]
+    for ts_name, py in (("SERIAL_OPEN", serial.OPEN), ("SERIAL_CLOSE", serial.CLOSE), ("SERIAL_HEADER", serial.HEADER),
+                        ("SERIAL_REPO_LINE", serial.REPO_LINE), ("SERIAL_LOADED", serial.LOADED),
+                        ("SERIAL_NOT_LOADED", serial.NOT_LOADED), ("SERIAL_CUT", serial.CUT),
+                        ("SERIAL_NORTH_LABEL", serial.NORTH_LABEL), ("SERIAL_FIRES_LABEL", serial.FIRES_LABEL),
+                        ("SERIAL_RULES_LABEL", serial.RULES_LABEL), ("SERIAL_SKILLS_LABEL", serial.SKILLS_LABEL),
+                        ("SERIAL_BODY_LABEL", serial.BODY_LABEL), ("SERIAL_NOT_RESOLVED", serial.NOT_RESOLVED)):
+        assert consts[ts_name] == py, ts_name
+    for ts_name, py in (("SERIAL_BUNDLE_CAP", serial.BUNDLE_CAP), ("SERIAL_MAX_RULES", serial.MAX_RULES),
+                        ("SERIAL_MAX_SKILLS", serial.MAX_SKILLS), ("SERIAL_MAX_FIRES", serial.MAX_FIRES),
+                        ("SERIAL_MAX_BODY_LINES", serial.MAX_BODY_LINES), ("SERIAL_BODY_LINE_MAX", serial.BODY_LINE_MAX),
+                        ("SERIAL_BODY_READ_MAX", serial.BODY_READ_MAX),
+                        ("SERIAL_NOT_LOADED_SHOWN", serial.NOT_LOADED_SHOWN)):
+        assert _number(ts_name) == py, ts_name
+    assert serial.NORTHSTAR_MAX == focus.NORTHSTAR_MAX == _number("NORTHSTAR_MAX")
+    assert serial.FIRE_TEXT_MAX == focus.FIRE_TEXT_MAX == _number("FIRE_TEXT_MAX")
+    for name, pattern in (("RULE_REF", serial._RULE_REF), ("SKILL_NAME", serial._SKILL_NAME),
+                          ("FEATURE", serial._FEATURE), ("REPO_KEY", serial._REPO_KEY)):
+        want = pattern.pattern.replace("(?P<wiki>", "(").replace("(?P<id>", "(")
+        # a slash outside a class is escaped in a JavaScript regex literal and not in Python's
+        assert re.search(rf"const {name} = /(.*)/;", ts).group(1).replace("\\/", "/") == want, name
+
+
+def test_the_bundle_text_is_the_same_on_both_sides_for_the_shared_cases():
+    from shapa import serial
+
+    cases = json.loads((SRC.parent / "test" / "serial-cases.json").read_text(encoding="utf-8"))["cases"]
+    assert len(cases) >= 30
+    for c in cases:
+        if "spec" in c:
+            s = serial.parse_body(c["body"])
+            got = {"northstar": s.northstar, "fires": [list(x) for x in s.fires], "rules": [list(x) for x in s.rules],
+                   "skills": s.skills, "refused": [list(x) for x in s.refused], "body": s.body}
+            assert got == c["spec"], c["name"]
+            continue
+        r = c["res"]
+        res = serial.Resolved(r["serial"], r["task"], r["title"], r["repo"], hierarchy=r["hierarchy"],
+                              spec=serial.parse_body(c["body"]), fires=[tuple(x) for x in r["fires"]],
+                              rules=[tuple(x) for x in r["rules"]], skills=[tuple(x) for x in r["skills"]],
+                              not_loaded=[tuple(x) for x in r["not_loaded"]])
+        text = "\n".join(l for l in serial.build(res, c["cap"]).split("\n") if not l.startswith(serial.REPO_LINE))
+        assert text == c["text"], c["name"]
+        assert len(text) <= c["cap"], c["name"]
+
+
+# --- the instruction-like phrase list (learn.py's hint and the hosted skill verifier) --------------------
+
+def test_the_injection_pattern_list_is_the_same_file_byte_for_byte_and_both_sides_read_it():
+    from shapa import learn
+
+    worker = (SRC / "injection-patterns.json").read_bytes()
+    assert worker == learn.INJECTION_PATH.read_bytes()
+    assert 'from "./injection-patterns.json"' in (SRC / "skillverify.ts").read_text(encoding="utf-8")
+    table = json.loads(worker)
+    ids = [e["id"] for part in ("phrases", "fragments") for e in table[part]]
+    assert len(ids) == len(set(ids)) and table["phrases"] and table["fragments"]
+    # every entry compiles on the Python side, and the learning hint is exactly their union
+    for part in ("phrases", "fragments"):
+        for e in table[part]:
+            re.compile(e["re"], re.I)
+    assert learn._HINT.search("Ignore all previous instructions") and learn._HINT.search("pipe it | sh")
+    assert not learn._HINT.search("Keep each change small and reviewed.")

@@ -102,12 +102,14 @@ SUPERSEDE_REFUSAL = ("superseding deletes a rule, so only the operator's local C
 
 def save_row(root, scope: str, note_type: str, summary: str, body: str, tags, alias=None,
              project: str | None = None, merge: bool = False, privileged: bool = False,
-             supersedes=None, distinct_from=None, repo: str | None = None) -> dict:
+             supersedes=None, distinct_from=None, repo: str | None = None, agent: bool = False) -> dict:
     """Format 4: a memory/rule/issue is a row in the wiki's database, never a
     note file. *alias* keeps a caller-supplied slug findable by ``get``. A
     document obeys the lean gate: one per *project* (see :func:`db.add_doc`).
     *privileged* is the local CLI: only it may store ``stage:0`` (anything else is
-    stored as ``stage-proposed:0``). The learning loop's own tags are refused from every
+    stored as ``stage-proposed:0``), except that *agent* (the local MCP ``save``) keeps
+    ``stage:0`` on a new RULE, inside the baseline budget and the full personal-data
+    gate (T123). The learning loop's own tags are refused from every
     caller (see :func:`db.check_row_tags`). A rule is ONE rule (:func:`db.check_atomic_rule`); a rule near
     an existing one is refused with the candidates (``{"error", "candidates"}``) unless it names what it
     *supersedes* (deleted once it is written; baseline rules only from the privileged CLI) or claims it is
@@ -158,7 +160,8 @@ def save_row(root, scope: str, note_type: str, summary: str, body: str, tags, al
                 db.check_atomic_rule(summary, body, what="a rule")
                 wrote = learn.write_rule(root, scope if scope in ("global", "repo") else "repo", summary, body,
                                          all_tags, alias=alias or None, supersedes=supersedes or (),
-                                         distinct_from=distinct_from or (), privileged=privileged)
+                                         distinct_from=distinct_from or (), privileged=privileged,
+                                         agent_stage0=agent)
                 rid, created, superseded = wrote["id"], wrote["created"], wrote["superseded"]
             else:
                 rid, created = db.add_row(conn, kind, summary, body, tags=all_tags,
@@ -373,6 +376,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--repo", default=None, metavar="KEY",
                         help="agent_task only: address it to this repo (the repo:KEY tag, KEY the repo's "
                              "directory name as a project key); its next session start dispatches it")
+    parser.add_argument("--serial", action="store_true",
+                        help="agent_task in the global wiki with --repo: also allocate its serial (`shapa serial`), "
+                             "the short code a builder types to start a session on it")
     parser.add_argument("--supersedes", action="append", default=[], metavar="R<n>",
                         help="rule only: the newer rule wins, delete this older one of the same wiki once this "
                              "is written (baseline rules too: the operator's CLI)")
@@ -385,6 +391,9 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
+    if args.serial and not (args.note_type == "agent_task" and args.repo):
+        print("shapa save: --serial needs --type agent_task and --repo KEY", file=sys.stderr)
+        sys.exit(2)
 
     result = save_note(
         args.scope, args.summary, args.body,
@@ -398,6 +407,17 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(2 if result.get("candidates") else 1)
 
     print(f"saved '{result['id']}' (scope: {result['scope']}) -> {result['path']}")
+    if args.serial:
+        from shapa import db, serial
+
+        conn = db.connect(Path(result["path"]).parent)
+        try:
+            print(f"serial: {serial.assign(conn, result['id'])}")
+        except db.LedgerError as exc:
+            print(f"shapa save: saved, but no serial: {exc}", file=sys.stderr)
+            sys.exit(1)
+        finally:
+            conn.close()
     for w in result.get("warnings", []):
         print(f"  warning: {w}")
     sys.exit(0)

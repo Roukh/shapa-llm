@@ -606,6 +606,8 @@ def ledger_main(argv: list[str]) -> int:
     ed.add_argument("--verify")
     ed.add_argument("--parent", help="move under this feature (job) or job (task); "
                                      "'none' makes it standalone")
+    ed.add_argument("--scope", choices=["repo", "global"], default=None,
+                    help="edit a task of the global wiki (default: this repo)")
     iss = add("issues", help="past issues most related to an item")
     iss.add_argument("id")
     iss.add_argument("-k", type=int, default=5)

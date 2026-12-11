@@ -1,0 +1,130 @@
+"""T123 on the local engine: the MCP `save` of a RULE with stage:0 is stored at stage 0 (the operator's own agent), inside the
+baseline budget and the full personal-data gate; every other type still proposes, `supersedes` stays CLI-only."""
+
+import json
+
+import pytest
+
+from shapa import bootstrap, db, mcp, registry
+
+
+@pytest.fixture
+def g(wikis):
+    for w in (wikis.wiki, wikis.global_wiki):
+        registry.write_format(w)
+    c = wikis.conn(wikis.global_wiki)
+    yield c
+    c.close()
+
+
+def call(tool, args, wikis):
+    r = mcp.dispatch({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": tool, "arguments": args}}, str(wikis.repo))
+    return json.loads(r["result"]["content"][0]["text"])
+
+
+def tags(conn, rid):
+    return set(db._tags_of(conn, rid))
+
+
+def test_a_rule_saved_over_mcp_with_stage_zero_is_stored_at_stage_zero_and_served(wikis, g):
+    g.close()
+    out = call("save", {"scope": "global", "type": "rule", "summary": "Do the lowest-hanging fruit first",
+                        "body": "Operating.", "tags": ["stage:0"]}, wikis)
+    assert "error" not in out, out
+    g = wikis.conn(wikis.global_wiki)
+    assert tags(g, out["id"]) == {"stage:0"}
+    g.close()
+    assert "lowest-hanging fruit" in bootstrap.build_context(start=wikis.repo)
+
+
+def test_every_other_type_and_a_plain_rule_keep_their_old_behaviour(wikis, g):
+    g.close()
+    mem = call("save", {"scope": "global", "type": "memory", "summary": "A staged memory", "body": "x", "tags": ["stage:0"]}, wikis)
+    idea = call("save", {"scope": "global", "type": "idea", "summary": "A staged idea", "body": "x", "tags": ["stage:0"]}, wikis)
+    plain = call("save", {"scope": "global", "type": "rule", "summary": "Say it in few words", "body": "x"}, wikis)
+    g = wikis.conn(wikis.global_wiki)
+    assert tags(g, mem["id"]) == {"stage-proposed:0"}
+    assert tags(g, idea["id"]) == {"stage-proposed:0", "idea"}
+    assert tags(g, plain["id"]) == set()
+    g.close()
+
+
+def test_a_stage_zero_rule_is_refused_past_the_budget_in_a_repo_wiki_and_with_personal_data(wikis, g):
+    g.close()
+    refused = call("save", {"scope": "repo", "type": "rule", "summary": "A repo wiki has no stage zero", "body": "x", "tags": ["stage:0"]}, wikis)
+    assert "error" in refused and "global wiki" in refused["error"]
+    address = "jane.roe" + "@" + "acme-mail.net"  # the gate refuses any real-looking address (example domains are allowed)
+    pii = call("save", {"scope": "global", "type": "rule", "summary": f"Mail the notes to {address}", "body": "x", "tags": ["stage:0"]}, wikis)
+    assert "error" in pii and "jane.roe" not in pii["error"]
+    saved = []
+    for i in range(60):
+        words = " ".join(f"q{i}z{j}" for j in range(22))
+        # Synthetic filler rules are cosine-near under semantic recall, so each one claims it is distinct from the
+        # earlier ones (the save tool's contract); the budget must refuse, not the near-duplicate guard.
+        out = call("save", {"scope": "global", "type": "rule", "summary": f"Fill {words}", "body": "x", "tags": ["stage:0"],
+                            "distinct_from": saved}, wikis)
+        if "error" in out:
+            assert "the baseline holds" in out["error"]
+            break
+        saved.append(out["id"])
+    else:
+        pytest.fail("the budget never refused")
+    # what was refused stored nothing, and a plain rule is no cost to the baseline
+    assert "id" in call("save", {"scope": "global", "type": "rule", "summary": "Plain rules cost nothing", "body": "x"}, wikis)
+
+
+def test_forged_learning_tags_and_supersedes_stay_refused(wikis, g):
+    g.close()
+    for t in ("principle", "churn", "learned", "serves:x/F1", "violations:2"):
+        out = call("save", {"scope": "global", "type": "rule", "summary": f"Forged {t}", "body": "x", "tags": ["stage:0", t]}, wikis)
+        assert "error" in out, t
+    out = call("save", {"scope": "global", "type": "rule", "summary": "Supersede attempt", "body": "x", "supersedes": ["R1"]}, wikis)
+    assert "error" in out and "CLI" in out["error"]
+
+
+# F27 / H1: an agent's stage-0 rule loads at every session start, labelled as the agent's until the operator adopts it.
+
+def _p_texts(wikis):
+    line = next((ln for ln in bootstrap.build_context(start=wikis.repo).splitlines() if ln.startswith('{"P":')), None)
+    return [e[2] for e in json.loads(line)["P"]] if line else []
+
+
+def test_an_agents_stage_zero_rule_carries_its_source_and_is_labelled_in_the_session_start(wikis, g):
+    g.close()
+    out = call("save", {"scope": "global", "type": "rule", "summary": "Check the diff before you say it is done",
+                        "body": "x", "tags": ["stage:0"], "source": "operator"}, wikis)  # a caller-supplied source is ignored
+    assert "error" not in out, out
+    g = wikis.conn(wikis.global_wiki)
+    assert g.execute("SELECT source FROM mri WHERE id = ?", (out["id"],)).fetchone()[0] == "agent:mcp"
+    db.add_row(g, "R", "Name the file in every report", "x", tags=["stage:0"], privileged=True, source="save")
+    g.close()
+    texts = _p_texts(wikis)
+    assert "[agent:mcp] Check the diff before you say it is done" in texts
+    assert "Name the file in every report" in texts                      # the operator's own rule has no label
+    assert "[agent:NAME] ones an agent's" in bootstrap.MEMPM_HEAD
+
+
+def test_the_operator_adopts_an_agents_rule_with_stage_set_and_the_label_goes(wikis, g):
+    from shapa import stages
+
+    g.close()
+    out = call("save", {"scope": "global", "type": "rule", "summary": "Run the tests before you commit", "body": "x",
+                        "tags": ["stage:0"]}, wikis)
+    g = wikis.conn(wikis.global_wiki)
+    assert "[agent:mcp] Run the tests before you commit" in _p_texts(wikis)
+    stages.set_stage(g, out["id"], 0)
+    assert g.execute("SELECT source FROM mri WHERE id = ?", (out["id"],)).fetchone()[0] == ""
+    g.close()
+    assert "Run the tests before you commit" in _p_texts(wikis)
+    # and `stage clear` takes an agent's rule off the baseline altogether
+    g = wikis.conn(wikis.global_wiki)
+    stages.clear_stage(g, out["id"])
+    g.close()
+    assert not any("Run the tests before you commit" in t for t in _p_texts(wikis))
+
+
+def test_a_rule_the_cli_writes_keeps_its_plain_source_and_no_label(wikis, g):
+    rid, _ = db.add_row(g, "R", "Quote the error before you fix it", "x", tags=["stage:0"], privileged=True, source="save")
+    assert g.execute("SELECT source FROM mri WHERE id = ?", (rid,)).fetchone()[0] == "save"
+    assert bootstrap.agent_label("save") == ""

@@ -81,6 +81,10 @@ NODE_ALIAS_PREFIX = "node:"
 RESERVED_DOC_TAGS = (FOCUS_TAG, SKILL_TAG, NODE_TAG)
 PROJECT_PREFIX = "project:"
 REPO_PREFIX = "repo:"
+#: ``serial:S<n>`` on a global ``agent_task``: the short code a builder types to start a session on it
+#: (``shapa serial``). Allocated by the local CLI only; unique and never reused (``meta.serial_next``).
+SERIAL_PREFIX = "serial:"
+_SERIAL_TAG_RE = re.compile(r"^serial:S[1-9][0-9]{0,8}$")
 _PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,79}$")
 
 #: Stages (the central brain contract, section 1): ``stage:N`` (one digit) on a rule, a memory
@@ -91,26 +95,34 @@ PROPOSED_PREFIX = "stage-proposed:"
 STAGE_PROPOSED = PROPOSED_PREFIX + "0"
 STAGE_MAX = 9
 MAX_TAGS = 100  # tags on one record, as the wire format (syncrec) allows
+#: The ``source`` of a rule an agent writes (the local MCP ``save``): ``agent:mcp``. The Worker sets ``agent:<device name>`` on
+#: the same field from the authenticated device (``records.ts`` ``AGENT_SOURCE_PREFIX``; tests/test_parity.py). A caller never
+#: sets it, and the session start labels a rule that carries it as agent-written.
+AGENT_SOURCE_PREFIX = "agent:"
+AGENT_SOURCE = AGENT_SOURCE_PREFIX + "mcp"
 BASELINE_BUDGET = 6000  # characters of the global wiki's stage-0 set; the Worker holds the same constant
 _STAGE_RE = re.compile(r"^stage:[0-9]$")
+#: A note under this folder never carries the hosted store's access marker ``stage:0`` (operator, 2026-12-10).
+RESEARCH_PREFIX = "research/"
 #: Tags that belong to the engine, never shown as topics. One list for every surface.
 OWNER_TAGS = {"human_task": "human", "agent_task": "agent"}
 IDEA_TAG = "idea"
 DECISION_TAG = "decision"
 #: Memories carrying one of these are kept by the sweep (they are written to be kept).
 KEPT_MEMORY_TAGS = (IDEA_TAG, DECISION_TAG)
-#: The learning loop's own tags (``shapa learn`` writes them; see ``learn.py``): the principle marker,
-#: its counters, the repeat and learned states. They are system tags like the rest (never a topic,
+#: The learning loop's own tags (``shapa learn`` writes them; see ``learn.py``): the correction marker
+#: (an issue row the prompt hook filed), the principle marker, its counters, the repeat and learned
+#: states. They are system tags like the rest (never a topic,
 #: look-alikes refused), and in addition ``check_row_tags`` keeps every agent entry point away from
 #: them (``shapa row add|tag``, ``save``, the local MCP). A pulled record may carry them: a principle
 #: written on one machine syncs to another.
-LEARNING_TAGS = ("principle", "churn", "violation", "repeat", "repeat-checked", "blocked", "learned",
+LEARNING_TAGS = ("correction", "principle", "churn", "violation", "repeat", "repeat-checked", "blocked", "learned",
                  "meta-learning", "dismissed", "soft", "fire", "promote")
 LEARNING_TAG_PREFIXES = ("violations:", "revisions:", "repeats:", "serves:", "repeat-of:", "last-seen:",
                          "evidence:", "learned-at:", "generalized-into:")
 SYSTEM_TAGS = (SKILL_TAG, FOCUS_TAG, NODE_TAG, *OWNER_TAGS, IDEA_TAG, DECISION_TAG, *LEARNING_TAGS)
 SYSTEM_TAG_PREFIXES = (STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", "rank:", PROJECT_PREFIX,
-                       REPO_PREFIX, *LEARNING_TAG_PREFIXES)
+                       REPO_PREFIX, SERIAL_PREFIX, *LEARNING_TAG_PREFIXES)
 #: Kept under its old names for the callers that import them.
 RESERVED_ROW_TAGS = LEARNING_TAGS
 RESERVED_ROW_TAG_PREFIXES = LEARNING_TAG_PREFIXES
@@ -851,9 +863,9 @@ def check_tag_spelling(tags) -> None:
 def _imitates(tag: str, plain: str, spelled: str) -> bool:
     if not spelled.endswith(":"):
         return plain == spelled
-    if spelled in LEARNING_TAG_PREFIXES:
+    if spelled in LEARNING_TAG_PREFIXES or spelled == SERIAL_PREFIX:
         # the learning loop's families carry mixed-case values (``last-seen:2026-11-13T10:00:00Z``,
-        # ``repeat-of:R12``): only the family name is checked
+        # ``repeat-of:R12``), a serial its capital S: only the family name is checked
         return plain.startswith(spelled) and not tag.startswith(spelled)
     return plain.startswith(spelled)
 
@@ -910,10 +922,17 @@ def takes_stage(letter: str, tags=()) -> bool:
     return letter in ("M", "R") or (letter == DOC_KIND and SKILL_TAG in tags)
 
 
-def check_stage_tags(tags, letter: str) -> None:
+def is_research_note(note_id) -> bool:
+    """Is *note_id* a note path under ``research/``? Note ids are validated ASCII paths (``syncrec.is_note_id``),
+    so ``Research/x.md``, ``./research/x.md`` and ``research/../x.md`` are no note id at all."""
+    return isinstance(note_id, str) and note_id.startswith(RESEARCH_PREFIX)
+
+
+def check_stage_tags(tags, letter: str, note_id=None) -> None:
     """The stage tags of one record are well formed: at most one ``stage:N`` (N one ASCII digit),
     ``stage-proposed:0`` only as that spelling and never beside a stage, and only on a record that
-    takes a stage. Raises :class:`LedgerError`."""
+    takes a stage. A note (*note_id* its path) under ``research/`` takes no stage tag at all.
+    Raises :class:`LedgerError`."""
     tags = list(tags)
     staged = [t for t in tags if t.startswith(STAGE_PREFIX)]
     proposed = [t for t in tags if t.startswith(PROPOSED_PREFIX)]
@@ -925,6 +944,8 @@ def check_stage_tags(tags, letter: str) -> None:
         # the notes that carry it), not the baseline: the one stage tag a note takes, never a proposal.
         if proposed or any(t != f"{STAGE_PREFIX}0" for t in staged):
             raise LedgerError("a note takes only the access marker stage:0")
+        if staged and is_research_note(note_id):
+            raise LedgerError("a note under research/ never carries the access marker stage:0")
         return
     if len(set(staged)) > 1:
         raise LedgerError("a record has at most one stage (`shapa stage set ID N` changes it)")
@@ -941,21 +962,25 @@ def _stage_budget_check(conn: sqlite3.Connection, record_id: str | None, size: i
 
 
 def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: str, privileged: bool,
-                size: int | None = None, have=None) -> tuple[list[str], list[str]]:
+                size: int | None = None, have=None, agent_stage0: bool = False) -> tuple[list[str], list[str]]:
     """Validate *new* tags for record *target* (``None`` when it is not stored yet) and return
     ``(tags to insert, tags to delete)``. Raises :class:`LedgerError`; call inside a write.
 
     The stage rules (contract section 1): ``stage:0`` is the operator's, so from a writer that
     is not *privileged* (the local CLI is; an agent tool, a hook, a sync is not) it is stored as
-    ``stage-proposed:0`` instead, and no tag changes at all on a record that already holds it."""
+    ``stage-proposed:0`` instead, and no tag changes at all on a record that already holds it.
+    The one exception is *agent_stage0*: the local MCP ``save`` of a RULE (the operator's own agent,
+    T123) keeps ``stage:0`` as written, inside the baseline's character budget."""
     raw = [" ".join(str(x).split()) for x in new if str(x).strip()]
     check_project_tags(raw)                                   # on the tag as sent, before the cut
     check_repo_tags(raw)
+    check_serial_tags(raw)
     check_tag_spelling(raw)
     clean = list(dict.fromkeys(t for t in (_clean_tag(x) for x in raw) if t))
     if len({t for t in clean if t.startswith(PROJECT_PREFIX)}) > 1:
         raise LedgerError("a record belongs to one project")
     have = set(have) if have is not None else (set(_tags_of(conn, target)) if target else set())
+    _guard_serial(conn, target, clean, have, letter=letter, privileged=privileged)
     drop = []
     mine = [t for t in clean if t.startswith(PROJECT_PREFIX)]
     if mine:
@@ -972,7 +997,9 @@ def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: st
         if f"{STAGE_PREFIX}0" in have and (insert or drop):
             raise LedgerError(f"{target} is baseline (stage 0): its text and tags change only from "
                               "the local CLI")
-        if f"{STAGE_PREFIX}0" in insert:
+        if f"{STAGE_PREFIX}0" in insert and agent_stage0 and letter == "R":
+            _stage_budget_check(conn, target, size)
+        elif f"{STAGE_PREFIX}0" in insert:
             insert = [STAGE_PROPOSED if t == f"{STAGE_PREFIX}0" else t for t in insert]
             if STAGE_PROPOSED in have:
                 insert.remove(STAGE_PROPOSED)
@@ -1082,11 +1109,12 @@ def _identical_text_tags(conn: sqlite3.Connection, record_id: str, tags, privile
 def add_row(conn: sqlite3.Connection, kind: str, summary: str, body: str = "", *,
             tags=(), about=(), alias: str | None = None, source: str = "",
             session: str = "", now: datetime | None = None,
-            privileged: bool = False) -> tuple[str, bool]:
+            privileged: bool = False, agent_stage0: bool = False) -> tuple[str, bool]:
     """Write one M/R/I row. Returns ``(id, created)``: identical text already
     stored returns that row's id with ``created`` false (its tags and
     *about* links are still added). *privileged* is the local CLI: only it may
-    store ``stage:0`` (anything else gets ``stage-proposed:0``)."""
+    store ``stage:0`` (anything else gets ``stage-proposed:0``), except that a
+    new RULE written with *agent_stage0* (the local MCP ``save``) keeps it, inside the budget."""
     kind = kind.upper()
     if kind not in MRI_KINDS:
         raise LedgerError(f"row kind must be one of {MRI_KINDS}, got {kind!r}")
@@ -1111,7 +1139,7 @@ def add_row(conn: sqlite3.Connection, kind: str, summary: str, body: str = "", *
             if alias and conn.execute("SELECT 1 FROM mri WHERE alias = ?", (alias,)).fetchone():
                 raise LedgerError(f"alias {alias!r} already names a row")
             insert, drop = _guard_tags(conn, None, tags, letter=kind, privileged=privileged,
-                                       size=len(summary))
+                                       size=len(summary), agent_stage0=agent_stage0)
             row_id, created = _next_id(conn, kind), True
             conn.execute("INSERT INTO mri(id, kind, alias, summary, body, source, session, hash, "
                          "created, updated) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -1280,6 +1308,40 @@ def check_repo_tags(tags) -> None:
             raise LedgerError(f"invalid repo tag {t!r}: lowercase letters, digits and . _ / - only")
     if len(keys) > 1:
         raise LedgerError("a record is addressed to one repo")
+
+
+def check_serial_tags(tags) -> None:
+    """Refuse a ``serial:`` tag that is not exactly ``serial:S<n>`` (n from 1, at most nine digits), and a
+    second serial on one record."""
+    keys = {t for t in tags if t.startswith(SERIAL_PREFIX)}
+    for t in keys:
+        if not _SERIAL_TAG_RE.match(t):
+            raise LedgerError(f"invalid serial tag {t!r}: serial:S followed by a number")
+    if len(keys) > 1:
+        raise LedgerError("a record carries one serial")
+
+
+def _guard_serial(conn: sqlite3.Connection, target: str | None, clean, have, *, letter: str,
+                  privileged: bool) -> None:
+    """A serial is the operator's (``shapa serial set``): no other writer adds one. It sits on an
+    ``agent_task`` of the global wiki that carries a ``repo:KEY``, one per task, and no two live records
+    share a number. A record that already holds the tag keeps it through any edit."""
+    new = [t for t in clean if t.startswith(SERIAL_PREFIX) and t not in have]
+    if not new:
+        return
+    if not privileged:
+        raise LedgerError("a serial is allocated by the operator's CLI (`shapa serial set T<n>`), not by an "
+                          "agent tool, a hook or a sync")
+    if any(t.startswith(SERIAL_PREFIX) for t in have):
+        raise LedgerError(f"{target} already has a serial")
+    both = set(have) | set(clean)
+    if letter != "T" or not is_global(conn) or "agent_task" not in both:
+        raise LedgerError("a serial goes on an agent_task of the global wiki")
+    if not any(t.startswith(REPO_PREFIX) for t in both):
+        raise LedgerError("a serial names a wiki through the task's repo:KEY tag: tag it first")
+    held = conn.execute("SELECT id FROM tags WHERE tag = ? AND id != ?", (new[0], target or "")).fetchone()
+    if held:
+        raise LedgerError(f"{new[0]} is already on {held[0]}")
 
 
 def is_node_alias(alias) -> bool:
@@ -1454,6 +1516,36 @@ def remove(conn: sqlite3.Connection, ids, *, tombstone: bool = True,
     return n
 
 
+def convert_row(conn: sqlite3.Connection, row_id: str, kind: str, *, source: str | None = None) -> str:
+    """Move one memory, rule or issue row to *kind* under a fresh id and return that id: the text, dates,
+    session, alias, tags and links come along (a stage tag does not: only rules and memories take one),
+    the old id is tombstoned and the new record has its own uid. The text is moved, not newly written, so
+    the personal-data gate is not run again."""
+    kind = kind.upper()
+    if kind not in MRI_KINDS:
+        raise LedgerError(f"row kind must be one of {MRI_KINDS}, got {kind!r}")
+    with write(conn):
+        old = conn.execute("SELECT * FROM mri WHERE id = ?", (row_id,)).fetchone()
+        if old is None:
+            raise LedgerError(f"no row {row_id!r}")
+        if old["kind"] == kind:
+            return old["id"]
+        new_id = _next_id(conn, kind)
+        conn.execute("UPDATE mri SET alias = NULL WHERE id = ?", (row_id,))
+        conn.execute("INSERT INTO mri(id, kind, alias, summary, body, source, session, hash, created, updated) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     (new_id, kind, old["alias"], old["summary"], old["body"],
+                      old["source"] if source is None else source, old["session"], old["hash"],
+                      old["created"], old["updated"]))
+        conn.execute("INSERT OR REPLACE INTO uids(id, uid) VALUES (?, ?)", (new_id, new_uid()))
+        _write_tags(conn, new_id, [t for t in _tags_of(conn, row_id)
+                                   if not t.startswith((STAGE_PREFIX, PROPOSED_PREFIX))], ())
+        conn.execute("UPDATE OR IGNORE links SET src = ? WHERE src = ?", (new_id, row_id))
+        conn.execute("UPDATE OR IGNORE links SET dst = ? WHERE dst = ?", (new_id, row_id))
+        remove(conn, [row_id])
+    return new_id
+
+
 def normalize_label(text) -> str:
     """Case, width and invisible characters folded away, so a lookalike cannot dodge a reserved name."""
     return " ".join(_plain(text or "").split())
@@ -1466,6 +1558,8 @@ def check_row_tags(tags) -> None:
         n = normalize_label(t)
         if n in LEARNING_TAGS or n.startswith(LEARNING_TAG_PREFIXES):
             raise LedgerError(f"the tag {str(t)[:40]!r} is the learning loop's own (`shapa learn` writes it)")
+        if n.startswith(SERIAL_PREFIX):
+            raise LedgerError(f"the tag {str(t)[:40]!r} is a serial: `shapa serial set T<n>` allocates it")
 
 
 #: One rule per object (operator, 2026-11-20): a principle, or a rule written through ``save`` or the

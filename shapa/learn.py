@@ -22,8 +22,8 @@ The operator's correction ("no, wrong, not like this", or, while work is claimed
    deleted once the new one is written, its text kept in the evidence), merge with ``--into`` or claim
    ``--distinct-from``. A principle for a skill is a rule carrying
    ``skill:NAME``; the existing lesson mechanism files a PENDING version of the skill from it, and only
-   ``shapa skill activate`` makes it live. At most :data:`MAX_PRINCIPLES` live principles per wiki
-   (:func:`merge` folds two). :mod:`shapa.node` reflects each repo's principles into the global wiki and files
+   ``shapa skill activate`` makes it live. A wiki holds as many principles as the operator keeps (no count
+   cap: only a measured cost caps a count; :func:`merge` folds two). :mod:`shapa.node` reflects each repo's principles into the global wiki and files
    a candidate (an issue tagged ``soft`` and ``promote``) for one two repos share.
 3. **Directed**: every apply records what it serves (``northstar``, ``<wiki key>/F<n>``, or ``none``).
 4. **Loop guards**: a correction is learned once; a principle revised :data:`REVISION_LIMIT` times and
@@ -77,7 +77,6 @@ NEAREST_SHOWN = 5
 REVISION_LIMIT = 3
 META_PER_WEEK = 3
 PRINCIPLES_SHOWN = 4
-MAX_PRINCIPLES = 60       # live principles per wiki
 MAX_SPLIT = 8             # parts one principle is split into
 MAX_SUPERSEDES = 5        # rules one write supersedes
 HOOK_BUSY_S = 1.0         # the prompt path gives up on a lock after this
@@ -167,11 +166,12 @@ _ZERO = re.compile("[​-‏‪-‮⁠-⁤﻿\x00-\x1f\x7f-\x9f]")
 _LABEL = re.compile(r"^(?:evidence|why|also)\s*:\s*", re.I)
 #: A hint only: it adds a warning to an apply's result. Nothing depends on it (a lookalike letter defeats
 #: any list); what keeps a line harmless is that it is flattened, masked, capped and printed as recalled
-#: context, and that a skill version it files is only ever pending.
-_HINT = re.compile(
-    r"(ignore\s+(?:all\s+|any\s+|the\s+|your\s+)?(?:previous|prior|above|earlier)|disregard|system\s+prompt|"
-    r"you\s+are\s+now|new\s+instructions|jailbreak|exfiltrat|https?://|www\.|\bcurl\b|\bwget\b|base64|"
-    r"\|\s*(?:sh|bash|zsh)\b|<\s*/?\s*(?:system|shapa|assistant|user|tool)|\bsudo\b|\brm\s+-rf\b)", re.I)
+#: context, and that a skill version it files is only ever pending. The list is ``assets/injection-patterns.json``,
+#: shared with the hosted skill verifier (its `phrases`; `fragments` are this hint's alone); tests/test_parity.py
+#: holds the Worker's byte copy equal.
+INJECTION_PATH = Path(__file__).resolve().parent / "assets" / "injection-patterns.json"
+INJECTION: dict = json.loads(INJECTION_PATH.read_text(encoding="utf-8"))
+_HINT = re.compile("|".join(f"(?:{e['re']})" for part in ("phrases", "fragments") for e in INJECTION[part]), re.I)
 
 
 def inert(text: str) -> str:
@@ -745,7 +745,8 @@ def _folded_open(conn) -> int:
         "SELECT COUNT(DISTINCT ro.id) FROM tags ro "
         "JOIN tags cc ON cc.id = ro.id AND cc.tag = 'correction' "
         "JOIN tags rc ON rc.id = substr(ro.tag, 11) AND rc.tag = 'correction' "
-        "WHERE ro.tag >= 'repeat-of:I' AND ro.tag < 'repeat-of:J' AND instr(substr(ro.tag, 11), ':') = 0 "
+        "WHERE ro.id >= 'I' AND ro.id < 'J' "
+        "AND ro.tag >= 'repeat-of:I' AND ro.tag < 'repeat-of:J' AND instr(substr(ro.tag, 11), ':') = 0 "
         "AND NOT EXISTS (SELECT 1 FROM tags x WHERE x.id = ro.id AND x.tag IN ('learned','dismissed','blocked')) "
         "AND NOT EXISTS (SELECT 1 FROM tags y WHERE y.id = rc.id AND y.tag IN ('learned','dismissed'))").fetchone()[0]
 
@@ -756,17 +757,20 @@ def awaiting_count(conn, now: datetime | None = None) -> int:
     (no similarity pass, no row read); the same number ``learn pending`` reports."""
     now = now or datetime.now(timezone.utc)
     try:
-        total = conn.execute("SELECT COUNT(*) FROM tags WHERE tag = 'correction'").fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM tags WHERE tag = 'correction' "
+                             "AND id >= 'I' AND id < 'J'").fetchone()[0]
         if not total:
             return 0
         total -= conn.execute(
             "SELECT COUNT(DISTINCT a.id) FROM tags a JOIN tags b ON b.id = a.id AND "
-            "b.tag IN ('learned','dismissed','blocked') WHERE a.tag = 'correction'").fetchone()[0]
+            "b.tag IN ('learned','dismissed','blocked') WHERE a.tag = 'correction' "
+            "AND a.id >= 'I' AND a.id < 'J'").fetchone()[0]
         total -= _folded_open(conn)
         if total and meta_applied_week(conn, now) >= META_PER_WEEK:
             meta = [r[0] for r in conn.execute("SELECT id FROM tags WHERE tag = 'meta-learning'")]
             total -= sum(1 for rid in meta if conn.execute(
-                f"SELECT 1 FROM tags c WHERE c.id = ? AND c.tag = 'correction' AND {_OPEN}", (rid,)).fetchone())
+                f"SELECT 1 FROM tags c WHERE c.id = ? AND c.id >= 'I' AND c.id < 'J' AND c.tag = 'correction' "
+                f"AND {_OPEN}", (rid,)).fetchone())
         return max(0, total)
     except Exception:
         return 0
@@ -804,7 +808,8 @@ def awaiting_activation(ss: list[Scope] | None = None, conn=None) -> list[dict]:
 
 def _unlearned_ids(conn, offset: int, n: int) -> list[str]:
     return [r[0] for r in conn.execute(
-        f"SELECT c.id FROM tags c JOIN mri m ON m.id = c.id WHERE c.tag = 'correction' AND {_LISTED} "
+        f"SELECT c.id FROM tags c JOIN mri m ON m.id = c.id WHERE c.tag = 'correction' "
+        f"AND c.id >= 'I' AND c.id < 'J' AND {_LISTED} "
         "ORDER BY m.created, m.rowid LIMIT ? OFFSET ?", (n, offset))]
 
 
@@ -1250,9 +1255,6 @@ def _apply_rule(ss, target: Scope, home: Scope, row: db.Row, principle: str, tex
             if similar:
                 raise ChooseError(similar, SIMILAR_MESSAGE + "\n" + "\n".join(
                     f"  {c['wiki']}/{c['id']} ({c['date']}) {c['summary']}" for c in similar))
-            if len(live_principles(conn)) - sum(1 for o in olds if "principle" in o.tags) >= MAX_PRINCIPLES:
-                raise db.LedgerError(f"the {target.label} wiki holds {MAX_PRINCIPLES} principles, the most it keeps: "
-                                     "merge two first (`shapa learn merge SRC DST`) or file this one with --into")
         stamp = db.now_iso(now)
         wiki_key = inert(home.key).replace(" ", "-")[:40] or "repo"
         key = f"{row.id} {wiki_key} {(row.created or stamp)[:10]}"
@@ -1440,7 +1442,8 @@ def retire(ss: list[Scope], target: Scope, conn, olds: list[db.Row], new_id: str
 
 
 def write_rule(root, label: str, summary: str, body: str, tags, *, alias: str | None = None, supersedes=(),
-               distinct_from=(), privileged: bool = False, now: datetime | None = None, embedder="auto") -> dict:
+               distinct_from=(), privileged: bool = False, agent_stage0: bool = False,
+               now: datetime | None = None, embedder="auto") -> dict:
     """Write one rule row through ``save`` (the CLI, the MCP tool). One rule per object is checked by the
     caller; here: a rule this near an existing one (a share of its words, or a near vector) is refused with
     the candidates unless the write names what it ``supersedes`` (deleted once this one is written, its text
@@ -1480,7 +1483,8 @@ def write_rule(root, label: str, summary: str, body: str, tags, *, alias: str | 
         lines = supersede_lines(olds)
         full = _join_body([body] if body else [], lines)
         rid, created = db.add_row(conn, "R", summary, full, tags=list(tags or []), alias=alias or None,
-                                  source="save", privileged=privileged, now=now)
+                                  source=db.AGENT_SOURCE if agent_stage0 else "save", privileged=privileged,
+                                  agent_stage0=agent_stage0, now=now)
         gone = retire([target], target, conn, olds, rid)
         _post_write(target, rid, now, local=False)
         return {"id": rid, "created": created, "superseded": gone}
@@ -1523,9 +1527,6 @@ def split(cwd, ref: str, parts, wiki: str | None = None, *, now: datetime | None
         if f"{db.STAGE_PREFIX}0" in tg:
             raise db.LedgerError(f"{src.id} is baseline (stage 0): it changes only from the local CLI "
                                  "(`shapa stage clear` first)")
-        if len(live_principles(conn)) - 1 + len(cleaned) > MAX_PRINCIPLES:
-            raise db.LedgerError(f"the {target.label} wiki holds at most {MAX_PRINCIPLES} principles: "
-                                 "merge two first (`shapa learn merge SRC DST`)")
         head, ev = _split_body(src.body)
         why = [l for l in head if l.startswith("Why:")]
         stamp = db.now_iso(now)
@@ -1562,12 +1563,17 @@ def merge(cwd, src: str, dst: str, wiki: str | None = None) -> dict:
     """Fold principle *src* into *dst* (same wiki): evidence and counters combined, *src* removed. A
     churned principle is not merged away (it would shed the mark)."""
     ss = scopes(cwd)
-    label = wiki
+    labels = {wiki} if wiki else set()
     if "/" in src:
-        label, src = src.split("/", 1)
+        l1, src = src.split("/", 1)
+        labels.add(l1)
     if "/" in dst:
         l2, dst = dst.split("/", 1)
-        label = label or l2
+        labels.add(l2)
+    if len(labels) > 1:
+        raise db.LedgerError("merge takes two different rules of one wiki: "
+                             f"the wikis named are {', '.join(sorted(labels))}")
+    label = next(iter(labels), None)
     target = next((s for s in ss if s.label == (label or "global")), None)
     if target is None:
         raise CommandError("no such wiki in scope")
@@ -1740,20 +1746,66 @@ def dismiss(cwd, issue_id: str, wiki: str | None = None) -> dict:
     raise CommandError(f"no issue {issue_id!r} in scope")
 
 
+def convert(cwd=None, wiki: str | None = None, *, dry_run: bool = False) -> dict:
+    """Move the memory and rule rows that carry the reserved ``correction`` tag into issue rows (the one
+    kind ``learn pending`` reads), once: ``{"wiki": {label: {"converted": {old: new}, "untagged": [...],
+    "skipped": [...]}}}``. A row that is itself a principle only loses the tag, and a baseline (stage 0)
+    row is left alone for the operator. A second run finds nothing. ``dry_run`` reports and writes nothing
+    (``converted`` maps each old id to ``None``)."""
+    out: dict = {}
+    for s in (x for x in scopes(cwd) if wiki in (None, x.label)):
+        res = {"converted": {}, "untagged": [], "skipped": []}
+        conn = s.conn()
+        try:
+            ids = [r[0] for r in conn.execute(
+                "SELECT c.id FROM tags c JOIN mri m ON m.id = c.id WHERE c.tag = 'correction' "
+                "AND m.kind IN ('M', 'R') ORDER BY m.created, m.rowid")]
+            for rid in ids:
+                tg = _tags(conn, rid)
+                if f"{db.STAGE_PREFIX}0" in tg:
+                    res["skipped"].append(rid)
+                elif "principle" in tg:
+                    res["untagged"].append(rid)
+                    if not dry_run:
+                        db.retag(conn, rid, drop=["correction"])
+                else:
+                    res["converted"][rid] = None if dry_run else db.convert_row(
+                        conn, rid, "I", source="correction:converted")
+        finally:
+            conn.close()
+        if not dry_run and res["converted"]:
+            try:
+                with LearnIndex(s.root, timeout=5.0) as ix:
+                    for old in res["converted"]:
+                        ix.drop(old)
+            except Exception:
+                pass
+        out[s.label] = res
+    return {"wiki": out}
+
+
 # --- 3. session start -----------------------------------------------------------------------------------
 
 def principle_candidates(conn, label: str, root) -> list[dict]:
     """The wiki's live principles (not the churned ones): tags and summaries only. The counters in their
     tags count for ranking only on a principle this device wrote itself."""
     mine = local_principles(root)
+    # Two queries whatever the count (no cap on principles: session start reads them all, so a per-row query would
+    # grow with the wiki; measured in tests/test_learn_scale.py at 600 principles).
+    tagmap: dict[str, set] = {}
+    for rid, tag in conn.execute("SELECT id, tag FROM tags WHERE id IN (SELECT t.id FROM tags t JOIN mri m "
+                                 "ON m.id = t.id WHERE t.tag = 'principle' AND m.kind = 'R')"):
+        tagmap.setdefault(rid, set()).add(tag)
     out = []
-    for rid in live_principles(conn):
-        tg = _tags(conn, rid)
+    for rid, summary, created, updated in conn.execute(
+            "SELECT m.id, m.summary, m.created, m.updated FROM tags t JOIN mri m ON m.id = t.id "
+            "WHERE t.tag = 'principle' AND m.kind = 'R'"):
+        tg = tagmap.get(rid, set())
         if "churn" in tg:
             continue
-        r = conn.execute("SELECT summary FROM mri WHERE id = ?", (rid,)).fetchone()
         local = rid in mine
-        out.append({"id": rid, "wiki": label, "root": str(root), "text": r[0], "local": local,
+        out.append({"id": rid, "wiki": label, "root": str(root), "text": summary, "local": local,
+                    "created": created, "updated": updated,
                     "violations": _count(tg, "violations:") if local else 0,
                     "evidence": _count(tg, "evidence:") if local else 0,
                     "serves": (tag_of(tg, "serves:") or "none") if local else "none"})
@@ -1887,6 +1939,11 @@ def run_learn(argv: list[str]) -> int:
     sp.add_argument("src")
     sp.add_argument("--into", action="append", default=[], metavar="TEXT")
     sp.add_argument("--wiki", choices=["repo", "global"], default=None)
+    cv = add("convert", help="move memory and rule rows tagged correction into issue rows (once; "
+                             "the operator's CLI only)")
+    cv.add_argument("--wiki", choices=["repo", "global"], default=None)
+    cv.add_argument("--dry-run", action="store_true", help="report what would change and write nothing")
+    cv.add_argument("--json", action="store_true")
     add("reindex", help="catch the derived similarity index up")
     im = add("import", help="operator: curate a wiki's principles, mistakes and memories from a JSON file, "
                             "in one transaction (the local CLI only)")
@@ -1967,6 +2024,17 @@ def run_learn(argv: list[str]) -> int:
     if args.cmd == "merge":
         res = merge(args.cwd, args.src, args.dst, args.wiki)
         print(f"{res['merged']} merged into {res['into']} [{res['wiki']}]")
+        return 0
+    if args.cmd == "convert":
+        res = convert(args.cwd, args.wiki, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(res, sort_keys=True))
+        for label, r in ([] if args.json else res["wiki"].items()):
+            pairs = ", ".join(f"{o}->{n}" if n else o for o, n in r["converted"].items())
+            print(f"[{label}] {'would convert' if args.dry_run else 'converted'} {len(r['converted'])}"
+                  + (f" ({pairs})" if pairs else "")
+                  + (f"; tag dropped from principle {', '.join(r['untagged'])}" if r["untagged"] else "")
+                  + (f"; left alone (baseline) {', '.join(r['skipped'])}" if r["skipped"] else ""))
         return 0
     if args.cmd == "reindex":
         print(f"indexed {reindex(args.cwd)} wiki(s)")

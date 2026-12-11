@@ -130,6 +130,30 @@ class TestLifecycle(LedgerCase):
         self.conn = db.connect(self.wiki)
         self.assertIsNone(db.get_item(self.conn, j1).parent)
 
+    def test_edit_scope_global_edits_a_global_task_and_never_the_repo_item_of_the_same_id(self):
+        from unittest import mock
+        from shapa import tasks
+        glob = self.tmp / "global-wiki"
+        glob.mkdir()
+        (glob / "AGENTS.md").write_text("# marker\n", encoding="utf-8")
+        gconn = db.connect(glob, create=True)
+        tid, _ = tasks.add_task(gconn, "old title", "human", "old body", standalone_only=True, privileged=True)
+        gconn.close()
+        repo_item = db.add_item(self.conn, "T", "repo task " + tid)
+        self.conn.close()
+        (self.wiki / "AGENTS.md").write_text("# marker\n", encoding="utf-8")
+        argv = ["--cwd", str(self.tmp), "edit", tid, "--title", "new title", "--body", "new body", "--scope", "global"]
+        with mock.patch.dict("os.environ", {"SHAPA_MEMORY": str(glob)}), redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit) as ctx:
+            ledger.run(ledger.ledger_main, argv)
+        self.assertEqual(ctx.exception.code, 0)
+        gconn = db.connect(glob)
+        item = db.get_item(gconn, tid)
+        gconn.close()
+        self.assertEqual((item.title, item.body), ("new title", "new body"))
+        self.conn = db.connect(self.wiki)
+        self.assertEqual(db.get_item(self.conn, repo_item).title, "repo task " + tid)
+
     def test_alias_finds_a_migrated_item(self):
         f1 = db.add_item(self.conn, "F", "plan")
         db.add_item(self.conn, "J", "old item", parent=f1, alias="LH10b")

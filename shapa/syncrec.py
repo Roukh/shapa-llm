@@ -44,6 +44,14 @@ def is_note_id(note_id) -> bool:
             and note_id.rsplit("/", 1)[-1].lower() not in NOTE_RESERVED)
 
 
+def note_tags(note_id, tags) -> list[str]:
+    """The tags a note keeps locally: the server's, minus the access marker ``stage:0`` on a note under ``research/``
+    (research is never shared with a baseline device, so nothing local carries or pushes the marker for it)."""
+    if db.is_research_note(note_id):
+        return [t for t in tags if t != "stage:0"]
+    return list(tags)
+
+
 def id_matches_kind(rec_id, kind) -> bool:
     if kind == "N":
         return is_note_id(rec_id)
@@ -305,13 +313,15 @@ def validate_record(raw) -> dict | None:
                          _tags(raw.get("tags")), _links(raw.get("links")))
     if data is None or tags is None or links is None:
         return None
+    if kind == "N":
+        tags = note_tags(rec_id, tags)  # a research note a server still marks is taken in without the marker
     if not _pii_clean(raw, rec_id, kind, tags):
         return None
     try:
         # A stage is one digit on a rule, a memory or a skill version, never two, never on a task
         # or a plain document: a record that breaks it is refused here, so a server cannot put
         # an ill-formed stage (or a second one beside the baseline's) into the local database.
-        db.check_stage_tags(tags, kind)
+        db.check_stage_tags(tags, kind, rec_id)
         db.check_tag_spelling(tags)
     except db.LedgerError:
         return None

@@ -35,7 +35,7 @@ const DeviceCreate = z.object({
   name: z.string().min(1).max(64),
   scopes: z.array(z.enum(SCOPES)).min(1).max(3),
   wikis: z.array(z.string().regex(WIKI_KEY_RE)).max(100).nullable().default(null),
-  reach: z.enum(["full", "baseline"]).default("full").describe("baseline: reads stage 0 and writes notes, tasks, ideas, decisions and files (for an agent outside the operator's machine); an OAuth grant is always baseline."),
+  reach: z.enum(["full", "baseline"]).default("full").describe("baseline (an agent device): reads stage 0 and writes rules (stage 0 included), notes, tasks, ideas, decisions and files, edits issues and skills, deletes with a survivor (for an agent outside the operator's machine); an OAuth grant is always baseline."),
 }).openapi("DeviceCreate");
 
 /** The public card at `GET /`: what this is and how to connect, nothing stored, no token. */

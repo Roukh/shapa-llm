@@ -1,7 +1,7 @@
 // Durable Object SQLite schema. One object (name "main") is the single writer, so a global
 // `rev` counter plus per-wiki id counters need no merge engine. Additive migrations only.
 
-import { rebuildRelations, quarantineLegacyStage } from "./relations.js";
+import { dropResearchMarkers, rebuildRelations, quarantineLegacyStage } from "./relations.js";
 
 export const SCHEMA_VERSION = 1;
 /** Meta key: set once the relation index (record_tags, record_links, tag_counts) and the reach column are built. */
@@ -12,6 +12,8 @@ export const NOTE_ACCESS_KEY = "note_access_v1";
 export const SKILL_ACCESS_KEY = "skill_access_v1";
 /** Meta key: set once `base_vis` and the relation index were rebuilt for the global wiki's live issues (a baseline device reads them). */
 export const ISSUE_ACCESS_KEY = "issue_access_v1";
+/** Meta key: set once the access marker `stage:0` was taken off every stored note under `research/` (research is never a baseline device's). */
+export const RESEARCH_MARKER_KEY = "research_marker_v1";
 
 const DDL: string[] = [
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
@@ -35,6 +37,8 @@ const DDL: string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS records_uid ON records (wiki, uid) WHERE uid != ''`,
   `CREATE UNIQUE INDEX IF NOT EXISTS records_alias ON records (wiki, alias) WHERE alias != '' AND deleted = 0`,
   `CREATE INDEX IF NOT EXISTS records_alias_any ON records (alias) WHERE alias != ''`,
+  // An agent device's deletes in the last hour (its hourly cap counts tombstones by device).
+  `CREATE INDEX IF NOT EXISTS records_tombs ON records (device, updated) WHERE deleted = 1`,
   // `get` by id across wikis: without it the lookup scans every record.
   `CREATE INDEX IF NOT EXISTS records_id_any ON records (id)`,
   // Full-text index over live records only; rowid = records.seq. Columns: title/summary, body, tags, ids.
@@ -99,6 +103,7 @@ export function backfillOnce(sql: SqlStorage): void {
     sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES (?, '1')`, NOTE_ACCESS_KEY);
     sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES (?, '1')`, SKILL_ACCESS_KEY);
     sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES (?, '1')`, ISSUE_ACCESS_KEY);
+    researchOnce(sql, has);
     return;
   }
   // A store built before the notes' access marker, before every active skill was readable by a baseline device, or
@@ -110,4 +115,12 @@ export function backfillOnce(sql: SqlStorage): void {
     sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES (?, '1')`, SKILL_ACCESS_KEY);
     sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES (?, '1')`, ISSUE_ACCESS_KEY);
   }
+  researchOnce(sql, has);
+}
+
+/** Take the access marker off the research notes already stored, once (and again only if the flag is removed: it finds nothing). */
+function researchOnce(sql: SqlStorage, has: (key: string) => boolean): void {
+  if (has(RESEARCH_MARKER_KEY)) return;
+  dropResearchMarkers(sql);
+  sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES (?, '1')`, RESEARCH_MARKER_KEY);
 }

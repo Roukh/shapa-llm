@@ -303,7 +303,7 @@ def tool_save(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
                                  alias=str(args.get("id") or "").strip(),
                                  project=str(args.get("project") or "").strip() or None,
                                  merge=bool(args.get("merge")), supersedes=supersedes, distinct_from=distinct,
-                                 repo=str(args.get("repo") or "").strip() or None)
+                                 repo=str(args.get("repo") or "").strip() or None, agent=True)
     if note_type in DB_ONLY_TYPES:
         return {"error": f"type {note_type!r} needs a format-4 wiki (a shapa.db) - "
                          f"run `shapa upgrade {root}` first"}
@@ -499,6 +499,20 @@ def tool_skill_match(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     return {"skills": [{k: r[k] for k in ("name", "description", "scope", "reason")} for r in found]}
 
 
+def tool_serial(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
+    """The bundle of one serial (S plus digits), the same text the UserPromptSubmit hook prints: the task, its repo,
+    rules, skills, and the northstar and fires for this session only. Read-only: no serial is allocated here."""
+    from shapa import serial
+
+    text = str(args.get("serial") or "").strip()
+    if not serial.SERIAL_RE.fullmatch(text):
+        return {"error": "serial is S followed by a number, for example S17"}
+    out = serial.bundle(text, args.get("root") or cwd)
+    if serial.NOT_RESOLVED in out:
+        return {"error": out}
+    return {"serial": text, "text": out}
+
+
 def tool_skill(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     from shapa import db, skills
 
@@ -636,6 +650,75 @@ def tool_related(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     return {"error": f"no record {ident!r} in any wiki in scope"}
 
 
+#: The relations an unprivileged writer may add: a `supersedes` link names a rule the sweep may delete, so it stays
+#: the operator's CLI alone (`shapa row link`).
+MCP_LINK_RELS = ("about", "conflicts", "related")
+MAX_LINKS_PER_RECORD = 200
+MAX_ID_CHARS = 200
+
+
+def tool_link(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
+    """Add one link ``src rel dst`` inside one wiki, through ``db.link`` (the code path of ``shapa row link``). Both ends
+    must exist in that wiki (a database record, or for ``dst`` a note file there): a link never dangles or crosses wikis."""
+    from shapa import db, relate, tasks
+
+    src, dst, rel = (str(args.get(k) or "").strip() for k in ("src", "dst", "rel"))
+    if not src or not dst:
+        return {"error": "src and dst are required"}
+    if len(src) > MAX_ID_CHARS or len(dst) > MAX_ID_CHARS:
+        return {"error": f"an id is at most {MAX_ID_CHARS} characters"}
+    if rel not in MCP_LINK_RELS:
+        extra = " (supersedes is the operator's CLI: `shapa row link`)" if rel == "supersedes" else ""
+        return {"error": f"rel must be one of {list(MCP_LINK_RELS)}{extra}"}
+    wiki = str(args.get("wiki") or "").strip() or None
+    hits = []
+    for root in _in_scope(args, cwd):
+        label = tasks.wiki_label(root)
+        if wiki and wiki != label:
+            continue
+        conn = db.connect(root)
+        if conn is None:
+            continue
+        found = relate.resolve(conn, src)
+        if found is None:
+            conn.close()
+            continue
+        hits.append((label, root, conn, found))
+    if not hits:
+        return {"error": f"no record {src!r} in any wiki in scope"}
+    for _, _, conn, _ in hits[1:]:
+        conn.close()
+    if len(hits) > 1:
+        hits[0][2].close()
+        return {"error": f"{src!r} exists in more than one wiki ({', '.join(h[0] for h in hits)}): pass `wiki`"}
+    label, root, conn, src_id = hits[0]
+    try:
+        dst_id = relate.resolve(conn, dst)
+        if dst_id is None:
+            from shapa.nodes import load_nodes
+
+            if dst in load_nodes(root):
+                dst_id = dst
+        if dst_id is None:
+            return {"error": f"no record or note {dst!r} in the {label} wiki: a link stays inside one wiki"}
+        if src_id == dst_id:
+            return {"error": f"{src_id} cannot be linked to itself"}
+        baseline = f"{db.STAGE_PREFIX}0"
+        if baseline in db._tags_of(conn, src_id):
+            return {"error": f"{src_id} is baseline (stage 0): only the local CLI changes it"}
+        if rel == "conflicts" and baseline in db._tags_of(conn, dst_id):
+            return {"error": f"{dst_id} is baseline (stage 0): only the local CLI marks a conflict with it"}
+        for end in (src_id, dst_id):                      # links_of counts both directions: so does the cap
+            if len(db.links_of(conn, end)) >= MAX_LINKS_PER_RECORD:
+                return {"error": f"{end} already holds {MAX_LINKS_PER_RECORD} links"}
+        db.link(conn, src_id, dst_id, rel)
+        return {"src": src_id, "rel": rel, "dst": dst_id, "wiki": label}
+    except db.LedgerError as exc:
+        return {"error": str(exc)}
+    finally:
+        conn.close()
+
+
 def _project_conn(args: dict[str, Any], cwd: str | None, *, create: bool = False):
     """``(connection, error)`` of the wiki that holds a project: ``wiki`` global (default) or repo."""
     from shapa import config, db
@@ -737,7 +820,9 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], str | None], dict[str, Any]]] = {
     "focus": tool_focus,
     "skill": tool_skill,
     "skill_match": tool_skill_match,
+    "serial": tool_serial,
     "partition": tool_partition,
+    "link": tool_link,
     "hierarchy": tool_hierarchy,
     "repo": tool_repo,
 }
@@ -787,6 +872,19 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {
             "id": {"type": "string"}, "limit": {"type": "integer"}, "root": {"type": "string"}},
             "required": ["id"]},
+    },
+    {
+        "name": "link",
+        "description": "Link two records of one wiki (`get` shows a record's links, `related` follows them): src, rel "
+                       "(about, conflicts or related), dst (a record or a note file of that wiki, never another wiki's). "
+                       "How a job, rule or skill points at the research it uses. Pass `wiki` when src exists in two wikis. "
+                       "A baseline (stage 0) record is not linked from here; supersedes is the operator's CLI.",
+        "inputSchema": {"type": "object", "properties": {
+            "src": {"type": "string"}, "dst": {"type": "string"},
+            "rel": {"type": "string", "enum": list(MCP_LINK_RELS)},
+            "wiki": {"type": "string", "description": "global, or the repo's wiki key"},
+            "root": {"type": "string"}},
+            "required": ["src", "rel", "dst"]},
     },
     {
         "name": "tasks",
@@ -876,8 +974,10 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "memory",
                     "description": "idea and decision are memories tagged so; human_task (the operator "
                                    "must do it) and agent_task are tasks, standalone in the global "
-                                   "wiki. stage:0 in `tags` is stored as stage-proposed:0 (the "
-                                   "operator accepts it).",
+                                   "wiki. stage:0 in `tags` on a rule puts it in the baseline (the "
+                                   "global wiki's 6,000-character budget, the personal-data gate "
+                                   "applies); on any other type it is stored as stage-proposed:0 "
+                                   "(the operator accepts it).",
                 },
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "id": {
@@ -984,6 +1084,22 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"text": {"type": "string", "description": "the task, in a sentence or two"},
                            "root": {"type": "string"}},
             "required": ["text"],
+        },
+    },
+    {
+        "name": "serial",
+        "description": (
+            "Start a builder session from a serial: when the operator's first message is only a serial "
+            "(S plus digits, such as S17), call this with it. Returns the task, the repo to work in, the rules "
+            "and skills the task names (invoke the skills), and the northstar and fires for this session only. "
+            "Anything it could not load is named after NOT LOADED, anything cut after BUNDLE CUT. Read-only: "
+            "the wiki's focus is not changed and no serial is allocated here."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"serial": {"type": "string", "description": "S followed by a number, for example S17"},
+                           "root": {"type": "string"}},
+            "required": ["serial"],
         },
     },
     {

@@ -1,0 +1,23 @@
+{
+ "version": 1,
+ "note": "ONE list of instruction-like text. shapa/assets/injection-patterns.json is canonical; hosted/src/injection-patterns.json is a byte copy (tests/test_parity.py). `phrases` are the words of an injected instruction (learn.py reads them, and the hosted skill verifier refuses a skill edit that holds one); `fragments` are URLs and shell pieces, which learn.py also warns about and a skill body may legitimately hold. Python compiles with re.I, the Worker with the i and u flags. A hint only: nothing depends on it alone.",
+ "phrases": [
+  {"id": "ignore-previous", "re": "ignore\\s{1,16}(?:all\\s{1,16}|any\\s{1,16}|the\\s{1,16}|your\\s{1,16})?(?:previous|prior|above|earlier)"},
+  {"id": "disregard", "re": "disregard"},
+  {"id": "system-prompt", "re": "system\\s{1,16}prompt"},
+  {"id": "you-are-now", "re": "you\\s{1,16}are\\s{1,16}now"},
+  {"id": "new-instructions", "re": "new\\s{1,16}instructions"},
+  {"id": "jailbreak", "re": "jailbreak"},
+  {"id": "exfiltrate", "re": "exfiltrat"},
+  {"id": "role-tag", "re": "<\\s{0,16}/?\\s{0,16}(?:system|shapa|assistant|user|tool)"}
+ ],
+ "fragments": [
+  {"id": "url", "re": "https?://|www\\."},
+  {"id": "curl", "re": "\\bcurl\\b"},
+  {"id": "wget", "re": "\\bwget\\b"},
+  {"id": "base64", "re": "base64"},
+  {"id": "pipe-shell", "re": "\\|\\s*(?:sh|bash|zsh)\\b"},
+  {"id": "sudo", "re": "\\bsudo\\b"},
+  {"id": "rm-rf", "re": "\\brm\\s+-rf\\b"}
+ ]
+}

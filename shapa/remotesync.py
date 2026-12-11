@@ -128,11 +128,33 @@ def run_sync(client: Client, rdir: Path, roots: list[Path], *, key: str | None =
 
 
 def summary_line(results: list[sync.SyncResult]) -> str:
-    sent = sum(r.sent_put + r.sent_del for r in results if r.status == "ok")
-    got = sum(r.applied for r in results if r.status == "ok")
-    if not (sent or got):
-        return ""
-    return f"shapa remote: synced {len(results)} wiki(s) - sent {sent}, received {got}"
+    """One line for what a run moved or failed to move, "" only when it moved nothing and nothing was held back: a
+    wiki with no key, one with no database, one a concurrent sync holds, a record the server refused, one that was
+    invalid or over the size limit, and note files left out off the default branch are each named."""
+    ok = [r for r in results if r.status == "ok"]
+    sent = sum(r.sent_put + r.sent_del for r in ok)
+    got = sum(r.applied for r in ok)
+    refused = sum(len(r.refused) for r in ok)
+    parts = []
+    if sent or got or refused:
+        parts.append(f"synced {len(results)} wiki(s) - sent {sent}, received {got}"
+                     + (f", the server refused {refused}" if refused else ""))
+    failed = [r for r in results if r.status == "error"]
+    if failed:
+        parts.append(f"sync failed for {failed[0].key}: {failed[0].message or 'error'}"
+                     + (f" (+{len(failed) - 1} more)" if len(failed) > 1 else ""))
+    held = sum(r.invalid + len(r.oversized) for r in ok)
+    if held:
+        parts.append(f"{held} record(s) not synced (invalid or over the size limit)")
+    if any(r.notes_skipped for r in ok):
+        parts.append("note files not synced (checkout is off its default branch)")
+    for status, text in (("needs-key", "has no wiki key (no git origin): run `shapa remote sync --key KEY`"),
+                         ("skipped", "was skipped (no database: run `shapa upgrade`)"),
+                         ("busy", "is busy (another sync holds it)")):
+        named = [r for r in results if r.status == status]
+        if named:
+            parts.append(f"{named[0].key} {text}" + (f" (+{len(named) - 1} more)" if len(named) > 1 else ""))
+    return "shapa remote: " + "; ".join(parts) if parts else ""
 
 
 def _hook_cwd(raw: str) -> str | None:
@@ -144,13 +166,25 @@ def _hook_cwd(raw: str) -> str | None:
     return cwd if isinstance(cwd, str) and cwd else None
 
 
+def _logged_in_but_unreadable(rdir: Path) -> bool:
+    """A login exists (``remote.json``) but its credentials do not load: the token is unreadable (a sandbox that hides it),
+    missing or damaged. A device that never logged in has no ``remote.json`` and stays silent."""
+    return (rdir / syncstate.CONFIG_NAME).exists()
+
+
 def run_hook(args, creds, *, transport=None, stdin=None) -> int:
-    """The hook form. Always returns 0; prints at most one line."""
+    """The hook form. Always returns 0; prints at most one line, and keeps it in ``last-hook.json`` for the session
+    start and ``shapa remote status``: what the run sent and received, or why it did not run or did not finish. A run
+    that moved nothing and failed at nothing is silent."""
     try:
         raw = (stdin if stdin is not None else sys.stdin).read()
     except Exception:
         raw = ""
+    rdir = syncstate.remote_dir()
     if creds is None:
+        if _logged_in_but_unreadable(rdir):
+            _report("shapa remote: sync skipped - the stored login cannot be read (token missing, unreadable or "
+                    "hidden from this process); run `shapa remote status`", rdir)
         return 0
     deadline = time.monotonic() + HOOK_BUDGET
     box: dict[str, str] = {}
@@ -159,20 +193,29 @@ def run_hook(args, creds, *, transport=None, stdin=None) -> int:
         try:
             client = Client(creds.url, creds.token, transport=transport, deadline=deadline)
             cwd = _hook_cwd(raw) or args.cwd
-            results = run_sync(client, syncstate.remote_dir(), wikis_in_scope(cwd, args.all),
+            results = run_sync(client, rdir, wikis_in_scope(cwd, args.all),
                                key=args.key, if_changed=args.if_changed,
                                wait=max(0.0, deadline - time.monotonic()))
             box["line"] = summary_line(results)
-        except Exception:
-            pass
+        except Exception as exc:
+            box["line"] = f"shapa remote: sync failed - {clean_text(exc, 120) or type(exc).__name__}"
 
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
     worker.join(HOOK_BUDGET)
-    line = box.get("line", "")
-    if line:
-        try:
-            print(clean_text(line, 200))
-        except Exception:
-            pass
+    if worker.is_alive() and "line" not in box:
+        box["line"] = (f"shapa remote: sync did not finish in {HOOK_BUDGET:g} s (server slow or unreachable); "
+                       "run `shapa remote sync` to see why")
+    _report(box.get("line", ""), rdir)
     return 0
+
+
+def _report(line: str, rdir: Path) -> None:
+    """Print the one line (never more) and keep it for the session start. Nothing here may raise."""
+    try:
+        line = clean_text(line, 200)
+        syncstate.write_hook_record(line, rdir)
+        if line:
+            print(line)
+    except Exception:
+        pass
