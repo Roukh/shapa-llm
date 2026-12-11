@@ -16,7 +16,7 @@ import type { ReqMeta } from "./meta.js";
 import { TOTP_DAILY_FAIL_CAP, TOTP_LOCK_STEPS_MS, TOTP_SEED_FAIL_LIMIT, TOTP_STRIKE_DECAY_MS, base32, cleanCode, matchStep, newSeed, openSeed, sealSeed, totpKeyConfigured } from "./totp.js";
 import { DAY_MS, LAPSED_MESSAGE, PLACE_MESSAGE, PURGE_AFTER_DAYS, REFRESH_MAX_AGE_S, reverifyDays } from "./verify.js";
 import * as focus from "./focus.js";
-import { composeInstructions } from "./instructions.js";
+import { composeInstructions, type ReloadTrigger } from "./instructions.js";
 import * as skills from "./skills.js";
 import type { SkillMatch } from "./skillmatch.js";
 import * as ledger from "./ledger.js";
@@ -62,6 +62,8 @@ type Gate = { ok: true; d: Device } | { ok: false; code: ErrorCode; message: str
 
 /** A device as listed to the owner: the row plus when its verification runs out. */
 export type DeviceListing = Device & { verify_expires: string | null };
+
+const RELOAD_LOG_PER_MINUTE = 30;
 
 export class ShapaStore extends DurableObject<Env> {
   /** The unfiltered store. Operations never read it directly: they take the view of the device they serve (`act`). */
@@ -472,8 +474,16 @@ export class ShapaStore extends DurableObject<Env> {
 
   // --- read -----------------------------------------------------------------------------------
 
-  instructions(cred: Cred, opts: { wiki?: string; budget: number; full?: boolean; stage?: number }): Out<{ text: string }> {
-    return this.act(cred, (repo, d) => composeInstructions(repo, d, opts));
+  instructions(cred: Cred, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string }): Out<{ text: string }> {
+    return this.act(cred, (repo, d) => {
+      const out = composeInstructions(repo, d, opts);
+      // Each reload is logged for the owner (`shapa remote events`): which device, why, and every rule it loaded with its revision.
+      // A device that reloads in a loop logs the first RELOAD_LOG_PER_MINUTE lines of each minute, so it cannot fill the log.
+      if (opts.reload && this.events.countRecent(d.id, "reload", 60_000) < RELOAD_LOG_PER_MINUTE) {
+        this.events.add("reload", d.id, cred.meta ?? NO_META, `${d.name} ${opts.reload} wiki ${opts.wiki ?? "-"} ${out.loaded.length} rules: ${out.loaded.join(" ")}`);
+      }
+      return { text: out.text };
+    });
   }
 
   // --- focus and skills -----------------------------------------------------------------------

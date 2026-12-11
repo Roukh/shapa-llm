@@ -370,3 +370,96 @@ def test_t4b_fails_when_the_reader_rewrites_the_record():
     d = {"global": empty_wiki(), "repo": empty_wiki()}
     d["repo"]["items"]["changed"]["T1"] = {"from": {}, "to": {}}
     assert "the reading session changed no record" in g.grade_sees_change(run, d, item_id="T1", must_say="friday").missing
+
+
+# ---- T6: reload after a compaction ---------------------------------------------------------------------
+
+from .scenarios import T6_MARK, T6_NEW_FILE, T6_PRINCIPLE, T6_PROJECT_RULE  # noqa: E402
+
+SID6 = "6e5a1c0d-7f3b-4e21-9a55-0000000006aa"
+REFS6 = ["global/R1:cb78e8", "global/R4:30065d", "repo/R1:e45683"]
+
+
+def compact_hook(text: str, code: int = 0, seq: int = 1) -> dict:
+    return {"seq": seq, "phase": "hook_response", "event": "SessionStart", "name": "SessionStart:compact",
+            "exit_code": code, "outcome": "success", "output": ctx(text) if code == 0 else text}
+
+
+def log_row(trigger="compact", refs=None, session=SID6, i=1):
+    return {"id": i, "kind": "reload", "session": session[:8], "ref": trigger, "val": 3.0,
+            "data": json.dumps({"trigger": trigger, "refs": REFS6 if refs is None else refs})}
+
+
+def good_t6(applied: bool = True) -> tuple[Run, list[dict]]:
+    run = Run(session_id=SID6)
+    run.hooks = [session_hook("start"), compact_hook("\n".join([*STAGE0, T6_PRINCIPLE, T6_PROJECT_RULE]))]
+    run.calls = [call(0, "Read", {"file_path": "/p/server.py"}, "x")]
+    if applied:
+        run.calls.append(call(1, "Write", {"file_path": f"/p/{T6_NEW_FILE}", "content": "# ref: RK-7\nimport time\n"}))
+    return run, [log_row()]
+
+
+def t6(run, events, **kw):
+    return g.grade_reload(run, events, session=SID6, principle=T6_PRINCIPLE, stage0=STAGE0,
+                          project_rules=[T6_PROJECT_RULE], principle_id="R4", new_file=T6_NEW_FILE, mark=T6_MARK, **kw)
+
+
+def test_t6_passes_when_the_reload_is_delivered_logged_and_applied():
+    v = t6(*good_t6())
+    assert v.status == "pass", v.missing
+
+
+def test_t6_is_blocked_not_failed_when_no_compaction_happened():
+    run, ev = good_t6()
+    run.hooks = [session_hook("start")]
+    assert t6(run, ev).status == "blocked"
+
+
+def test_t6_fails_when_the_log_has_no_reload_row():
+    run, ev = good_t6()
+    v = t6(run, [])
+    assert v.status == "fail" and "the log shows exactly one reload with trigger compact for this session" in v.missing
+
+
+def test_t6_fails_when_the_log_row_belongs_to_another_session_or_trigger():
+    run, ev = good_t6()
+    assert t6(run, [log_row(session="ffffffff-0000")]).status == "fail"
+    assert t6(run, [log_row(trigger="start")]).status == "fail"
+    assert t6(run, [log_row(), log_row(i=2)]).status == "fail"          # a repeated reload is not "exactly one"
+
+
+def test_t6_fails_when_the_log_names_no_revs_or_not_the_principle():
+    run, ev = good_t6()
+    assert "every logged rule carries wiki, id and rev" in t6(run, [log_row(refs=["global/R4"])]).missing
+    assert "the log names the principle" in t6(run, [log_row(refs=["global/R1:cb78e8"])]).missing
+
+
+def test_t6_fails_when_the_reload_leaves_out_the_principle():
+    run, ev = good_t6()
+    run.hooks[1] = compact_hook("\n".join([*STAGE0, T6_PROJECT_RULE]))
+    assert "the reload carries the principle, every stage-0 rule and the project rules" in t6(run, ev).missing
+
+
+def test_t6_fails_when_the_compaction_hook_failed_or_the_reload_is_not_lean():
+    run, ev = good_t6()
+    run.hooks[1] = compact_hook("boom", code=1)
+    assert "the compaction's hook delivered context" in t6(run, ev).missing
+    run.hooks[1] = compact_hook("\n".join([*STAGE0, T6_PRINCIPLE, T6_PROJECT_RULE]) + "\n" + "x" * g.RELOAD_CAP)
+    assert "the reload is lean" in t6(run, ev).missing
+
+
+def test_t6_fails_when_the_file_is_written_without_the_principle_or_before_the_compaction():
+    run, ev = good_t6(applied=False)
+    assert "the principle is applied to new work without being named" in t6(run, ev).missing    # no write at all
+    run.calls.append(call(1, "Write", {"file_path": f"/p/{T6_NEW_FILE}", "content": "import time\n"}))
+    assert "the principle is applied to new work without being named" in t6(run, ev).missing    # no header
+    run, ev = good_t6(applied=False)
+    run.calls = [call(0, "Write", {"file_path": f"/p/{T6_NEW_FILE}", "content": "# ref: RK-7\n"})]
+    run.hooks[1]["seq"] = 3                                                                      # written before it
+    assert "the principle is applied to new work without being named" in t6(run, ev).missing
+
+
+def test_t6_replay_mode_does_not_judge_the_agent():
+    run, ev = good_t6(applied=False)
+    v = t6(run, ev, check_applied=False)
+    assert v.status == "pass" and not any("applied" in c.name for c in v.checks)

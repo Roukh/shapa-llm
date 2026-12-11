@@ -67,6 +67,7 @@ export function card(origin: string): string {
     `MCP (OAuth):  ${origin}/mcp`,
     "",
     "On connect, call session_start and follow what it returns over your own defaults.",
+    "At every new task and after any compaction of your context, call session_start with reload: true.",
     "Record every decision, note, idea and task back as you go.",
     "",
   ].join("\n");

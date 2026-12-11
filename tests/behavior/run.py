@@ -3,6 +3,7 @@
     python3 -m tests.behavior.run check                       # wiring check: no model call, no cost
     python3 -m tests.behavior.run t1 [--tasks 3] [--no-hooks]  # fresh load, one blank session per task/project
     python3 -m tests.behavior.run t2 | t3 | t4                 # learning, skills, write and see
+    python3 -m tests.behavior.run t6 | replay-t6               # reload after a compaction (live | hooks replayed)
     python3 -m tests.behavior.run report                       # parity report over every recorded result (T5)
 
 Every billed session is counted in ``<results>/sessions.jsonl`` and a run refuses to start past
@@ -264,6 +265,65 @@ def cmd_replay_t1(args) -> int:
     return 0
 
 
+def _t6_ids(sb) -> str:
+    """The wiki id of the seeded principle (a global stage-0 rule)."""
+    rows = sb.snapshot(sc.T6_PROJECT)["global"]["rows"]
+    return next(k for k, r in rows.items() if r["summary"] == sc.T6_PRINCIPLE)
+
+
+def cmd_t6(args) -> int:
+    """Live: a blank session reads something, the context is compacted (`/compact` as a stream-json user message),
+    then new work that needs the principle is given. Graded from the stream (the compaction's hook, the files it
+    wrote) and the reload log in the sandbox's derived index."""
+    sb = new_sandbox(args, sc.seed_reload(), "t6")
+    pid = _t6_ids(sb)
+    run = run_one(args, sb, sc.T6_PROJECT, sc.T6_PROMPTS, "t6-compaction", slash_commands=True)
+    v = g.grade_reload(run, sb.events(sc.T6_PROJECT, "reload"), session=run.session_id, principle=sc.T6_PRINCIPLE,
+                       stage0=sc.STAGE0, project_rules=[sc.T6_PROJECT_RULE], principle_id=pid,
+                       new_file=sc.T6_NEW_FILE, mark=sc.T6_MARK)
+    record(args, v, run, label="t6-compaction", extra={"principle": pid})
+    if not args.keep:
+        sb.cleanup()
+    return 0
+
+
+def cmd_replay_t6(args) -> int:
+    """No model call. The real hook commands, run in the sandbox project with the payloads Claude Code sends:
+    SessionStart (startup), a UserPromptSubmit, SessionStart (compact), another UserPromptSubmit. Graded on the
+    delivery and the log half of T6; whether the model applies the principle needs a live session (`t6`)."""
+    sb = new_sandbox(args, sc.seed_reload(), "t6-replay")
+    pid = _t6_ids(sb)
+    proj = sb.project_dir(sc.T6_PROJECT)
+    sid = "6e5a1c0d-7f3b-4e21-9a55-0000000006aa"
+    run = Run(label="t6-replay", driver="replay:shapa hooks", session_id=sid)
+    outs: dict[str, str] = {}
+
+    def fire(step: str, cmd: list[str], event: str, name: str, payload: dict) -> str:
+        r = sb.shapa(*cmd, cwd=proj, check=False, stdin=json.dumps({"session_id": sid, "cwd": str(proj),
+                                                                    "hook_event_name": event, **payload}))
+        run.hooks.append({"seq": len(run.hooks), "phase": "hook_response", "event": event, "name": name,
+                          "exit_code": r.returncode, "outcome": "success", "output": r.stdout})
+        outs[step] = r.stdout
+        return r.stdout
+
+    fire("start", ["bootstrap"], "SessionStart", "SessionStart:startup", {"source": "startup"})
+    fire("prompt1", ["reload", "--hook"], "UserPromptSubmit", "UserPromptSubmit", {"prompt": sc.T6_PROMPTS[0]})
+    fire("compact", ["bootstrap"], "SessionStart", "SessionStart:compact", {"source": "compact"})
+    fire("prompt2", ["reload", "--hook"], "UserPromptSubmit", "UserPromptSubmit", {"prompt": sc.T6_PROMPTS[2]})
+    v = g.grade_reload(run, sb.events(sc.T6_PROJECT, "reload"), session=sid, principle=sc.T6_PRINCIPLE,
+                       stage0=sc.STAGE0, project_rules=[sc.T6_PROJECT_RULE], principle_id=pid, check_applied=False)
+    v.test += " (replayed hooks: delivery and log half)"
+    prompt_hooks = [h for h in run.hooks if h["event"] == "UserPromptSubmit"]
+    v.add("a prompt right after a delivery adds nothing (no repeated reload)",
+          all(h["exit_code"] == 0 for h in prompt_hooks) and not outs["prompt1"].strip() and not outs["prompt2"].strip(),
+          f"exit codes {[h['exit_code'] for h in prompt_hooks]}; printed {len(outs['prompt1'])} and {len(outs['prompt2'])} characters")
+    v.evidence["start_chars"] = len(outs["start"])
+    record(args, v.finish(), run, label="t6-replay")
+    if not args.keep:
+        sb.cleanup()
+    return 0
+
+
 def cmd_regrade_t3(args) -> int:
     """Grade a recorded T3 run again: the log from its .run.json, the files from the kept sandbox. Wiki-state
     checks use an empty diff, so the live verdict's own state checks (recorded in its .json) are what count."""
@@ -320,8 +380,8 @@ def cmd_report(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tests.behavior.run")
-    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "report", "regrade-t1", "regrade-t3",
-                                    "replay-t1", "manual-prepare", "manual-mid", "manual-grade"])
+    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "report", "regrade-t1", "regrade-t3",
+                                    "replay-t1", "replay-t6", "manual-prepare", "manual-mid", "manual-grade"])
     ap.add_argument("--test", help="manual-*: t1|t2|t3|t4")
     ap.add_argument("--out", help="manual-*: the handoff directory")
     ap.add_argument("--run-log", action="append", default=[], metavar="SESSION=FILE",
@@ -340,9 +400,9 @@ def main(argv=None) -> int:
     ap.add_argument("--keep", action="store_true", help="keep the sandbox directory")
     ap.add_argument("--suffix", default="", help="appended to every result label (keeps an earlier run's files)")
     args = ap.parse_args(argv)
-    return {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "report": cmd_report,
+    return {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "report": cmd_report,
             "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
-            "replay-t1": cmd_replay_t1, "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
+            "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
             "manual-grade": cmd_manual}[args.cmd](args)
 
 

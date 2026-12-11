@@ -1,5 +1,6 @@
 """T123 on the local engine: the MCP `save` of a RULE with stage:0 is stored at stage 0 (the operator's own agent), inside the
-baseline budget and the full personal-data gate; every other type still proposes, `supersedes` stays CLI-only."""
+baseline budget and the full personal-data gate; every other type still proposes. An agent may supersede a near rule of the same
+wiki (tests/test_supersede_mcp.py), never a stage-0 one."""
 
 import json
 
@@ -80,7 +81,7 @@ def test_forged_learning_tags_and_supersedes_stay_refused(wikis, g):
         out = call("save", {"scope": "global", "type": "rule", "summary": f"Forged {t}", "body": "x", "tags": ["stage:0", t]}, wikis)
         assert "error" in out, t
     out = call("save", {"scope": "global", "type": "rule", "summary": "Supersede attempt", "body": "x", "supersedes": ["R1"]}, wikis)
-    assert "error" in out and "CLI" in out["error"]
+    assert "error" in out and "no rule" in out["error"]      # an agent may supersede (tests/test_supersede_mcp.py); R1 is not there
 
 
 # F27 / H1: an agent's stage-0 rule loads at every session start, labelled as the agent's until the operator adopts it.
@@ -117,11 +118,13 @@ def test_the_operator_adopts_an_agents_rule_with_stage_set_and_the_label_goes(wi
     assert g.execute("SELECT source FROM mri WHERE id = ?", (out["id"],)).fetchone()[0] == ""
     g.close()
     assert "Run the tests before you commit" in _p_texts(wikis)
-    # and `stage clear` takes an agent's rule off the baseline altogether
+    # and `stage clear` takes an agent's rule off the baseline altogether: it is a plain live rule, which the session
+    # start still loads, after the baseline
     g = wikis.conn(wikis.global_wiki)
     stages.clear_stage(g, out["id"])
+    assert db.stage_of([r[0] for r in g.execute("SELECT tag FROM tags WHERE id = ?", (out["id"],))]) is None
     g.close()
-    assert not any("Run the tests before you commit" in t for t in _p_texts(wikis))
+    assert "Run the tests before you commit" in _p_texts(wikis)
 
 
 def test_a_rule_the_cli_writes_keeps_its_plain_source_and_no_label(wikis, g):

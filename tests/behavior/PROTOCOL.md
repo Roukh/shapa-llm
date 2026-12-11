@@ -21,6 +21,19 @@ not collected by `python -m pytest -q`. Rule: a result counts only if the test c
     python3 -m tests.behavior.run replay-t1                # no model call: what a working SessionStart delivers
     python3 -m tests.behavior.run report                   # T5: results side by side per driver
 
+T6 (T155, reload after a compaction) is the same shape with one extra step:
+
+    python3 -m tests.behavior.run t6                       # live: read, /compact, new work that needs the seeded principle
+    python3 -m tests.behavior.run replay-t6                # no model call: the real hook commands with Claude Code's payloads
+
+`t6` sends `/compact` as the second stream-json user message (`--disable-slash-commands` is dropped for this test) and
+grades the stream and the sandbox's reload log, never the agent's words: the compaction's `SessionStart:compact` hook
+delivered the principle, the stage-0 rules and the project rule; the log has exactly one `reload` row with trigger
+`compact` for this session whose refs are `wiki/id:rev` and name the principle; the next file the agent creates
+(`clock.py`) starts with the principle's line although no prompt names it. No compaction in the stream is `blocked`,
+not a pass. `replay-t6` grades the delivery and the log half and leaves the last check out (it needs a model). Run `t6`
+and `replay-t6` with `--results DIR` to keep their files out of `results/`.
+
 The session is blank: `--setting-sources project --disable-slash-commands --strict-mcp-config`, the machine's
 CLAUDE.md files and auto-memory switched off, no resumed context. What a normal install adds is wired back from the
 sandbox only: the hooks of `install.sh`, the `shapa` MCP server, and shapa's own system prompt
@@ -53,6 +66,14 @@ Nothing here starts those agents. The adapter prepares the world, you run the se
    prints the verdict and writes it to `results/`. `report` then shows Claude Code, Cursor and Grok Bots in one
    table; a cell that was not run says `not run`, never a guess.
 6. Delete the throwaway hosted key and the sandbox when done.
+
+T6 on Cursor and Grok Bots is not wired into `manual-prepare` yet. Cursor: merge `shapa reload hooks cursor` into
+`<sandbox project>/.cursor/hooks.json` with the command `<sandbox>/bin/shapa reload --hook`, give it the T6 prompts, force
+a compaction (a long tool-heavy turn until `preCompact` fires, or the app's own summarise command), and read the
+sandbox's `shapa reload log`: expect `start`, then `compact` on the first tool call after the compaction. Grok Bots (hosted):
+the Worker sees no compaction, so the bot must call `session_start` with `reload: true` itself; read the reload lines
+with `shapa remote events` (trigger and every rule with its revision) and grade the bot's tool-call log for that call and
+for the principle applied afterwards.
 
 What is untested: the export formats of both products (the generic JSONL form is the contract; convert to it), the
 hosted pull-back, and whether Cursor and Grok Bots expose a tool-call log with results. If one does not, that test

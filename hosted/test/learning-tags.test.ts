@@ -22,13 +22,12 @@ describe("the learning loop's tags are system tags", () => {
 
     expect((await tagsOf(token, `?wiki=${w}`)).map((x) => x.tag)).toEqual([topic]);
     expect((await tagsOf(token, `?wiki=${w}&system=1`)).map((x) => x.tag)).toEqual(expect.arrayContaining([topic, ...PRINCIPLE_TAGS]));
-    // R1 is churned (it needs enforcement, not rewording): it is not printed. A principle that is not churned prints as a P entry:
-    // its summary, never a tag.
+    // R1 is churned (it needs enforcement, not rewording): it is no principle for the ranking, but it is a live rule, so it loads
+    // after the principles. A principle that is not churned prints as a P entry: its summary, never a tag.
     const live = await sync(token, w, { ops: [put(row("R2", "Run the formatter first", { tags: PRINCIPLE_TAGS.filter((t) => t !== "churn") }))] });
     expect(live.body.results[0].status).toBe("accepted");
     const session = await sessionText(token, { wiki: w });
-    expect(mempmIn(session).P.map((e) => e[2])).toEqual(["Run the formatter first"]);
-    expect(session).not.toContain("Install with npm in a worktree");
+    expect(mempmIn(session).P.map((e) => e[2])).toEqual(["Run the formatter first", "Install with npm in a worktree"]);
     for (const t of PRINCIPLE_TAGS) expect(JSON.stringify(mempmIn(session)), t).not.toContain(t);
   });
 
@@ -55,7 +54,7 @@ describe("a wiki keeps every principle (no count cap): the session text loads a 
     const p = mempmIn(session).P;
     expect(p.length).toBeGreaterThan(60); // past the old cap of 60
     expect(p.length).toBeLessThanOrEqual(130); // the load cap (MEMPM_MAX.P)
-    const cut = /MEMPM CUT: left out (\d+) principles \(P\)/.exec(session);
+    const cut = /MEMPM CUT: left out (\d+) rules \(P\)/.exec(session);
     expect(cut, session.slice(-600)).not.toBeNull();
     expect(Number(cut![1]) + p.length).toBe(180);
   });

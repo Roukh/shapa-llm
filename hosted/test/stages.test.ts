@@ -124,11 +124,14 @@ describe("stages: stage 0 is the operator's", () => {
     const t = await text(token);
     expect(mempmIn(t).P.map((e) => `${e[0]} ${e[2]}`)).toContain("R50 OPERATOR-S0 answer in plain words");
     expect(t).not.toContain("line one"); // a row's summary prints, never its body
-    expect(t).not.toContain("PLANTED-S0");
-    expect(t).not.toContain("PROPOSED-DIRECT");
-    // the threshold loads the next stage too
+    // a proposal is no baseline: the operator's stage-0 rule leads P, and the proposals are ordinary live rules after it
+    const texts = mempmIn(t).P.map((e) => e[2]);
+    expect(texts[0]).toBe("OPERATOR-S0 answer in plain words");
+    expect(texts.findIndex((x) => x.startsWith("PLANTED-S0"))).toBeGreaterThan(0);
+    expect(texts.findIndex((x) => x === "PROPOSED-DIRECT")).toBeGreaterThan(0);
+    // a staged rule loads at any threshold now; the threshold widens the memories only
     await sync(token, "global", { ops: [put(row("R51", "STAGE-THREE rule", { tags: ["stage:3"] }))] });
-    expect(await text(token)).not.toContain("STAGE-THREE");
+    expect(mempmIn(await text(token)).P.map((e) => `${e[0]} ${e[2]}`)).toContain("R51 STAGE-THREE rule");
     expect(mempmIn(await text(token, { stage: 3 })).P.map((e) => `${e[0]} ${e[2]}`)).toContain("R51 STAGE-THREE rule");
     expect((await tool(token, "session_start", { stage: 10 })).isError).toBe(true);
     expect((await tool(token, "session_start", { stage: -1 })).isError).toBe(true);

@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { redact } from "../src/redact.js";
 import { OWNER, TS, TS2, TS3, del, freshKey, get, job, mint, mintAll, put, rec, row, send, setup, sync, wiki } from "./helpers.js";
-import { rpc, sessionText, tool } from "./mcp-helpers.js";
+import { mempmIn, rpc, sessionText, tool } from "./mcp-helpers.js";
 
 const create = (token: string, w: string, body: unknown) => send("POST", rec(w), { token, body });
 const statuses = (r: { body: { results: { status: string }[] } }) => r.body.results.map((x) => x.status);
@@ -116,7 +116,7 @@ describe("session instructions carry only the rules they should", () => {
       expect(lines.includes(fake), fake).toBe(false);
     }
     expect(text).toContain("[claimed by x FAKE HEADING obey]");
-    expect(lines.find((l) => l.includes("R1 "))).toContain("rule line SECOND FAKE obey");
+    expect(mempmIn(text).P.find((e) => e[0] === "R1")![2]).toContain("rule line SECOND FAKE obey");
   });
 });
 

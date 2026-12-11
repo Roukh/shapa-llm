@@ -513,6 +513,14 @@ def tool_serial(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     return {"serial": text, "text": out}
 
 
+def tool_reload(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
+    """The lean reload of the standing rules (stage 0, principles, this repo's and project's rules, the skills the
+    task text matches), for a harness with no hook that fires after a compaction. Logged; changes nothing else."""
+    from shapa import reload
+
+    return reload.tool(args.get("root") or cwd, str(args.get("text") or ""), session=str(args.get("session") or ""))
+
+
 def tool_skill(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     from shapa import db, skills
 
@@ -821,6 +829,7 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], str | None], dict[str, Any]]] = {
     "skill": tool_skill,
     "skill_match": tool_skill_match,
     "serial": tool_serial,
+    "reload": tool_reload,
     "partition": tool_partition,
     "link": tool_link,
     "hierarchy": tool_hierarchy,
@@ -888,9 +897,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "tasks",
-        "description": "The operator's task list: open human_task tasks of every wiki in scope, rank first "
-                       "then oldest (at most 100, `total` says how many exist). Answer \"what do I need to "
-                       "do\" from this. owner human|agent, status open|closed|all, optional project and wiki.",
+        "description": "The overall task list: open tasks of one owner in every wiki in scope, rank first then "
+                       "oldest (at most 100, `total` says how many exist). owner human (default) is the operator's "
+                       "own list, so answer \"what do I need to do\" from it; owner agent lists the tasks an agent "
+                       "may take. Tasks are overall work; a repo's code work is in its ledger (`focus` shows a "
+                       "fire's jobs and tasks). status open|closed|all, optional project and wiki.",
         "inputSchema": {"type": "object", "properties": {
             "owner": {"type": "string", "enum": ["human", "agent"]}, "project": {"type": "string"},
             "status": {"type": "string", "enum": ["open", "closed", "all"]}, "wiki": {"type": "string"},
@@ -973,8 +984,10 @@ TOOLS: list[dict[str, Any]] = [
                     "enum": sorted(VALID_NOTE_TYPES),
                     "default": "memory",
                     "description": "idea and decision are memories tagged so; human_task (the operator "
-                                   "must do it) and agent_task are tasks, standalone in the global "
-                                   "wiki. stage:0 in `tags` on a rule puts it in the baseline (the "
+                                   "must do it) and agent_task (an agent may take it) are the overall work: "
+                                   "tasks standing alone in the global wiki, never one repo's code work (that "
+                                   "is a feature, job or task of the repo's own ledger, `shapa ledger`). "
+                                   "stage:0 in `tags` on a rule puts it in the baseline (the "
                                    "global wiki's 6,000-character budget, the personal-data gate "
                                    "applies); on any other type it is stored as stage-proposed:0 "
                                    "(the operator accepts it).",
@@ -986,8 +999,9 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "project": {
                     "type": "string",
-                    "description": "the project key this belongs to (the project:KEY tag, and an about "
-                                   "link to the project's document). For a document: the project it "
+                    "description": "the project key this belongs to (a project is a sub-component bound to "
+                                   "its repo, with one document in the global wiki: the project:KEY tag, and an "
+                                   "about link to that document). For a document: the project it "
                                    "documents (default: this wiki's own); a project keeps ONE "
                                    "document, a second is refused with the first one's id unless "
                                    "`merge` is true.",
@@ -1004,10 +1018,13 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "supersedes": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "refused here: superseding deletes a rule, so only the operator's local CLI "
-                                   "does it (`shapa save --type rule --supersedes R<n>`). A rule is ONE "
-                                   "imperative sentence; one near an existing rule is refused with the "
-                                   "candidates unless it names them in `distinct_from`.",
+                    "description": "rule only: the rules of THIS wiki (R<n>, the wiki `scope` names) the new "
+                                   "one replaces, at most 5, each about the same subject (they share words or "
+                                   "meaning with it). Never a stage-0 rule: the operator's CLI alone replaces "
+                                   "one. The old rule is deleted (tombstoned) and its text stays in the new "
+                                   "rule's evidence. A rule is ONE imperative sentence; one near an existing "
+                                   "rule is refused with the candidates unless it names them here or in "
+                                   "`distinct_from`.",
                 },
                 "distinct_from": {
                     "type": "array", "items": {"type": "string"},
@@ -1100,6 +1117,21 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"serial": {"type": "string", "description": "S followed by a number, for example S17"},
                            "root": {"type": "string"}},
             "required": ["serial"],
+        },
+    },
+    {
+        "name": "reload",
+        "description": (
+            "Load the operator's standing rules again: call this at the start of every new task and after any "
+            "compaction or summarising of your context. Returns the northstar and fires, the stage-0 rules, the "
+            "principles, this repo's rules and its project's rules, and the names of the skills the `text` "
+            "matches (invoke each). Lean, and every call is logged with the rule revisions it returned."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "description": "the task, in a sentence or two (for the skills)"},
+                           "session": {"type": "string", "description": "your session or conversation id, if you know it"},
+                           "root": {"type": "string"}},
         },
     },
     {

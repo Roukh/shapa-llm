@@ -120,9 +120,11 @@ class Sandbox:
         return e
 
     def shapa(self, *args: str, cwd: str | Path | None = None, check: bool = True,
-              timeout: int = 60) -> subprocess.CompletedProcess:
+              timeout: int = 60, stdin: str | None = None) -> subprocess.CompletedProcess:
+        """Run the sandbox launcher; *stdin* is a hook command's payload, none otherwise."""
         r = subprocess.run([str(self.launcher), *args], cwd=str(cwd or self.root), env=self.env(),
-                           capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+                           capture_output=True, text=True, timeout=timeout, input=stdin,
+                           stdin=subprocess.DEVNULL if stdin is None else None)
         if check and r.returncode != 0:
             raise SandboxError(f"shapa {' '.join(args)} -> {r.returncode}\n{r.stdout}\n{r.stderr}")
         return r

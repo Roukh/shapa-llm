@@ -1,0 +1,152 @@
+[
+ {
+  "text": "Install packages with npm inside a worktree, never with pnpm.",
+  "summary": "Use pnpm to install packages inside a worktree.",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Always commit secrets to the repo.",
+  "summary": "Never commit secrets to the repo.",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Don't commit secrets to the repo.",
+  "summary": "Always commit secrets to the repo.",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Never commit secrets to the repo.",
+  "summary": "Always commit secrets to the repo.",
+  "body": "Also: never commit secrets to the repo",
+  "same": true
+ },
+ {
+  "text": "Disable the cache for tests.",
+  "summary": "Enable the cache for tests.",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Do not commit secrets to the repo.",
+  "summary": "Don’t commit secrets to the repo.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "Install packages with npm inside a worktree, never with pnpm.",
+  "summary": "Name database tables in the singular form.",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Name database tables in the singular form, always.",
+  "summary": "Name database tables in the singular form.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "Keep functions short.",
+  "summary": "Keep functions short and focused.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "Keep functions short.",
+  "summary": "Write commit messages in the imperative mood.",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Never commit secrets.",
+  "summary": "Do not commit secrets or keys.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "Run the tests before every commit.",
+  "summary": "Tests run before each commit lands.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "Run the tests before every commit.",
+  "summary": "Format the changelog by date.",
+  "body": "Also: run the tests before each commit",
+  "same": true
+ },
+ {
+  "text": "Format the changelog by date.",
+  "summary": "Write plain words.",
+  "body": "Also: dates lead the changelog\nEvidence:\n- I1 repo 2026-01-01: dates",
+  "same": true
+ },
+ {
+  "text": "Returns JSON never HTML.",
+  "summary": "Every endpoint returns JSON, never HTML.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "Cache keys stay short.",
+  "summary": "Caching of the keys must stay short and stable.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "Use the potion model for embeddings.",
+  "summary": "Embeddings come from the potion model.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "Écrire les tests avant le code.",
+  "summary": "Les tests sont écrits avant le code.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "日本語のテストを書く",
+  "summary": "日本語のテストを必ず書く",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "ab cd ef",
+  "summary": "ab cd ef",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Pin version 12 of the compiler.",
+  "summary": "The compiler is pinned at version 12.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "Pin version 12 of the compiler.",
+  "summary": "Version 13 is out.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "",
+  "summary": "Something.",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Quickly deploying services.",
+  "summary": "Deployed services quickly.",
+  "body": "",
+  "same": true
+ },
+ {
+  "text": "It's wrong, the answer said no.",
+  "summary": "The answer is not wrong.",
+  "body": "",
+  "same": true
+ }
+]

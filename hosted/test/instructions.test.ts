@@ -41,12 +41,12 @@ describe("session start (MCP session_start)", () => {
     expect(text).toContain("OPERATOR'S SESSION INSTRUCTIONS\nAlways recall before acting. Keep replies short.");
     expect(text).not.toContain("id: session-instructions");
     expect(text).toContain("OPERATOR'S STYLE\nPlain words. No filler. Lead with the answer.");
-    expect(text).toMatch(/RULES\n(?:.*\n)*R\d+ Never push to main directly/);
+    expect(mempmIn(text).P.map((e) => e[2])).toContain("Never push to main directly"); // every live rule is in P, so the RULES listing holds none of them
     expect(text).toContain(`${w}/F1 Ship hosted mode [claimed by tester] (1 open job)`);
     expect(text).not.toContain("Closed already");
     expect(mempmIn(text).X.map((e) => e[2])).toContain("Pushed a secret into a fixture");
     const at = (s: string) => text.indexOf(s);
-    const order = ["PRECEDENCE\n", "NORTHSTAR\n", "FIRES (", "MEMPM (", '{"P":', "Fetch on demand", "OPERATOR'S SESSION INSTRUCTIONS", "RULES\n", "LIVE FEATURES", "SKILL GATE:", "WRITE BACK:"].map(at);
+    const order = ["PRECEDENCE\n", "NORTHSTAR\n", "FIRES (", "MEMPM (", '{"P":', "Fetch on demand", "OPERATOR'S SESSION INSTRUCTIONS", "LIVE FEATURES", "SKILL GATE:", "WRITE BACK:"].map(at);
     expect(order.every((i) => i >= 0), JSON.stringify(order)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(text.split("\n").slice(-2)).toEqual([SKILL_GATE, expect.stringMatching(/^WRITE BACK: call `save` \{wiki, type, summary, body\?, tags\?\}/)]);
@@ -75,7 +75,7 @@ describe("session start (MCP session_start)", () => {
     // the MCP tool takes no client flavor any more
     const list = await rpc(token, "tools/list", {});
     const start = (list.json.result.tools as { name: string; inputSchema: { properties: Record<string, unknown> } }[]).find((t) => t.name === "session_start")!;
-    expect(Object.keys(start.inputSchema.properties).sort()).toEqual(["budget", "full", "stage", "wiki"]);
+    expect(Object.keys(start.inputSchema.properties).sort()).toEqual(["budget", "full", "reload", "stage", "text", "trigger", "wiki"]);
   });
 
   it("stays within the budget and never cuts the gate or the write-back line", async () => {
@@ -91,7 +91,7 @@ describe("session start (MCP session_start)", () => {
       expect(text).toContain("PRECEDENCE");
     }
     const tight = await sessionText(token, { budget: 2500, full: true });
-    expect(tight).toMatch(/…and \d+ more/);
+    expect(tight).toMatch(/MEMPM CUT: left out \d+ rules \(P\)/); // the rules take the room: the cut is loud, never silent
     const roomy = await sessionText(token, { budget: 30000, full: true });
     expect(roomy.length).toBeGreaterThan(tight.length);
     for (const bad of [1999, 40001]) expect((await tool(token, "session_start", { budget: bad })).isError, String(bad)).toBe(true);
@@ -164,11 +164,12 @@ describe("session start (MCP session_start)", () => {
     await create(token, "global", { type: "issue", summary: "GLOBAL issue" });
     const text = await sessionText(token, { wiki: w, stage: 1 });
     const got = mempmIn(text);
-    expect(got.P.map((e) => e[2])).toEqual(["STAGE-ZERO rule", "A learned PRINCIPLE", "STAGE-ONE rule"]);
+    const mine = ["STAGE-ZERO rule", "A learned PRINCIPLE", "STAGE-ONE rule", "CHURNED principle"];
+    expect(got.P.map((e) => e[2]).filter((t) => mine.includes(t))).toEqual(mine); // stage 0, principles, staged, then the rest: every live rule loads
     expect(got.M.map((e) => e[2])).toEqual(["STAGE-ZERO memory"]);
     expect(got.X.map((e) => e[2]).sort()).toEqual(["GLOBAL issue", "LIVE mistake"]);
     for (const e of [...got.P, ...got.X, ...got.M]) expect(e[1]).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-    // the default stage is the baseline: stage 1 stays out
-    expect(mempmIn(await sessionText(token, { wiki: w })).P.map((e) => e[2])).toEqual(["STAGE-ZERO rule", "A learned PRINCIPLE"]);
+    // the stage widens the memories only: a rule of any stage loads at the default stage too
+    expect(mempmIn(await sessionText(token, { wiki: w })).P.map((e) => e[2]).filter((t) => mine.includes(t))).toEqual(mine);
   });
 });

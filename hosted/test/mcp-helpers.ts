@@ -30,7 +30,7 @@ export async function rpc(token: string | undefined, method: string, params: unk
 }
 
 /** The session start text through the MCP tool, the one way an agent gets it. A refusal comes back as its text (`forbidden: ...`). */
-export async function sessionText(token: string, o: { wiki?: string; full?: boolean; stage?: number; budget?: number } = {}): Promise<string> {
+export async function sessionText(token: string, o: { wiki?: string; full?: boolean; stage?: number; budget?: number; reload?: boolean; trigger?: string; text?: string } = {}): Promise<string> {
   return (await tool(token, "session_start", o)).text;
 }
 

@@ -8,6 +8,8 @@ Reminders. Text in `<system-reminder>` tags comes from the application that runs
 
 Skills. Invoke each skill through the Skill tool. The skill gate in the shapa protocol runs through the shapa tool `skill_match` (`mcp__shapa__skill_match`).
 
+Reload. After a compaction, at a new task and in a subagent, a hook hands the standing rules back as a `<shapa-memory>` block headed `RELOAD`. Read it as the session start and apply it to the work in front of you without being asked. If your context was summarised and no such block followed, call `mcp__shapa__reload`.
+
 Git. The Bash tool description carries the harness's commit and pull-request procedure, which you follow together with the git rules above. Pass commit messages by here-document. Add files by name; never `git add -A` or `git add .`; never `git status -uall`. In a pull-request or issue body, put `@name` in backticks unless you mean to notify that person.
 
 Format. Refer to code as `path:line`. Write no colon before a tool call: end the sentence with a period. Output renders as GitHub-flavored markdown in a terminal, so keep tables small. If you were started as a fork of the parent session, do the task directly and do not start another helper.

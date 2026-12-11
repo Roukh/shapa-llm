@@ -13,6 +13,12 @@ CLI::
     shapa doc edit ID [--title T] [--body TEXT | --file PATH] [--alias A] [--mime TYPE]
     shapa doc rm ID...
     shapa doc list [--scope global|repo]
+    shapa doc mirror [ALIAS --file PATH [--save]] [--status] [--dry-run] [--json]
+
+``mirror`` keeps one document of the repo wiki and one file of the repo equal (see :mod:`shapa.docmirror`):
+with no argument it runs every mapping of ``<repo wiki>/mirrors.toml``; ``ALIAS --file PATH`` runs one
+(``--save`` keeps the mapping in that file, after a clean run); ``--status`` (or ``--dry-run``) writes
+nothing and shows both revs.
 """
 
 from __future__ import annotations
@@ -74,6 +80,40 @@ def _add_body_flags(parser) -> None:
     parser.add_argument("--mime", default=None, help=f"default {db.DEFAULT_MIME}")
 
 
+def _run_mirror(args) -> int:
+    import json
+
+    from shapa import docmirror
+
+    root = scoped_root("repo", args.cwd)
+    extra = None
+    if args.mirror_file is not None:
+        if not args.alias:
+            raise CommandError("--file needs the document's ALIAS")
+        docmirror.check_alias(args.alias)
+        docmirror.safe_path(root, args.mirror_file)
+        extra = (args.alias, args.mirror_file)
+    elif args.save:
+        raise CommandError("--save needs ALIAS --file PATH")
+    dry = args.dry_run or args.status
+    results = docmirror.run_all(root, only=args.alias, extra=extra, dry_run=dry)
+    failed = [r for r in results if r.error]
+    if extra and args.save and not dry and not failed:
+        docmirror.save_mapping(root, *extra)
+    if args.json:
+        print(json.dumps({"mirrors": [r.as_dict() for r in results]}, indent=2))
+    elif not results:
+        print(f"no mirror configured: {docmirror.CONFIG_NAME} in the repo wiki is empty "
+              "(`shapa doc mirror ALIAS --file PATH --save`)")
+    else:
+        for r in results:
+            print(r.line() if not dry else f"{r.alias}: {r.action} (doc rev {r.doc_rev or '-'}, "
+                  f"file rev {r.file_rev or '-'}{', in sync' if r.in_sync else ''})")
+    for r in failed:
+        print(f"shapa: doc mirror {r.alias}: {r.error}", file=sys.stderr)
+    return 2 if failed else 0
+
+
 def run_doc(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="shapa doc", description="Documents in a wiki's database.")
     p.add_argument("--cwd", default=None)
@@ -109,8 +149,18 @@ def run_doc(argv: list[str]) -> int:
     mg.add_argument("src")
     mg.add_argument("dst")
     mg.add_argument("--scope", choices=["repo", "global"], default=None)
+    mr = add("mirror", help="keep a repo file and one document (by alias) equal, newest edit wins, "
+                            "the loser kept as a conflict copy")
+    mr.add_argument("alias", nargs="?")
+    mr.add_argument("--file", dest="mirror_file", default=None, help="the repo file, relative to the top level")
+    mr.add_argument("--save", action="store_true", help="keep ALIAS --file in <repo wiki>/mirrors.toml")
+    mr.add_argument("--status", action="store_true", help="show both revs and what a run would do; write nothing")
+    mr.add_argument("--dry-run", action="store_true")
+    mr.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
     cmd = args.cmd or "list"
+    if cmd == "mirror":
+        return _run_mirror(args)
 
     if cmd == "list":
         scope = getattr(args, "scope", None)

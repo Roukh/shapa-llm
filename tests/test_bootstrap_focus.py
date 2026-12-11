@@ -8,7 +8,7 @@ from unittest import mock
 
 import pytest
 
-from shapa import bootstrap, db, focus, registry
+from shapa import bootstrap, db, focus, hookcap, registry
 
 
 @pytest.fixture
@@ -82,7 +82,8 @@ def test_the_northstar_leads_then_the_fires_one_line_each_then_the_mempm(busy):
 def test_everything_else_stays_out_by_default(busy):
     text = ctx(busy)
     assert "Feature number 5 with" not in text  # not a fire
-    assert "Memory number" not in text and "Global rule" not in text
+    assert "Memory number" not in text
+    assert "Global rule 0:" in text and "Rule 0: always" in text  # every live rule is loaded (operator, 2026-12-11)
     assert "Project principles" not in text
     assert "Job 4 of" not in text  # a job of another feature
     assert "--full" in text  # and the way to ask for it
@@ -97,7 +98,7 @@ def test_the_byte_counts_before_and_after(busy, capsys):
     before = len(ctx(busy, full=True).encode("utf-8"))
     after = len(ctx(busy).encode("utf-8"))
     print(f"\nbootstrap bytes: full={before} focused={after}")
-    assert after < before / 2 and after < 3000
+    assert after < before and after < hookcap.HOOK_CAP  # every live rule loads: the size is the hook's, not 3,000
 
 
 def test_a_closed_fire_is_not_printed_and_no_job_of_one_is(busy):

@@ -446,6 +446,7 @@ export const CreateBody = z.object({
   mime: z.string().max(100).optional(),
   project: z.string().max(80).optional().describe("The project key. A document is the project's file (default: the wiki's own project; a project keeps one document); a task, idea, decision, rule or memory is tagged project:KEY and linked to the file."),
   merge: z.boolean().optional().describe("Document only: append to the project's existing document as a section instead of refusing (409)."),
+  supersedes: z.array(z.string().max(120)).max(20).optional().describe("Rule only: the rules of this wiki (R<n>) this one replaces, at most 5, each about the same subject. Never a stage-0 rule. The old rule is tombstoned (its text is kept in this rule's evidence and in the tombstone)."),
 }).openapi("CreateRecord");
 
 const patchFields = {

@@ -10,7 +10,8 @@ from shapa import db, learn, mcp, save
 from tests.learnkit import at, lexical_only, rows  # noqa: F401
 
 OLD = "Use pnpm to install packages inside a worktree."
-NEW = "Install packages with npm inside a worktree, never with pnpm."
+NEW = "Always install packages with pnpm inside a worktree."
+INVERTED = "Install packages with npm inside a worktree, never with pnpm."
 
 
 def issue(wikis, text="the correction", n=0):
@@ -198,6 +199,13 @@ def test_supersedes_is_refused_across_wikis_for_a_baseline_a_churned_a_missing_a
     assert old in {r.id for r in rows(wikis.global_wiki, "R")}
 
 
+def test_learn_apply_never_supersedes_a_rule_it_says_the_opposite_of(wikis):
+    old = apply(wikis, OLD)["target"]
+    with pytest.raises(db.LedgerError, match="same subject"):
+        apply(wikis, INVERTED, n=1, supersedes=[old])
+    assert old in {r.id for r in rows(wikis.global_wiki, "R")}
+
+
 def test_a_supersedes_chain_leaves_only_the_newest_and_restating_it_replaces_it_once(wikis):
     a = apply(wikis, OLD)["target"]
     b = apply(wikis, NEW, n=1, supersedes=[a])["target"]
@@ -216,26 +224,22 @@ def test_supersedes_is_capped(wikis):
         apply(wikis, NEW, supersedes=[f"R{i}" for i in range(1, 12)])
 
 
-def test_save_rule_supersedes_is_the_operators_cli_only_and_the_mcp_tool_never_deletes(wikis, monkeypatch):
+def test_save_rule_supersedes_is_open_to_the_mcp_tool_for_a_near_rule_and_the_cli_alone_for_a_baseline_one(wikis, monkeypatch):
     monkeypatch.chdir(wikis.repo)
     old = mcp.tool_save({"scope": "repo", "summary": OLD, "body": "x", "type": "rule"}, str(wikis.repo))["id"]
     res = mcp.tool_save({"scope": "repo", "summary": NEW, "body": "y", "type": "rule"}, str(wikis.repo))
     assert res["candidates"][0]["id"] == old and "supersedes" in res["error"]
-    refused = mcp.tool_save({"scope": "repo", "summary": NEW, "body": "y", "type": "rule", "supersedes": [old]},
-                            str(wikis.repo))
-    assert "local CLI" in refused["error"] and "id" not in refused
-    assert [r.id for r in rows(wikis.wiki, "R")] == [old]                      # nothing written, nothing deleted
-    with pytest.raises(db.LedgerError, match="local CLI"):                      # the engine's own door as well
-        learn.write_rule(wikis.repo, "repo", NEW, "y", [], supersedes=[old])
-    ok = save.save_note("repo", NEW, "y", note_type="rule", start=wikis.repo, supersedes=[old], privileged=True)
-    assert ok["id"] != old and old not in {r.id for r in rows(wikis.wiki, "R")}
+    ok = mcp.tool_save({"scope": "repo", "summary": NEW, "body": "y", "type": "rule", "supersedes": [old]}, str(wikis.repo))
+    assert ok["superseded"] == [old] and old not in {r.id for r in rows(wikis.wiki, "R")}
     assert f"supersedes {old}" in [r for r in rows(wikis.wiki, "R") if r.id == ok["id"]][0].body
-    again = mcp.tool_save({"scope": "repo", "summary": "Keep logs short and plain always.", "body": "z", "type": "rule",
-                           "distinct_from": [ok["id"]]}, str(wikis.repo))
-    assert again["id"]
-    cli = save.save_note("repo", "Use pnpm to install packages inside a worktree, again.", "w", note_type="rule",
-                         start=wikis.repo, supersedes=[ok["id"]], privileged=True)
-    assert "error" not in cli and ok["id"] not in {r.id for r in rows(wikis.wiki, "R")}
+    base = save.save_note("global", OLD, "z", note_type="rule", start=wikis.repo)["id"]
+    c = db.connect(wikis.global_wiki)
+    db.retag(c, base, add=["stage:0"], privileged=True)
+    c.close()
+    with pytest.raises(db.LedgerError, match="local CLI"):                      # the engine's own door: not for the unprivileged
+        learn.write_rule(wikis.global_wiki, "global", NEW, "y", [], supersedes=[base])
+    done = save.save_note("global", NEW, "y", note_type="rule", start=wikis.repo, supersedes=[base], privileged=True)
+    assert done["id"] != base and base not in {r.id for r in rows(wikis.global_wiki, "R")}
 
 
 def test_the_cli_cannot_supersede_another_wikis_rule_and_the_mcp_tool_never_touches_a_baseline_one(wikis, monkeypatch):
@@ -282,14 +286,16 @@ def test_a_subproject_key_is_exactly_what_clean_project_makes_of_it(wikis):
 
 # --- break-it regressions ----------------------------------------------------------------------------
 
-def test_an_mcp_save_cannot_delete_a_rule_by_naming_it_whatever_its_words(wikis, monkeypatch):
+def test_an_mcp_save_deletes_a_rule_by_naming_it_only_when_their_words_meet(wikis, monkeypatch):
     monkeypatch.chdir(wikis.repo)
     keep = mcp.tool_save({"scope": "repo", "summary": "Name database tables in the singular form.", "body": "x",
                           "type": "rule"}, str(wikis.repo))["id"]
-    for text in (NEW, "Name database tables in the singular form, always."):   # unrelated, and a word-overlap match
-        res = mcp.tool_save({"scope": "repo", "summary": text, "body": "y", "type": "rule", "supersedes": [keep]},
-                            str(wikis.repo))
-        assert "local CLI" in res["error"] and keep in {r.id for r in rows(wikis.wiki, "R")}
+    res = mcp.tool_save({"scope": "repo", "summary": NEW, "body": "y", "type": "rule", "supersedes": [keep]},
+                        str(wikis.repo))                                      # unrelated: refused, nothing deleted
+    assert "same subject" in res["error"] and keep in {r.id for r in rows(wikis.wiki, "R")}
+    res = mcp.tool_save({"scope": "repo", "summary": "Name database tables in the singular form, always.", "body": "y",
+                         "type": "rule", "supersedes": [keep]}, str(wikis.repo))   # a word-overlap match: replaced
+    assert res["superseded"] == [keep] and keep not in {r.id for r in rows(wikis.wiki, "R")}
 
 
 def test_the_learning_tags_stay_reserved_for_the_new_promote_tag_too(wikis, monkeypatch):
