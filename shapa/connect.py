@@ -178,6 +178,13 @@ WIRERS: dict[str, Wirer] = {}
 EXTRAS: list[Wirer] = []
 
 
+def new_fs(plan: bool, follow_symlinks: bool) -> FS:
+    """The staging layer of a run. The config folder of each harness, the shapa home and the shared skills folder may be
+    links (dotfile managers); a file below one is not written when a folder on the way down to it is."""
+    roots = [r for w in WIRERS.values() if (r := w.root()) is not None]
+    return FS(plan, follow_symlinks, [*roots, harness.shapa_home(), Path.home() / ".agents" / "skills"])
+
+
 def register(wirer: Wirer, extra: bool = False) -> Wirer:
     if extra:
         EXTRAS.append(wirer)
@@ -199,7 +206,7 @@ class Ctx:
     def __init__(self, opts: Opts):
         self.opts = opts
         self.plan = opts.dry_run or opts.check
-        self.fs = FS(self.plan, opts.follow_symlinks)
+        self.fs = new_fs(self.plan, opts.follow_symlinks)
         self.actions: list[Action] = []
         self.invocation = "shapa"
         self.conf: dict = {}
@@ -679,7 +686,7 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
     if not ctx.plan:
         _check_private()
         state, pending = snapshot(tracked_paths(ctx, names), state)
-    ctx.fs = FS(ctx.plan, opts.follow_symlinks)
+    ctx.fs = new_fs(ctx.plan, opts.follow_symlinks)
     for name in names:
         report = Report(name)
         cp = ctx.checkpoint()

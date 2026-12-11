@@ -56,6 +56,41 @@ def test_a_symlinked_config_is_refused_and_its_target_is_never_written(on, harne
     assert outside.read_text() == '{"keep": 1}' and target.is_symlink()
 
 
+def link_folder(on, link, target_dir):
+    """*link* is a link to the folder *target_dir*, which holds a file of the operator's own."""
+    target_dir.mkdir(parents=True)
+    (target_dir / "SKILL.md").write_text("the operator's own file\n")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target_dir)
+
+
+def test_a_linked_skill_folder_is_not_written_through(on):
+    other = on.root / "skills-manager" / "security-audit"
+    link_folder(on, on.claude / "skills" / "shapa-upgrade", other)
+    reports, status = go("claude-code", no_host=False)
+    assert status == 1 and any(r.action == "refused" and "symbolic link" in r.reason for r in reports), reports
+    assert (other / "SKILL.md").read_text() == "the operator's own file\n"
+    assert go("claude-code", no_host=False, follow_symlinks=True)[1] == 0  # asked for: the target is written
+    assert "the operator's own file" not in (other / "SKILL.md").read_text()
+
+
+def test_a_linked_output_style_folder_is_not_written_through(on):
+    (on.shapa / "memory" / "response-style.md").write_text("Answer in short sentences.\n")
+    other = on.root / "styles"
+    link_folder(on, on.claude / "output-styles", other)
+    reports, status = go("claude-code", no_host=False)
+    assert status == 1 and any("symbolic link" in r.reason for r in reports), reports
+    assert not (other / "shapa.md").exists()
+
+
+def test_a_linked_opencode_plugin_folder_is_not_written_through(on):
+    other = on.root / "plugins"
+    link_folder(on, on.opencode / "plugin", other)
+    reports, status = go("opencode")
+    assert status == 1 and "symbolic link" in reports[0].reason, reports
+    assert not (other / "shapa-guard.js").exists()
+
+
 def test_a_dangling_symlink_and_a_link_to_a_device_are_refused(on):
     on.claude.mkdir()
     (on.claude / "settings.json").symlink_to(on.root / "nowhere.json")
