@@ -163,7 +163,7 @@ export class ShapaStore extends DurableObject<Env> {
   /** The device as this call may use it, or the refusal. The device's profile (the owner's narrowing, never a default) is
    *  applied here, once, for every operation: a tool it may not call is refused, its wiki list is cut to the profile's, and the
    *  kinds it may write are held by the view (`Repo.restrict`). The refusal is data: it must not roll back its own log line. */
-  private admit(d: Device, tool: string): Admit {
+  private admit(d: Device, tool: string, cost: number): Admit {
     const p = d.profile;
     if (!toolAllowed(p, tool)) {
       return { ok: false, code: "forbidden", outcome: "denied", message: `this device's profile ${JSON.stringify(p!.name)} does not allow the tool ${JSON.stringify(tool)}` };
@@ -184,7 +184,7 @@ export class ShapaStore extends DurableObject<Env> {
       }
     }
     if (p !== null && p.writes_per_hour !== null && isWriteTool(tool)) {
-      const wait = this.takeWrite(d.id, p.writes_per_hour);
+      const wait = this.takeWrite(d.id, p.writes_per_hour, cost);
       if (wait > 0) {
         return {
           ok: false, code: "rate_limited", outcome: "quota", headers: { "Retry-After": String(wait) },
@@ -206,28 +206,30 @@ export class ShapaStore extends DurableObject<Env> {
   /** Count one write attempt of this device against its hourly cap, in the transaction that admits it (so a burst of parallel
    *  calls is counted one by one: the Durable Object runs this synchronously). Returns 0 when the attempt is counted, else the
    *  seconds until the oldest write of the hour falls out of it. An attempt counts when it is made, whether the write then
-   *  succeeds or is refused for another reason, so a flood of failing writes spends the quota too. A refused attempt writes no row. */
-  private takeWrite(device: string, cap: number): number {
+   *  succeeds or is refused for another reason, so a flood of failing writes spends the quota too. A refused attempt writes no row.
+   *  `cost` is how many writes the call is: a sync of N ops is N, taken whole or not at all (one call must not carry a thousand
+   *  records for the price of one). */
+  private takeWrite(device: string, cap: number, cost: number): number {
     const sql = this.ctx.storage.sql;
     const now = Date.now();
     sql.exec(`DELETE FROM write_log WHERE device = ? AND ts <= ?`, device, now - WRITE_WINDOW_MS);
     if (cap === 0) return WRITE_WINDOW_MS / 1000;
     const rows = sql.exec(`SELECT ts FROM write_log WHERE device = ? ORDER BY ts LIMIT 1`, device).toArray();
-    const used = Number(sql.exec(`SELECT COUNT(*) AS n FROM write_log WHERE device = ?`, device).one()["n"]);
-    if (used >= cap) return Math.max(1, Math.ceil((Number(rows[0]?.["ts"] ?? now) + WRITE_WINDOW_MS - now) / 1000));
-    sql.exec(`INSERT INTO write_log (device, ts) VALUES (?, ?)`, device, now);
+    const used = Number(sql.exec(`SELECT COALESCE(SUM(n), 0) AS n FROM write_log WHERE device = ?`, device).one()["n"]);
+    if (used + cost > cap) return Math.max(1, Math.ceil((Number(rows[0]?.["ts"] ?? now) + WRITE_WINDOW_MS - now) / 1000));
+    sql.exec(`INSERT INTO write_log (device, ts, n) VALUES (?, ?, ?)`, device, now, cost);
     return 0;
   }
 
   /** One operation as one device, in one transaction, through that device's view of the store. `op` is the tool this store
    *  method is when no MCP tool named it: what a profile's tool lists are matched against. */
-  private act<T>(cred: Cred, op: string, about: string, fn: (repo: Repo, d: Device) => T): Out<T> {
+  private act<T>(cred: Cred, op: string, about: string, fn: (repo: Repo, d: Device) => T, cost = 1): Out<T> {
     const tool = cred.tool !== undefined && TOOL_NAMES.includes(cred.tool) ? cred.tool : op;
     const meta = cred.meta ?? NO_META;
     const g = this.ctx.storage.transactionSync((): Admit | Extract<Gate, { ok: false }> => {
       const a = this.gate(cred);
       if (!a.ok) return a;
-      const r = this.admit(a.d, tool);
+      const r = this.admit(a.d, tool, cost);
       if (!r.ok) this.calls.add({ device: a.d.id, tool, wiki: about, outcome: r.outcome, code: r.code, detail: r.message, ...(r.session ? { session: r.session } : {}) }, meta);
       return r;
     });
@@ -750,7 +752,13 @@ export class ShapaStore extends DurableObject<Env> {
   // --- write ----------------------------------------------------------------------------------
 
   create(cred: Cred, wiki: string, body: CreateIn): Out<ledger.Created> {
-    return this.act(cred, "save", wiki, (repo, d) => ledger.createRecord(repo, d, wiki, body));
+    return this.act(cred, "save", wiki, (repo, d) => {
+      // A create that also edits or deletes is judged as those tools too: `merge` appends to an existing document (an update) and
+      // `supersedes` retires older rules (a delete), so a profile that denies `update` or `delete` is not got round through `save`.
+      if (body.merge === true && !toolAllowed(d.profile, "update")) throw new ApiError("forbidden", `this device's profile ${JSON.stringify(d.profile?.name ?? "")} does not allow the tool "update", which a merge into an existing document is`);
+      if (body.supersedes?.length && !toolAllowed(d.profile, "delete")) throw new ApiError("forbidden", `this device's profile ${JSON.stringify(d.profile?.name ?? "")} does not allow the tool "delete", which replacing a rule is`);
+      return ledger.createRecord(repo, d, wiki, body);
+    });
   }
 
   patch(cred: Cred, wiki: string, ref: string, patch: PatchIn): Out<ledger.Patched> {
@@ -785,6 +793,6 @@ export class ShapaStore extends DurableObject<Env> {
   }
 
   sync(cred: Cred, wiki: string, req: Parameters<typeof sync>[3]): Out<SyncResponseOut> {
-    return this.act(cred, "sync", wiki, (repo, d) => sync(repo, d, wiki, req));
+    return this.act(cred, "sync", wiki, (repo, d) => sync(repo, d, wiki, req), Math.max(1, Array.isArray(req.ops) ? req.ops.length : 1));
   }
 }

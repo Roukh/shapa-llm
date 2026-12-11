@@ -50,7 +50,7 @@ const DDL: string[] = [
   `CREATE TABLE IF NOT EXISTS attempts (ip TEXT NOT NULL, ts INTEGER NOT NULL)`,
   // The writes of a device with a profile that caps them (profiles.ts): one row per write attempt, kept an hour, so the count
   // is exact over a sliding hour and never more than the cap (a refused attempt writes no row).
-  `CREATE TABLE IF NOT EXISTS write_log (device TEXT NOT NULL, ts INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS write_log (device TEXT NOT NULL, ts INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 1)`,
   `CREATE INDEX IF NOT EXISTS write_log_dev ON write_log (device, ts)`,
   `CREATE INDEX IF NOT EXISTS attempts_ip ON attempts (ip, ts)`,
   // The second factor: one row. `seed` is the active seed and `pending` one awaiting its first code, each AES-GCM sealed

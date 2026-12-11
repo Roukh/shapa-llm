@@ -473,7 +473,9 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
         const { reason: _reason, ...edit } = fields ?? {};
         const stray = strayFields(edit, ["title", "body", "parent", "alias", "git_ref", "verify"]);
         if (stray) return misplaced("ledger_set edit", stray, "fields.title, fields.body, fields.parent, fields.alias, fields.git_ref");
-        const done = await unwrap(s.patch(as("ledger_set"), wiki, id, edit as PatchIn));
+        // An edit through the ledger tool is an edit: judged as the `update` tool, so a profile that denies `update` cannot edit
+        // any record (a rule, a note, a skill) by naming it here instead.
+        const done = await unwrap(s.patch(as("update"), wiki, id, edit as PatchIn));
         if (done.unchanged) return text(`No change: ${done.record.id} already holds that (rev ${done.record.rev}).`);
         return text(`Edited ${done.record.id} (rev ${done.record.rev}).`);
       }),
