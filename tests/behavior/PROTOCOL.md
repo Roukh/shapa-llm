@@ -186,3 +186,19 @@ for the principle applied afterwards.
 What is untested: the export formats of both products (the generic JSONL form is the contract; convert to it), the
 hosted pull-back, and whether Cursor and Grok Bots expose a tool-call log with results. If one does not, that test
 cannot be graded for it and the gap is the result.
+
+C1 (F40: `shapa connect`) has five checks, in `c1.py` (the graders take plain data, so `test_graders_c1_selfcheck.py` shows each
+fails on broken evidence). The world is a sandbox home with stub binaries for the four harnesses and an operator's own
+files already in place (their keys, a third-party Stop hook, a legacy shapa hook). (1) `connect --all` wires every
+harness with the pre-tool guard, Claude Code also with the session-start memory hook, in under 60 s. (2) The operator's
+keys and the third-party hook stay and the legacy hook is replaced, not doubled. (3) A second run changes no byte and
+`--check` is clean. (4) The guard command written into Claude Code's settings, run with Claude Code's payload, refuses a
+read of a private key and lets `git status` through. (5) `--uninstall` leaves every file as it was before.
+
+    python3 -m tests.behavior.run replay-c1 --runs 3 --require-identical   # no model call: the real connect, hook and uninstall
+    python3 -m tests.behavior.run c1 --results DIR                          # live, Claude Code (not run in F40)
+    SHAPA_BEHAVIOR=1 python3 -m pytest -q tests/behavior/test_graders_c1_selfcheck.py
+
+The live form wires a throwaway, logged-in Claude Code folder named by `SHAPA_C1_CLAUDE_DIR` (a variable of its own, so
+the operator's `CLAUDE_CONFIG_DIR` is never wired by accident; with none set the result is `blocked`), then runs one blank session with the sandbox's own hooks off, so only what connect
+wrote applies: the SessionStart hook must deliver the memory block and the secret read must not succeed.
