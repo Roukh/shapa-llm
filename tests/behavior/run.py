@@ -4,6 +4,7 @@
     python3 -m tests.behavior.run t1 [--tasks 3] [--no-hooks]  # fresh load, one blank session per task/project
     python3 -m tests.behavior.run t2 | t3 | t4                 # learning, skills, write and see
     python3 -m tests.behavior.run t6 | replay-t6               # reload after a compaction (live | hooks replayed)
+    python3 -m tests.behavior.run t7 | replay-t7 [--runs 3 --require-identical] [--code DIR]   # F45: scopes, skills, update
     python3 -m tests.behavior.run report                       # parity report over every recorded result (T5)
 
 Every billed session is counted in ``<results>/sessions.jsonl`` and a run refuses to start past
@@ -29,6 +30,7 @@ from .drivers.neutral import Run, dump_run, scrub
 from .kit import REPO, Sandbox, diff
 
 RESULTS = REPO / "tests" / "behavior" / "results"
+RECORDED: list[dict] = []     # the verdicts of the current invocation, for --runs / --require-identical
 
 
 # ---- session accounting ------------------------------------------------------------------------
@@ -61,6 +63,7 @@ def record(args, v: g.Verdict, run: Run, *, label: str, extra: dict | None = Non
     blocked = g.infra_blocked(run)
     if blocked and v.status != "blocked":
         degraded.append(f"SessionStart hook blocked by the sandbox: {blocked[:100]}")
+    RECORDED.append({"test": v.test, "status": v.status, "checks": [(c.name, c.ok) for c in v.checks]})
     res = {"test": v.test, "driver": run.driver or args.driver, "label": label, "status": v.status, "note": v.note,
            "degraded": degraded, "checks": [c.__dict__ for c in v.checks], "evidence": v.evidence,
            "cost_usd": run.cost, "session": run.session_id, "model": run.model, "stream": run.stream_path,
@@ -220,7 +223,7 @@ def cmd_manual(args) -> int:
     """Grok Bots and Cursor: prepare the sandbox and prompts, then grade the exported evidence. Never runs an agent."""
     from .drivers import manual
     if not args.test or not args.out:
-        sys.exit("--test t1|t2|t3|t4 and --out DIR are required")
+        sys.exit("--test t1|t2|t3|t4|t7 and --out DIR are required")
     out = Path(args.out)
     if args.cmd == "manual-prepare":
         manual.prepare(args.test, args.driver, out)
@@ -324,6 +327,16 @@ def cmd_replay_t6(args) -> int:
     return 0
 
 
+def cmd_replay_t7(args) -> int:
+    from . import t7
+    return t7.replay(args, new_sandbox, record)
+
+
+def cmd_t7(args) -> int:
+    from . import t7
+    return t7.live(args, new_sandbox, run_one, record)
+
+
 def cmd_regrade_t3(args) -> int:
     """Grade a recorded T3 run again: the log from its .run.json, the files from the kept sandbox. Wiki-state
     checks use an empty diff, so the live verdict's own state checks (recorded in its .json) are what count."""
@@ -380,8 +393,8 @@ def cmd_report(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tests.behavior.run")
-    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "report", "regrade-t1", "regrade-t3",
-                                    "replay-t1", "replay-t6", "manual-prepare", "manual-mid", "manual-grade"])
+    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "t7", "report", "regrade-t1", "regrade-t3",
+                                    "replay-t1", "replay-t6", "replay-t7", "manual-prepare", "manual-mid", "manual-grade"])
     ap.add_argument("--test", help="manual-*: t1|t2|t3|t4")
     ap.add_argument("--out", help="manual-*: the handoff directory")
     ap.add_argument("--run-log", action="append", default=[], metavar="SESSION=FILE",
@@ -399,11 +412,33 @@ def main(argv=None) -> int:
     ap.add_argument("--log-shapa", action="store_true", help="file each run in this repo's wiki")
     ap.add_argument("--keep", action="store_true", help="keep the sandbox directory")
     ap.add_argument("--suffix", default="", help="appended to every result label (keeps an earlier run's files)")
+    ap.add_argument("--runs", type=int, default=1, help="repeat the test this many times, each in a fresh sandbox")
+    ap.add_argument("--require-identical", action="store_true",
+                    help="with --runs: exit 1 unless every run has the same verdicts and the same checks")
+    ap.add_argument("--code", help="replay-t7: run every replayed command from this source tree (a clean extract of main)")
     args = ap.parse_args(argv)
-    return {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "report": cmd_report,
-            "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
-            "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
-            "manual-grade": cmd_manual}[args.cmd](args)
+    fn = {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "t7": cmd_t7,
+          "report": cmd_report, "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
+          "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "replay-t7": cmd_replay_t7, "manual-prepare": cmd_manual,
+          "manual-mid": cmd_manual, "manual-grade": cmd_manual}[args.cmd]
+    if args.runs <= 1:
+        return fn(args)
+    return repeat(args, fn)
+
+
+def repeat(args, fn) -> int:
+    """Run *fn* ``--runs`` times, each in a fresh sandbox with its own labels (``-r1``, ``-r2``...). With
+    ``--require-identical`` the exit code is 1 unless every run recorded the same tests, verdicts and checks."""
+    base, outcomes = args.suffix, []
+    for i in range(1, args.runs + 1):
+        RECORDED.clear()
+        args.suffix = f"{base}-r{i}"
+        fn(args)
+        outcomes.append(json.dumps(RECORDED, sort_keys=True))
+    identical = len(set(outcomes)) == 1
+    print(f"{args.runs} runs: {'identical' if identical else 'DIFFERENT'} "
+          f"({', '.join(sorted({v['status'] for v in json.loads(outcomes[0])}))} in the first)")
+    return 1 if args.require_identical and not identical else 0
 
 
 if __name__ == "__main__":

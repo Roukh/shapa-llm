@@ -34,6 +34,44 @@ delivered the principle, the stage-0 rules and the project rule; the log has exa
 not a pass. `replay-t6` grades the delivery and the log half and leaves the last check out (it needs a model). Run `t6`
 and `replay-t6` with `--results DIR` to keep their files out of `results/`.
 
+T7 (F45: stage-0 start, scoped loads, the skills listing, `shapa update`) has five checks, in `graders_t7.py` with
+the worlds in `scenarios_t7.py`. (1) The start carries 100% of the stage-0 rules and no other rule, and says how the
+rest loads. (2) A tool call that touches an action, a service folder (one holding a `.shapa.toml`) or a folder loads
+100% of the records tagged for it, each to its last line, paged with a `SCOPE MORE` line, once per session, none of
+another scope, and again after a compaction. (3) The skills listing returns every skill in pages a client can read,
+with total and page count, and the match for a task names the right skill. (4) The classify step of `shapa update`
+tags untagged rules, memories, skills and workflows with their action, drops and rewrites none, leaves a record with
+no single action untagged, and a second run changes nothing. (5) A blank agent follows the steps: it asks shapa which
+skills fit before it writes and reads the one it needs, and it runs the update and then reads real state to check it.
+
+    python3 -m tests.behavior.run replay-t7 --runs 3 --require-identical   # no model call: the real hook, MCP and CLI commands
+    python3 -m tests.behavior.run replay-t7 --runs 3 --require-identical --code DIR   # same, from DIR (a clean extract of main)
+    python3 -m tests.behavior.run t7 --results DIR                          # live, Claude Code: three blank sessions
+    SHAPA_BEHAVIOR=1 python3 -m pytest -q tests/behavior/test_graders_t7_selfcheck.py   # every grader fails on broken evidence
+
+`--code DIR` builds the world with this checkout and then runs every replayed command from `DIR`, so every check can be
+shown to FAIL without the change: `git archive origin/main | tar -x -C DIR`. On origin/main the start carries every
+rule, no scope hook or `scope` command exists, the skills list is one block over a client's limit with no count, and
+`shapa update` has no classify step. `--runs N` repeats a test in fresh sandboxes (labels `-r1`...); `--require-identical`
+exits 1 unless every run has the same verdicts and checks (F42's flag of the same name replaces this one at merge).
+Check 5 and the live half of check 2 need a model: `replay-t7` leaves them out and `t7` grades them from the stream (the
+hook outputs and the tool-call log), never from what the agent said.
+
+Live commands for the three drivers (each runs in a fresh sandbox, never the operator's wiki):
+
+- Claude Code (automatic, from a shell where Claude Code can write `<config dir>/session-env/`; in a sandboxed agent
+  shell every SessionStart hook fails with `EROFS` and the run is `blocked`): `python3 -m tests.behavior.run t7 --results DIR`.
+- Cursor (manual): `python3 -m tests.behavior.run manual-prepare --test t7 --driver cursor --out DIR` prints the three
+  sessions (work, skill, update); open the sandbox project, register the MCP server `command: <sandbox>/bin/shapa`,
+  `args: [mcp]`, send each prompt in a blank session, export each tool-call log, then
+  `python3 -m tests.behavior.run manual-grade --test t7 --driver cursor --out DIR --run-log work=a.jsonl --run-log skill=b.jsonl --run-log update=c.jsonl`.
+  Cursor has no shapa session-start or scope hook, so checks 1 and 2 fail there unless the hooks of
+  `shapa reload hooks cursor` are merged in: the failure is the finding.
+- Grok Bot (manual, hosted store): the same `manual-prepare --test t7 --driver grok-bots --out DIR`; from the sandbox run
+  `<sandbox>/bin/shapa remote sync --key behavior-<random>` once with a throwaway key, point the bot at the hosted MCP
+  URL (`shapa remote mcp`, token from `$SHAPA_MCP_TOKEN`), send the prompts, then `manual-grade --driver grok-bots`. The
+  bot must call `session_start`, `scope_load` and `skills` (paged) itself. Delete the throwaway key and the sandbox after.
+
 The session is blank: `--setting-sources project --disable-slash-commands --strict-mcp-config`, the machine's
 CLAUDE.md files and auto-memory switched off, no resumed context. What a normal install adds is wired back from the
 sandbox only: the hooks of `install.sh`, the `shapa` MCP server, and shapa's own system prompt
