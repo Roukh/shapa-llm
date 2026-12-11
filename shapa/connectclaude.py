@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from shapa import connect, connecthooks, harness, policycompile
+from shapa import connect, connecthooks, connectmcp, harness, policycompile
 from shapa.connect import ConnectError, Ctx, Report, Wirer
 from shapa.connecthooks import Spec, chain
 
@@ -145,6 +145,14 @@ class ClaudeWirer(HooksFileWirer):
 
     def specs(self, ctx: Ctx, guard: bool) -> list[Spec]:
         return table(ctx, guard)
+
+    def wire(self, ctx: Ctx, report: Report) -> None:
+        super().wire(ctx, report)
+        connectmcp.wire(ctx, self.id, report)
+
+    def unwire(self, ctx: Ctx, report: Report) -> None:
+        super().unwire(ctx, report)
+        connectmcp.unwire(ctx, self.id, report)
 
 
 def _copy(value):

@@ -203,6 +203,18 @@ class Ctx:
         self._policy = None
         self.notes: list[str] = []
         self.restored: set[Path] = set()   # files an uninstall put back whole: no unwire may touch them again
+        self.state: dict | None = None     # what an earlier run recorded
+        self.mcp_owned: dict[str, set[str]] = {}   # MCP servers this run wrote or adopted, per harness
+
+    def checkpoint(self):
+        return (dict(self.fs.staged), {k: dict(v) for k, v in self.fs.flags.items()}, len(self.actions),
+                {k: set(v) for k, v in self.mcp_owned.items()})
+
+    def rollback(self, cp) -> None:
+        """Drop what one wirer staged: a harness that refuses writes nothing of its own."""
+        self.fs.staged, self.fs.flags = cp[0], cp[1]
+        del self.actions[cp[2]:]
+        self.mcp_owned = cp[3]
 
     def stage(self, path: Path, data, **kw) -> None:
         """Stage a write, unless an uninstall already put the file back to its original bytes."""
@@ -560,6 +572,7 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
     if not names and not (EXTRAS and not opts.no_host):
         return [Report("connect", "skipped", notes=["no agent harness detected: name one with --harness"])], 0
     state = load_state()
+    ctx.state = state
     state_existed = state is not None
     pending: dict[str, bytes] = {}
     tracked = tracked_paths(ctx, names)
@@ -576,17 +589,21 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
     try:
         for name in names:
             report = Report(name)
+            cp = ctx.checkpoint()
             try:
                 WIRERS[name].wire(ctx, report)
             except (ConnectError, HarnessError) as exc:
+                ctx.rollback(cp)
                 report.action, report.reason, report.hint = "refused", str(exc), getattr(exc, "hint", "")
             reports.append(report)
         if not opts.no_host and EXTRAS:
             host = Report("host")
             for extra in EXTRAS:
+                cp = ctx.checkpoint()
                 try:
                     extra.wire(ctx, host)
                 except (ConnectError, HarnessError) as exc:
+                    ctx.rollback(cp)
                     host.action, host.reason, host.hint = "refused", str(exc), getattr(exc, "hint", "")
             reports.append(host)
     except BaseException:
@@ -626,6 +643,8 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
                 _owner(reports, None).notes.append(f"{action.text}: failed ({type(exc).__name__}: {str(exc)[:120]})")
         state["harnesses"] = sorted(set(state.get("harnesses", [])) | {r.harness for r in reports if r.harness in WIRERS and r.action != "refused"})
         if state_existed or changed or any(res.action in ("installed", "updated") for res in prompt_results):
+            for hid, names in ctx.mcp_owned.items():
+                state.setdefault("mcp", {})[hid] = sorted(names)
             record_post(state)
             save_state(state, pending)
     for note in ctx.notes:
@@ -661,6 +680,7 @@ def _rollback_prompt(results, before: dict, ctx: Ctx) -> None:
 
 def _uninstall(ctx: Ctx) -> tuple[list[Report], int]:
     state = load_state()
+    ctx.state = state
     names = [n for n in (targets(ctx) if ctx.opts.harnesses else (state or {}).get("harnesses", [])) if n in WIRERS]
     reports = [Report(n) for n in names]
     host = Report("host")
