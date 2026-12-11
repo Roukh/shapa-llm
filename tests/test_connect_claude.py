@@ -370,3 +370,66 @@ def test_connect_wires_each_stop_hook_to_the_event_it_answers_and_none_of_them_t
     first = on.snapshot()
     go()
     assert on.snapshot() == first
+
+
+# --- gh runs outside the sandbox, behind the guard (J307) ----------------------------------------------------------
+
+GH = "~/.config/gh"
+
+
+def test_no_sandboxed_command_and_no_tool_reads_or_writes_the_gh_config_folder(on):
+    """The folder holds the token file. gh is not a sandbox exception of the compile's own making: the sandbox hides the
+    folder like every other credential folder, so a sandboxed process can neither read nor rewrite it."""
+    go()
+    s = on.settings()
+    fs = s["sandbox"]["filesystem"]
+    assert GH in fs["denyRead"] and f"Read({GH})" in s["permissions"]["deny"] and f"Read({GH}/**)" in s["permissions"]["deny"]
+    for key in ("allowRead", "allowWrite"):
+        assert not [e for e in fs.get(key, []) if "config/gh" in e], key
+    first = on.snapshot()
+    go()
+    assert on.snapshot() == first
+
+
+def test_the_compile_never_excludes_gh_on_its_own(on):
+    go()
+    assert not [e for e in on.settings()["sandbox"].get("excludedCommands", []) if e.split(" ")[0] == "gh"]
+
+
+def test_an_allow_that_opens_the_gh_folder_is_dropped_whoever_wrote_it_and_the_rest_stays(on):
+    """An allowWrite or allowRead naming the folder (the operator's, or one an earlier compile wrote) would let a sandboxed
+    command at the token file: both go, with a note, and an unrelated allow stays."""
+    seed(on, {"sandbox": {"filesystem": {"allowWrite": [GH, "~/work"], "allowRead": [GH, "~/books"], "denyRead": ["~/mine"]}}})
+    reports, _ = go()
+    fs = on.settings()["sandbox"]["filesystem"]
+    assert fs["allowWrite"] == ["~/work"] and fs["allowRead"] == ["~/books"]
+    assert GH in fs["denyRead"] and "~/mine" in fs["denyRead"]
+    assert any("config/gh" in n and "read allow" in n for n in reports[0].notes)
+    assert any("config/gh" in n and "write allow" in n for n in reports[0].notes)
+    first = on.snapshot()
+    go()
+    assert on.snapshot() == first
+
+
+def test_gh_is_excluded_from_the_sandbox_only_when_the_operators_policy_lists_it_and_the_guard_stays_in_front(on):
+    policy(on, '[sandbox]\nexcluded_commands = ["gh"]\n')
+    go()
+    s = on.settings()
+    assert [e for e in s["sandbox"]["excludedCommands"] if e in ("gh", "gh *")] == ["gh", "gh *"]
+    [guard] = [h for g in s["hooks"]["PreToolUse"] for h in g["hooks"] if "hook pretool" in h["command"]]
+    assert guard["command"] == "shapa hook pretool --harness claude"
+    assert GH in s["sandbox"]["filesystem"]["denyRead"]  # excluded commands run outside the sandbox; the folder stays hidden inside it
+    first = on.snapshot()
+    go()
+    assert on.snapshot() == first
+
+
+def test_the_operators_one_line_policy_set_is_what_makes_connect_exclude_gh(on, monkeypatch):
+    """`shapa policy set sandbox.excluded_commands gh --layer global`, then `shapa connect --harness claude-code`."""
+    from shapa import policycmd
+
+    monkeypatch.setattr(policycmd, "refuse_unless_operator", lambda: None)  # the terminal check is the operator's own line
+    policy(on, 'preset = "standard"\n')
+    policycmd.set_value("sandbox.excluded_commands", "gh", layer="global", cwd=on.shapa)
+    go()
+    assert [e for e in on.settings()["sandbox"]["excludedCommands"] if e in ("gh", "gh *")] == ["gh", "gh *"]

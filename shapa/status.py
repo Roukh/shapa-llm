@@ -414,6 +414,12 @@ def render(report: dict, doctor: bool = False) -> str:
         ("codex mcp", "codex_mcp"), ("opencode mcp", "opencode_mcp")) if h.get(key)]
     lines.append("agent harness: " + (", ".join(wired_harnesses) if wired_harnesses else "none connected"))
 
+    gh = (report.get("policy") or {}).get("gh")
+    if gh:
+        where = ("runs outside the sandbox (excluded)" if gh["excluded"] else
+                 "runs inside the sandbox, which hides its login folder" if gh["sandbox"] else "runs with the sandbox off")
+        lines.append(f"gh: {where}; the guard hook {'is wired' if gh['guard_hook'] else 'is NOT wired'}")
+
     prompts = report.get("prompts") or {}
     shown = [p for p in prompts.get("harnesses", []) if p["mode"] != "none"]
     if shown:

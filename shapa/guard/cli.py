@@ -32,6 +32,8 @@ A table can name::
                           holds a secret file; with gitignore = true (the tool skips what git ignores) a secret file the
                           ignore files surely cover is let through, unless the command line has no_ignore_option
     deny_words            any argument equal to one of these (a script that routes to an operator-only task)
+    refuse_expansion      the first verb, and the second of a verb path that `deny` names, are refused when built by
+                          a shell expansion ($VAR, $(...), a backtick), since the check reads the text it is given
 
 Anything a table does not say is allowed: a table can only restrict. A table with an unknown key, or a regex
 that does not compile, raises :class:`PackError` and the engine then denies everything.
@@ -53,7 +55,7 @@ from shapa.policypacks import PackError
 KEYS = {"names", "names_regex", "resolve", "real_path_contains", "strict", "exact_command", "lock_command",
         "value_options", "bool_values", "env_allow", "deny_args", "deny_options", "path_only_options", "operator_verbs",
         "allow", "unlisted_why", "deny", "forms", "help_flags", "subcommand_re", "only_why", "paths", "read_options",
-        "write_options", "read_scope", "nested", "upload_walk", "deny_words", "why"}
+        "write_options", "read_scope", "nested", "upload_walk", "deny_words", "refuse_expansion", "why"}
 DENY_KEYS = {"words", "why", "has_option", "next_in", "next_not_in"}
 PATH_KEYS = {"words", "read_after", "write_after", "count"}
 UPLOAD_KEYS = {"words", "why", "gitignore", "no_ignore_option"}
@@ -117,6 +119,7 @@ class Spec:
         self.allow = set(_strings(raw["allow"], f"{where}: allow")) if "allow" in raw else None
         self.unlisted_why = str(raw.get("unlisted_why", "{verb} is not on the checked list of verbs for this tool"))
         self.deny = self._entries(raw, "deny", DENY_KEYS)
+        self.refuse_expansion = bool(raw.get("refuse_expansion", False))
         self.forms = [list(_strings(form, f"{where}: forms")) for form in raw.get("forms", [])]
         self.help_flags = set(_strings(raw.get("help_flags", ["--help", "-h"]), f"{where}: help_flags"))
         self.subcommand_re = re.compile(str(raw.get("subcommand_re", r"[a-z][a-z0-9-]*")))
@@ -168,6 +171,21 @@ def _positional(args: list, spec: Spec) -> list:
             after_flag = False
             words.append(arg)
     return words
+
+
+def _names_option(arg: str, wanted: list, value_options) -> bool:
+    """``arg`` is one of the ``wanted`` options, alone, as ``--long=value`` or inside a cluster of short flags
+    (``-at`` is ``-a -t``); in a cluster a letter that takes a value ends it (``-hgithub.com``: the rest is the host)."""
+    if arg in wanted or arg.split("=", 1)[0] in wanted:
+        return True
+    if not is_short(arg) or len(arg) < 3:
+        return False
+    for letter in arg[1:]:
+        if f"-{letter}" in wanted:
+            return True
+        if f"-{letter}" in value_options:
+            return False
+    return False
 
 
 def _option_values(args: list, names: set) -> list:
@@ -284,12 +302,15 @@ class Cli:
         words = _positional(args, spec)
         if words:
             verb = words[0]
+            if spec.refuse_expansion and self.built_verb(spec, words):
+                return self.refuse(spec, f"`{spec.label}` is given a verb built by an expansion ({' '.join(words[:2])[:60]}); "
+                                         f"the check reads the text it is given, so write the verb out; {spec.why}")
             if verb in spec.operator_verbs:
                 return self.refuse(spec, f"`{spec.label} {verb}` {spec.operator_verbs[verb]}; {spec.why}")
             if spec.allow is not None and verb not in spec.allow:
                 return self.refuse(spec, spec.unlisted_why.replace("{verb}", verb) + f"; {spec.why} until someone checks it")
             for entry in spec.deny:
-                if self.deny_matches(entry, words, args):
+                if self.deny_matches(entry, words, args, spec.value_options):
                     return self.refuse(spec, f"`{spec.label} {' '.join(entry.get('words', []))}` {entry['why']}; {spec.why}")
             if verb in spec.nested and depth < MAX_NESTING:
                 return self.nested_commands(spec, words[1:], cwd, depth)
@@ -302,7 +323,13 @@ class Cli:
         return None
 
     @staticmethod
-    def deny_matches(entry: dict, words: list, args: list) -> bool:
+    def built_verb(spec: Spec, words: list) -> bool:
+        if _dynamic(words[0]):
+            return True
+        return len(words) > 1 and _dynamic(words[1]) and any(e.get("words", [""])[0] == words[0] for e in spec.deny)
+
+    @staticmethod
+    def deny_matches(entry: dict, words: list, args: list, value_options=frozenset()) -> bool:
         prefix = entry.get("words", [])
         if words[:len(prefix)] != prefix:
             return False
@@ -311,8 +338,7 @@ class Cli:
             return False
         if "next_not_in" in entry and words[len(prefix):len(prefix) + 1] and words[len(prefix)] in entry["next_not_in"]:
             return False
-        if "has_option" in entry and not any(arg in entry["has_option"] or arg.split("=", 1)[0] in entry["has_option"]
-                                             for arg in args):
+        if "has_option" in entry and not any(_names_option(arg, entry["has_option"], value_options) for arg in args):
             return False
         return True
 

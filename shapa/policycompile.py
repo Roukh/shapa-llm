@@ -9,8 +9,8 @@ What is shapa's and what is the operator's. A compiler manages only what the pol
 survive), the sandbox switches the policy sets, and the entries it adds to the lists it owns (``permissions.deny``,
 ``permissions.allow``, ``sandbox.filesystem.denyRead``: the operator's entries stay first, ours are appended).
 Everything else is left as it was. A compile only ever adds restrictions: an ``off`` policy removes shapa's hook
-and touches nothing else. The one thing a compile takes away from the operator's file is a sandbox write allow that
-would reach the shapa device token or a credential folder, with a note.
+and touches nothing else. The one thing a compile takes away from the operator's file is a sandbox write or read allow
+that would reach the shapa device token or a credential folder, with a note.
 
 The lists of secret files, credential folders, the device token and the policy and harness settings files come from
 the public pack ``protect`` (``shapa/assets/policy/protect.toml``); this module names none of them. Those files are
@@ -413,6 +413,15 @@ def claude(policy: policymod.Policy, base=None, device: str = "claude",
             notes.append(f"dropped the write allow {item!r}: it reaches the device token or a credential folder")
         if not allows:
             fs.pop("allowWrite")
+        # a read allow beats the denyRead above for what it names: one that reaches a credential folder (gh's token
+        # file lives in ~/.config/gh) would let a sandboxed command read it
+        reads = fs.get("allowRead")
+        if isinstance(reads, list):
+            for item in [a for a in reads if isinstance(a, str) and _reaches(a, protected, p.root)]:
+                reads.remove(item)
+                notes.append(f"dropped the read allow {item!r}: it reaches the device token or a credential folder")
+            if not reads:
+                fs.pop("allowRead")
         if not fs:
             sb.pop("filesystem")
         if p.network == "none":
