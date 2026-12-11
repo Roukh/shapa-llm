@@ -76,6 +76,11 @@ class HostedDouble:
         self.events = []       # the audit log: dicts as the Worker lists them
         self.reverify_bodies = []  # the places the re-verification requests named ("" when none)
         self.codes_seen = []   # the one-time codes the step-up routes were sent
+        self.profile_bodies = []   # the profile bodies the profile route was sent
+        self.call_log = []     # the per-call log: dicts as the Worker lists them
+        self.call_queries = []  # the query of every /admin/calls request
+        self.last_query = {}
+        self.node_keys = set()  # wikis a repo node of the hierarchy names: removed only with force=1
 
     # -- transport ---------------------------------------------------------------------
     def transport(self, method, url, headers, body, timeout):
@@ -102,12 +107,17 @@ class HostedDouble:
         if path.startswith("/admin/"):
             if bearer != OWNER_KEY:
                 return 401, self.err("unauthorized", "bad owner key")
+            self.last_query = {k: v[0] for k, v in query.items()}
             return self.admin(method, path, body, {k.lower(): v for k, v in headers.items()})
         device = self.device_for(bearer)
         if device is None:
             return 401, self.err("unauthorized", "bad token")
         if path == "/v1/whoami":
             return 200, {"id": device["id"], "name": device["name"], "scopes": device["scopes"]}
+        if path == "/v1/wikis" and method == "GET":
+            return 200, {"wikis": [{"key": w.key, "name": w.name, "kind": w.kind, "origin": w.origin, "created": now_iso(),
+                                    "counts": {"memory": sum(1 for r in w.records.values() if not r.get("deleted"))}}
+                                   for w in self.wikis.values()]}
         m = re.fullmatch(r"/v1/wikis/([^/]+)", path)
         if m and method == "PUT":
             return self.put_wiki(m.group(1), json.loads(body or b"{}"))
@@ -139,10 +149,23 @@ class HostedDouble:
     def admin(self, method, path, body, headers=None):
         headers = headers or {}
         if (path == "/admin/devices" and method == "POST") or path == "/admin/revoke-all" \
-                or re.fullmatch(r"/admin/devices/[^/]+/reverify", path):
+                or re.fullmatch(r"/admin/devices/[^/]+/(reverify|profile)", path) \
+                or (method == "DELETE" and path.startswith("/admin/wikis/")):
             refused = self.step_up(headers)
             if refused:
                 return refused
+        m = re.fullmatch(r"/admin/wikis/([^/]+)", path)
+        if m and method == "DELETE":
+            key = m.group(1)
+            if key == "global":
+                return 409, self.err("conflict", "the global wiki is never removed")
+            if key not in self.wikis:
+                return 404, self.err("not_found", f"no wiki {key}")
+            if key in self.node_keys and self.last_query.get("force") != "1":
+                return 409, self.err("conflict", f"wiki {key} is named by a repo node of the hierarchy: removing it takes force=1")
+            gone = self.wikis.pop(key)
+            return 200, {"removed": key, "records": sum(1 for r in gone.records.values() if not r.get("deleted")),
+                         "node": key in self.node_keys}
         if path == "/admin/totp" and method == "GET":
             return 200, {**self.totp, "key_configured": True}
         if path == "/admin/totp/enroll" and method == "POST":
@@ -174,17 +197,41 @@ class HostedDouble:
             d["verified"] = True
             d["pending_place"] = ""
             return 200, {"device": {"id": d["id"], "verify_expires": "2099-01-15T00:00:00Z"}}
+        m = re.fullmatch(r"/admin/devices/([^/]+)/profile", path)
+        if m and method == "PUT":
+            from shapa import profiles
+
+            d = self.devices.get(m.group(1))
+            if d is None:
+                return 404, self.err("not_found", "no such device")
+            spec = json.loads(body)["profile"]
+            self.profile_bodies.append(dict(spec) if spec else spec)
+            if spec is None:
+                d["profile"] = None
+            else:
+                try:
+                    name = spec.pop("name")
+                    d["profile"] = profiles.resolve(name, spec)
+                except profiles.ProfileError as e:
+                    return 400, self.err("invalid", str(e))
+            return 200, {"device": {k: v for k, v in d.items() if k != "token"}}
         m = re.fullmatch(r"/admin/clients/(.+)", path)
         if m and method == "DELETE":
             return 200, {"revoked": [i for i, d in self.devices.items() if d.get("client_id") == m.group(1)]}
         if path == "/admin/events" and method == "GET":
             return 200, {"events": self.events}
+        if path == "/admin/calls" and method == "GET":
+            self.call_queries.append(dict(self.last_query))
+            keep = [c for c in self.call_log
+                    if (not self.last_query.get("device") or c["device"] == self.last_query["device"])
+                    and (not self.last_query.get("outcome") or c["outcome"] == self.last_query["outcome"])]
+            return 200, {"calls": keep[:int(self.last_query.get("limit", 100))]}
         if path == "/admin/devices" and method == "POST":
             req = json.loads(body)
             did = f"d{len(self.devices) + 1}"
             token = f"shp_{did}_" + "s3cr3t" * 6
             self.devices[did] = {"id": did, "name": req["name"], "scopes": req["scopes"],
-                                 "wikis": req.get("wikis"), "reach": req.get("reach", "full"),
+                                 "wikis": req.get("wikis"), "reach": req.get("reach", "full"), "profile": req.get("profile"),
                                  "token": token, "revoked": False}
             return 200, {"id": did, "token": token, "reach": self.devices[did]["reach"]}
         if path == "/admin/devices" and method == "GET":

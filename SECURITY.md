@@ -18,7 +18,7 @@ service of its own. The areas most worth a security report are:
 - **Hook and MCP commands.** Anything shapa's installed hooks or its MCP
   server (`shapa mcp`) run, construct, or pass to a shell or to a harness
   (Claude Code, Codex, OpenCode) on your behalf.
-- **Config file edits.** `install.sh` and the bootstrap script edit a
+- **Config file edits.** `shapa connect` (which `install.sh` and the bootstrap script call) edits a
   harness's own config (for example Claude Code's `settings.json` or
   Codex's `config.toml`) to register hooks and the MCP server. A report
   that one of these edits is unsafe, overwrites unrelated settings, or

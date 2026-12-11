@@ -10,6 +10,7 @@ import { z } from "zod";
 import { store } from "./auth.js";
 import { ApiError, unwrap } from "./errors.js";
 import { RELOAD_TRIGGERS } from "./instructions.js";
+import { toolAllowed } from "./profiles.js";
 import { LIMITS, PATCH_FIELDS, PATCH_FIELD_NAMES, type PatchIn, type RecordWire } from "./records.js";
 import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
 import type { Cred } from "./store.js";
@@ -17,7 +18,7 @@ import type { Cred } from "./store.js";
 export const SERVER_INSTRUCTIONS =
   "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, the stage-0 rules and memories as compact JSON, and how to write back), " +
   "then call it again with `reload: true` at the start of every new task and after any compaction or summary of your context, " +
-  "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `tasks` for what the operator must do (overall work; a repo's code work is in its ledger, `ledger_list`), `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
+  "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `correction` the moment the operator corrects you, `tasks` for what the operator must do (overall work; a repo's code work is in its ledger, `ledger_list`), `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 const text = (t: string): ToolResult => ({ content: [{ type: "text", text: t }] });
@@ -55,11 +56,20 @@ const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: fals
 const wikiKey = z.string().min(1).max(64).describe("Wiki key: `global`, or a repo wiki's key (see `wikis`).");
 const tags = z.array(z.string().max(80)).max(50).optional().describe("Short labels.");
 
-export function buildServer(env: Env, cred: Cred): McpServer {
+/** `allowed` says which tools this caller's profile offers (all, when it has none): the rest are never listed and cannot be called by name.
+ *  That is the courtesy; the store re-checks every call against the device's own row (`ShapaStore.admit`), which is the rule. */
+export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boolean = () => true): McpServer {
   const s = store(env);
+  /** The credential of one call, naming the tool it is: the store judges a device's profile by it. */
+  const as = (tool: string): Cred => ({ ...cred, tool });
   const server = new McpServer({ name: "shapa", version: "0.1.0" }, { instructions: SERVER_INSTRUCTIONS });
+  const register = ((name: string, config: never, cb: never) => {
+    const t = server.registerTool(name, config, cb);
+    if (!allowed(name)) t.remove();
+    return t;
+  }) as McpServer["registerTool"];
 
-  server.registerTool(
+  register(
     "session_start",
     {
       title: "Start a session",
@@ -79,12 +89,12 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ wiki, full, stage, budget, reload, trigger, text: task }) =>
       guarded(async () => {
-        const r = await unwrap(s.instructions(cred, { ...(wiki ? { wiki } : {}), budget, full, stage, ...(reload ? { reload: trigger, ...(task ? { text: task } : {}) } : {}) }));
+        const r = await unwrap(s.instructions(as("session_start"), { ...(wiki ? { wiki } : {}), budget, full, stage, ...(reload ? { reload: trigger, ...(task ? { text: task } : {}) } : {}) }));
         return text(r.text);
       }),
   );
 
-  server.registerTool(
+  register(
     "focus",
     {
       title: "Read the focus",
@@ -93,10 +103,10 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       inputSchema: z.object({ wiki: wikiKey.default("global") }),
       annotations: READ,
     },
-    ({ wiki }) => guarded(async () => json(await unwrap(s.focus(cred, wiki)))),
+    ({ wiki }) => guarded(async () => json(await unwrap(s.focus(as("focus"), wiki)))),
   );
 
-  server.registerTool(
+  register(
     "focus_set",
     {
       title: "Set the northstar and the fires",
@@ -114,13 +124,13 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       guarded(async () => {
         if (promote !== undefined && (northstar !== undefined || fires !== undefined)) return { isError: true, content: [{ type: "text" as const, text: "invalid: promote cannot be combined with northstar or fires" }] };
         const v = promote !== undefined
-          ? await unwrap(s.promoteFocus(cred, wiki, promote))
-          : await unwrap(s.setFocus(cred, wiki, { ...(northstar !== undefined ? { northstar } : {}), ...(fires !== undefined ? { fires } : {}) }));
+          ? await unwrap(s.promoteFocus(as("focus_set"), wiki, promote))
+          : await unwrap(s.setFocus(as("focus_set"), wiki, { ...(northstar !== undefined ? { northstar } : {}), ...(fires !== undefined ? { fires } : {}) }));
         return json(v);
       }),
   );
 
-  server.registerTool(
+  register(
     "skills",
     {
       title: "List skills",
@@ -130,12 +140,12 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ wiki, page }) =>
       guarded(async () => {
-        const list = await unwrap(s.skillsPage(cred, wiki, page));
+        const list = await unwrap(s.skillsPage(as("skills"), wiki, page));
         return list.total ? json(list) : text("No skills.");
       }),
   );
 
-  server.registerTool(
+  register(
     "skill",
     {
       title: "Read a skill",
@@ -143,10 +153,10 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       inputSchema: z.object({ name: z.string().min(1).max(64), wiki: wikiKey.default("global"), version: z.number().int().min(1).max(999_999).optional() }),
       annotations: READ,
     },
-    ({ name, wiki, version }) => guarded(async () => json(await unwrap(s.skill(cred, wiki, name, version)))),
+    ({ name, wiki, version }) => guarded(async () => json(await unwrap(s.skill(as("skill"), wiki, name, version)))),
   );
 
-  server.registerTool(
+  register(
     "scope_load",
     {
       title: "Load the records of a scope",
@@ -162,10 +172,10 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       }),
       annotations: READ,
     },
-    ({ wiki, action, service, folder, unscoped, page }) => guarded(async () => json(await unwrap(s.scopeLoad(cred, wiki, { actions: action, services: service, folders: folder, unscoped }, page)))),
+    ({ wiki, action, service, folder, unscoped, page }) => guarded(async () => json(await unwrap(s.scopeLoad(as("scope_load"), wiki, { actions: action, services: service, folders: folder, unscoped }, page)))),
   );
 
-  server.registerTool(
+  register(
     "workflows",
     {
       title: "List workflows",
@@ -175,12 +185,12 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ wiki }) =>
       guarded(async () => {
-        const list = await unwrap(s.workflows(cred, wiki));
+        const list = await unwrap(s.workflows(as("workflows"), wiki));
         return list.length ? json(list) : text("No workflows.");
       }),
   );
 
-  server.registerTool(
+  register(
     "workflow",
     {
       title: "Read a workflow",
@@ -188,10 +198,10 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       inputSchema: z.object({ name: z.string().min(1).max(64), wiki: wikiKey.default("global"), version: z.number().int().min(1).max(999_999).optional() }),
       annotations: READ,
     },
-    ({ name, wiki, version }) => guarded(async () => json(await unwrap(s.workflow(cred, wiki, name, version)))),
+    ({ name, wiki, version }) => guarded(async () => json(await unwrap(s.workflow(as("workflow"), wiki, name, version)))),
   );
 
-  server.registerTool(
+  register(
     "workflow_create",
     {
       title: "Create a workflow",
@@ -199,10 +209,10 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       inputSchema: z.object({ name: z.string().min(1).max(64), body: z.string().min(1).max(200_000), wiki: wikiKey.default("global") }),
       annotations: WRITE,
     },
-    ({ name, body, wiki }) => guarded(async () => json(await unwrap(s.createWorkflow(cred, wiki, { name, body })))),
+    ({ name, body, wiki }) => guarded(async () => json(await unwrap(s.createWorkflow(as("workflow_create"), wiki, { name, body })))),
   );
 
-  server.registerTool(
+  register(
     "skill_match",
     {
       title: "Which skills fit this task",
@@ -216,14 +226,14 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ text: task, wiki }) =>
       guarded(async () => {
-        const found = await unwrap(s.skillMatch(cred, task, wiki));
+        const found = await unwrap(s.skillMatch(as("skill_match"), task, wiki));
         return found.length
           ? json(found.map((m) => ({ name: m.name, description: m.description, wiki: m.wiki, reason: m.reason })))
           : text("No skill matches this task.");
       }),
   );
 
-  server.registerTool(
+  register(
     "serial",
     {
       title: "Start a builder session from a serial",
@@ -234,12 +244,12 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ serial }) =>
       guarded(async () => {
-        const r = await unwrap(s.serial(cred, serial.trim()));
+        const r = await unwrap(s.serial(as("serial"), serial.trim()));
         return r.resolved ? text(r.text) : { isError: true, content: [{ type: "text" as const, text: r.text }] };
       }),
   );
 
-  server.registerTool(
+  register(
     "search",
     {
       title: "Search memory",
@@ -257,13 +267,13 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     ({ query, k, wiki, types, tags: wanted }) =>
       guarded(async () => {
         if (!query.trim() && !wanted?.length) return { isError: true, content: [{ type: "text" as const, text: "invalid: give query (words), tags, or both" }] };
-        const r = await unwrap(s.search(cred, { query, k, ...(wiki ? { wiki } : {}), ...(types ? { types } : {}), ...(wanted ? { tags: wanted } : {}) }));
+        const r = await unwrap(s.search(as("search"), { query, k, ...(wiki ? { wiki } : {}), ...(types ? { types } : {}), ...(wanted ? { tags: wanted } : {}) }));
         if (!r.results.length) return text("No matches.");
         return text(r.results.map((h) => `${h.wiki}/${h.id} [${h.type}] ${h.summary}`).join("\n"));
       }),
   );
 
-  server.registerTool(
+  register(
     "get",
     {
       title: "Get a record",
@@ -273,12 +283,12 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ id, wiki }) =>
       guarded(async () => {
-        const r = await unwrap(s.get(cred, id, wiki));
+        const r = await unwrap(s.get(as("get"), id, wiki));
         return r.matches.length ? json(r.matches) : text(`No record ${id}.`);
       }),
   );
 
-  server.registerTool(
+  register(
     "save",
     {
       title: "Save a memory, rule, issue, idea, decision, task, document or note",
@@ -303,14 +313,34 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       guarded(async () => {
         const stray = strayFields(rest, SAVE_FIELDS);
         if (stray) return misplaced("save", stray, `wiki, type, ${SAVE_FIELDS.join(", ")}`);
-        const { record, created, notice, warnings, superseded } = await unwrap(s.create(cred, wiki, { type, ...rest }));
+        const { record, created, notice, warnings, superseded } = await unwrap(s.create(as("save"), wiki, { type, ...rest }));
         const note = (notice ? ` (${notice})` : "") + (warnings?.length ? ` Warning: ${warnings.join(" ")}` : "") + (superseded?.length ? ` Superseded ${superseded.join(", ")} (deleted; the old text is in this rule's evidence).` : "");
         if (!created && type === "document") return text(`Merged into ${record.id} in ${wiki} as a section.${note}`);
         return text(`${created ? "Saved" : "Already saved as"} ${record.id} in ${wiki}.${note}`);
       }),
   );
 
-  server.registerTool(
+  register(
+    "correction",
+    {
+      title: "File a correction the operator gave you",
+      description:
+        "Call this the moment the operator corrects you or states how they want work done, so the learning loop never repeats the mistake: give `text`, the operator's own words (a sentence or two, as they said it, not your summary of it) and optionally `before`, what you had just said or done. The server files an issue row tagged for the learning loop in `wiki` (a repo wiki's key, or `global`) and records this device as its writer; you set no tag. The same words filed twice are one row; the device profile's write quota is the only limit. Never file your own opinion or a rule you made up: a standing rule you propose goes through `save` (type rule). Not held back by the skill gate.",
+      inputSchema: z.object({
+        wiki: wikiKey,
+        text: z.string().min(1).max(2000).describe("The operator's words, verbatim: the correction."),
+        before: z.string().max(1000).optional().describe("What you had said or done just before, in a sentence."),
+      }).strict(),
+      annotations: { ...WRITE, idempotentHint: true },
+    },
+    ({ wiki, text: said, before }) =>
+      guarded(async () => {
+        const { id, created, warnings } = await unwrap(s.correction(as("correction"), wiki, { text: said, ...(before !== undefined ? { before } : {}) }));
+        return text(`${created ? `Filed correction ${id} in ${wiki}.` : `Already filed${id ? ` as ${id}` : ""} in ${wiki}.`}${warnings?.length ? ` Warning: ${warnings.join(" ")}` : ""}`);
+      }),
+  );
+
+  register(
     "update",
     {
       title: "Update a record",
@@ -335,13 +365,13 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       guarded(async () => {
         const stray = strayFields(patch, PATCH_FIELDS);
         if (stray) return misplaced("update", stray, `wiki, id and ${PATCH_FIELD_NAMES}`);
-        const { record: r, notice, warnings, unchanged }: { record: RecordWire; notice?: string; warnings?: string[]; unchanged?: true } = await unwrap(s.patch(cred, wiki, id, patch as PatchIn));
+        const { record: r, notice, warnings, unchanged }: { record: RecordWire; notice?: string; warnings?: string[]; unchanged?: true } = await unwrap(s.patch(as("update"), wiki, id, patch as PatchIn));
         if (unchanged) return text(`No change: ${r.id} in ${wiki} already holds that (rev ${r.rev}).`);
         return text(`Updated ${r.id} in ${wiki} (rev ${r.rev}).${notice ? ` (${notice})` : ""}${warnings?.length ? ` Warning: ${warnings.join(" ")}` : ""}`);
       }),
   );
 
-  server.registerTool(
+  register(
     "delete",
     {
       title: "Delete a record",
@@ -354,12 +384,12 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       guarded(async () => {
         const extra = strayFields(stray, []);
         if (extra) return misplaced("delete", extra, "wiki, id and survivor");
-        const r = await unwrap(s.removeOwn(cred, wiki, id, survivor));
+        const r = await unwrap(s.removeOwn(as("delete"), wiki, id, survivor));
         return text(`Deleted ${r.id} in ${wiki}${(r.data as Record<string, unknown>)["survivor"] ? ` (survivor ${String((r.data as Record<string, unknown>)["survivor"])}, logged on the tombstone)` : ""}.`);
       }),
   );
 
-  server.registerTool(
+  register(
     "ledger_list",
     {
       title: "List live work",
@@ -369,7 +399,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ wiki }) =>
       guarded(async () => {
-        const all = await unwrap(s.ledger(cred, wiki));
+        const all = await unwrap(s.ledger(as("ledger_list"), wiki));
         const lines: string[] = [];
         const walk = (nodes: { id: string; type: string; title: string; status: string; claimed_by: string | null; children: unknown[] }[], depth: number) => {
           for (const n of nodes) {
@@ -386,7 +416,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       }),
   );
 
-  server.registerTool(
+  register(
     "ledger_add",
     {
       title: "Add a feature, job or task",
@@ -403,12 +433,12 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ wiki, kind, ...rest }) =>
       guarded(async () => {
-        const { record } = await unwrap(s.create(cred, wiki, { type: kind, ...rest }));
+        const { record } = await unwrap(s.create(as("ledger_add"), wiki, { type: kind, ...rest }));
         return text(`Added ${record.id} in ${wiki}.`);
       }),
   );
 
-  server.registerTool(
+  register(
     "ledger_set",
     {
       title: "Claim, release, close or edit a ledger item",
@@ -434,22 +464,24 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ wiki, id, action, fields }) =>
       guarded(async () => {
-        if (action === "claim") return text(`Claimed ${(await unwrap(s.claim(cred, wiki, id))).id}.`);
-        if (action === "release") return text(`Released ${(await unwrap(s.release(cred, wiki, id))).id}.`);
+        if (action === "claim") return text(`Claimed ${(await unwrap(s.claim(as("ledger_set"), wiki, id))).id}.`);
+        if (action === "release") return text(`Released ${(await unwrap(s.release(as("ledger_set"), wiki, id))).id}.`);
         if (action === "close") {
-          const r = await unwrap(s.close(cred, wiki, id, fields?.reason ?? "agent", fields?.git_ref ?? undefined));
+          const r = await unwrap(s.close(as("ledger_set"), wiki, id, fields?.reason ?? "agent", fields?.git_ref ?? undefined));
           return text(r.closed.length ? `Closed ${r.closed.join(", ")}.` : `${r.record.id} was already closed.`);
         }
         const { reason: _reason, ...edit } = fields ?? {};
         const stray = strayFields(edit, ["title", "body", "parent", "alias", "git_ref", "verify"]);
         if (stray) return misplaced("ledger_set edit", stray, "fields.title, fields.body, fields.parent, fields.alias, fields.git_ref");
-        const done = await unwrap(s.patch(cred, wiki, id, edit as PatchIn));
+        // An edit through the ledger tool is an edit: judged as the `update` tool, so a profile that denies `update` cannot edit
+        // any record (a rule, a note, a skill) by naming it here instead.
+        const done = await unwrap(s.patch(as("update"), wiki, id, edit as PatchIn));
         if (done.unchanged) return text(`No change: ${done.record.id} already holds that (rev ${done.record.rev}).`);
         return text(`Edited ${done.record.id} (rev ${done.record.rev}).`);
       }),
   );
 
-  server.registerTool(
+  register(
     "tags",
     {
       title: "The tag index",
@@ -459,13 +491,13 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ wiki, prefix, system, limit }) =>
       guarded(async () => {
-        const r = await unwrap(s.tags(cred, { ...(wiki ? { wiki } : {}), ...(prefix ? { prefix } : {}), system, limit }));
+        const r = await unwrap(s.tags(as("tags"), { ...(wiki ? { wiki } : {}), ...(prefix ? { prefix } : {}), system, limit }));
         if (!r.tags.length) return text("No tags.");
         return text(r.tags.map((t) => `${t.tag} (${t.total}): ${Object.entries(t.counts).map(([k, n]) => `${k} ${n}`).join(", ")}`).join("\n"));
       }),
   );
 
-  server.registerTool(
+  register(
     "related",
     {
       title: "Records related to one",
@@ -475,13 +507,13 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ id, wiki, limit }) =>
       guarded(async () => {
-        const r = await unwrap(s.related(cred, wiki, id, limit));
+        const r = await unwrap(s.related(as("related"), wiki, id, limit));
         if (!r.related.length) return text(`Nothing is related to ${r.id}.`);
         return text(r.related.map((h) => `${h.id} [${h.type}] ${h.summary} (${h.via === "link" ? "linked" : `${h.shared} shared tags`})`).join("\n"));
       }),
   );
 
-  server.registerTool(
+  register(
     "tasks",
     {
       title: "The overall task list",
@@ -494,14 +526,14 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ owner, status, project, wiki }) =>
       guarded(async () => {
-        const r = await unwrap(s.tasks(cred, { owner, status, ...(project ? { project } : {}), ...(wiki ? { wiki } : {}) }));
+        const r = await unwrap(s.tasks(as("tasks"), { owner, status, ...(project ? { project } : {}), ...(wiki ? { wiki } : {}) }));
         if (!r.tasks.length) return text(`No ${status === "all" ? "" : `${status} `}${owner} tasks.`);
         const lines = r.tasks.map((t) => `${t.wiki}/${t.id} ${t.title}${t.project ? ` [${t.project}]` : ""}${t.status === "claimed" ? " (claimed)" : ""}${t.status === "closed" ? " (closed)" : ""}`);
         return text(`${r.total} ${status === "all" ? "" : `${status} `}${owner} tasks${r.total > r.tasks.length ? ` (first ${r.tasks.length})` : ""}:\n${lines.join("\n")}`);
       }),
   );
 
-  server.registerTool(
+  register(
     "projects",
     {
       title: "List projects",
@@ -511,12 +543,12 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ wiki }) =>
       guarded(async () => {
-        const r = await unwrap(s.projects(cred, wiki));
+        const r = await unwrap(s.projects(as("projects"), wiki));
         return r.projects.length ? json(r) : text("No projects.");
       }),
   );
 
-  server.registerTool(
+  register(
     "project",
     {
       title: "Read a project",
@@ -524,10 +556,10 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       inputSchema: z.object({ key: z.string().min(1).max(120), wiki: wikiKey.default("global") }),
       annotations: READ,
     },
-    ({ key, wiki }) => guarded(async () => json(await unwrap(s.project(cred, key, wiki)))),
+    ({ key, wiki }) => guarded(async () => json(await unwrap(s.project(as("project"), key, wiki)))),
   );
 
-  server.registerTool(
+  register(
     "project_new",
     {
       title: "Create a project file",
@@ -537,12 +569,12 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ key, title, wiki }) =>
       guarded(async () => {
-        const r = await unwrap(s.projectNew(cred, key, wiki, title));
+        const r = await unwrap(s.projectNew(as("project_new"), key, wiki, title));
         return text(`${r.created ? "Created" : "Already there:"} project ${key} in ${wiki} (${r.project.document?.id ?? "no file"}).`);
       }),
   );
 
-  server.registerTool(
+  register(
     "project_add",
     {
       title: "Add an item to a project file",
@@ -552,12 +584,12 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     },
     ({ key, section, text: item, wiki }) =>
       guarded(async () => {
-        const r = await unwrap(s.projectAdd(cred, key, wiki, section, item));
+        const r = await unwrap(s.projectAdd(as("project_add"), key, wiki, section, item));
         return text(r.added ? `Added item ${r.n} to ${r.section} of ${key}.` : `Item ${r.n} of ${r.section} already holds that text.`);
       }),
   );
 
-  server.registerTool(
+  register(
     "wikis",
     {
       title: "List wikis",
@@ -565,16 +597,20 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       inputSchema: z.object({}),
       annotations: READ,
     },
-    () => guarded(async () => json(await unwrap(s.wikis(cred)))),
+    () => guarded(async () => json(await unwrap(s.wikis(as("wikis"))))),
   );
 
   return server;
 }
 
 /** Serve one MCP request for an authenticated caller. */
-export function serveMcp(request: Request, env: Env, ctx: ExecutionContext, cred: Cred): Promise<Response> {
+export async function serveMcp(request: Request, env: Env, ctx: ExecutionContext, cred: Cred): Promise<Response> {
   const host = new URL(request.url).hostname;
-  const handler = createMcpHandler(() => buildServer(env, cred), {
+  // The tools this device's profile offers (the owner's narrowing; none by default). A credential the store no longer knows is
+  // offered nothing extra: the call itself is refused by the store.
+  const policy = await store(env).toolPolicy(cred);
+  const allow = policy.ok ? policy.value : null;
+  const handler = createMcpHandler(() => buildServer(env, cred, (tool) => allow === null || toolAllowed(allow, tool)), {
     route: "/mcp",
     allowedHostnames: [host],
     allowedOriginHostnames: [host],

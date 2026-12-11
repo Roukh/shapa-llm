@@ -45,7 +45,7 @@ from shapa.score import score_meta
 #: amortize. Opt-in, not default-on, so importing/calling `bootstrap.main`
 #: from the test suite (which does so directly, in-process, many times)
 #: never spawns a real background process unless a test explicitly asks for
-#: that - see `_maybe_autostart_daemons`'s docstring. `install.sh` sets this
+#: that - see `_maybe_autostart_daemons`'s docstring. `shapa connect` sets this
 #: for a real install's SessionStart hook command.
 AUTOSTART_ENV_VAR = "SHAPA_SERVE_AUTOSTART"
 

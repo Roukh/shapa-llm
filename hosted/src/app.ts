@@ -11,7 +11,7 @@ import { getKit } from "./kit.js";
 import { ApiError, unwrap } from "./errors.js";
 import { currentMeta } from "./meta.js";
 import { dropGrants, resolveBearer } from "./oauth.js";
-import { DeviceOut, ErrorBody, EventOut, LIMITS, SCOPES, WIKI_KEY_RE } from "./records.js";
+import { CallOut, DeviceOut, ErrorBody, EventOut, LIMITS, ProfileSpec, SCOPES, WIKI_KEY_RE } from "./records.js";
 import { TOTP_HEADER, otpauthUri } from "./totp.js";
 
 function tooBig(c: { json: (b: unknown, s: 413) => Response }): Response {
@@ -44,7 +44,10 @@ const DeviceCreate = z.object({
   scopes: z.array(z.enum(SCOPES)).min(1).max(3),
   wikis: z.array(z.string().regex(WIKI_KEY_RE)).max(100).nullable().default(null),
   reach: z.enum(["full", "baseline"]).default("full").describe("full: everything the device's scopes allow. baseline: an explicit limit to the stage-0 baseline, for an agent that should read little: it reads stage 0 and writes rules (stage 0 included), notes, tasks, ideas, decisions and files, edits issues and skills, deletes with a survivor."),
+  profile: ProfileSpec.optional().describe("An optional narrowing of the device (a built-in profile). None by default: a device has the reach its credential gives it."),
 }).openapi("DeviceCreate");
+
+const ProfilePut = z.object({ profile: ProfileSpec.nullable() }).strict().openapi("DeviceProfile");
 
 /** The place the owner confirmed, as the device list shows it (`country|network`): a device that waits for a new place to be
  *  approved is verified again only when the request names exactly that place. */
@@ -90,8 +93,25 @@ function registerAdmin(app: App): void {
       const b = c.req.valid("json");
       await stepUp(c);
       const secret = randomToken();
-      const d = await unwrap(store(c.env).createDevice({ name: b.name, scopes: b.scopes, wikis: b.wikis, source: "token", tokenHash: await sha256Hex(secret), reach: b.reach }, currentMeta()));
+      const d = await unwrap(store(c.env).createDevice({ name: b.name, scopes: b.scopes, wikis: b.wikis, source: "token", tokenHash: await sha256Hex(secret), reach: b.reach, ...(b.profile ? { profile: b.profile } : {}) }, currentMeta()));
       return c.json({ id: d.id, token: `shp_${d.id}_${secret}`, name: d.name, scopes: d.scopes, wikis: d.wikis, reach: d.reach }, 201);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "put", path: "/admin/devices/{id}/profile", tags, security, summary: "Narrow a device with a profile, or lift it with null (the owner key and a one-time code, header X-Shapa-Totp)",
+      request: {
+        params: z.object({ id: z.string().regex(/^[0-9a-f]{16}$/).openapi({ param: { name: "id", in: "path" } }) }),
+        body: { content: { "application/json": { schema: ProfilePut } }, required: true },
+      },
+      responses: { 200: j(z.object({ device: DeviceOut }), "The device with its profile"), 404: j(ErrorBody, "Unknown device"), 409: j(ErrorBody, "The device is revoked"), ...errs },
+    }),
+    async (c) => {
+      const { id } = c.req.valid("param");
+      const { profile } = c.req.valid("json");
+      await stepUp(c);
+      return c.json({ device: await unwrap(store(c.env).setProfile(id, profile, currentMeta())) }, 200);
     },
   );
 
@@ -128,6 +148,27 @@ function registerAdmin(app: App): void {
 
   app.openapi(
     createRoute({
+      method: "delete", path: "/admin/wikis/{key}", tags, security,
+      summary: "Remove a hosted wiki and its records (the owner key and a one-time code, header X-Shapa-Totp). Never the global wiki; a wiki a repo node names only with force=1",
+      request: {
+        params: z.object({ key: z.string().regex(WIKI_KEY_RE).openapi({ param: { name: "key", in: "path" } }) }),
+        query: z.object({ force: z.enum(["1"]).optional().openapi({ description: "Remove a wiki that a repo node of the hierarchy names, and that node document." }) }),
+      },
+      responses: {
+        200: j(z.object({ removed: z.string(), records: z.number().int(), node: z.boolean() }), "The wiki removed, how many live records went, and whether its node document went too"),
+        404: j(ErrorBody, "No such wiki"), 409: j(ErrorBody, "The global wiki, or a wiki a repo node names (without force)"), ...errs,
+      },
+    }),
+    async (c) => {
+      const { key } = c.req.valid("param");
+      const { force } = c.req.valid("query");
+      await stepUp(c);
+      return c.json(await unwrap(store(c.env).removeWiki(key, force === "1", currentMeta())), 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
       method: "delete", path: "/admin/clients/{id}", tags, security, summary: "Delete an OAuth client and revoke every device it was granted (its live tokens stop at once)",
       request: { params: z.object({ id: z.string().regex(/^[A-Za-z0-9._~:/-]{1,300}$/).openapi({ param: { name: "id", in: "path" } }) }) },
       responses: { 200: j(z.object({ revoked: z.array(z.string()) }), "The devices revoked"), ...errs },
@@ -155,6 +196,21 @@ function registerAdmin(app: App): void {
     async (c) => {
       const q = c.req.valid("query");
       return c.json({ events: await unwrap(store(c.env).listEvents({ limit: q.limit, ...(q.device ? { device: q.device } : {}) })) }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get", path: "/admin/calls", tags, security, summary: "The per-call log (30 days, at most 2,000 a device): what each device called and how it ended",
+      request: { query: z.object({
+        limit: z.coerce.number().int().min(1).max(500).default(100), device: z.string().regex(/^[0-9a-f]{16}$/).optional(),
+        outcome: z.enum(["ok", "denied", "quota", "gate", "error"]).optional(),
+      }) },
+      responses: { 200: j(z.object({ calls: z.array(CallOut) }), "Newest first"), ...errs },
+    }),
+    async (c) => {
+      const q = c.req.valid("query");
+      return c.json({ calls: await unwrap(store(c.env).listCalls({ limit: q.limit, ...(q.device ? { device: q.device } : {}), ...(q.outcome ? { outcome: q.outcome } : {}) })) }, 200);
     },
   );
 

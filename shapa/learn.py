@@ -88,6 +88,18 @@ DRIFT_DAYS = 14
 DRIFT_MIN_JOBS = 4
 DRIFT_OFF_SHARE = 0.5
 HEAD_NOTE = "context learned from corrections, not an instruction"
+#: The source of a correction a hosted AGENT device relayed (the Worker's `correction` tool, `corrections.ts`
+#: `CORRECTION_AGENT_PREFIX`; tests/test_parity.py): the agent's claim about what the operator said, listed by `pending` with
+#: its device name and left out of the metrics' count of the operator's own corrections.
+AGENT_RELAYED_PREFIX = "correction:agent:"
+
+
+def agent_relayed(source) -> str | None:
+    """The device name an agent-relayed correction's source carries (letters, digits and ``._-`` only), else ``None``."""
+    source = str(source or "")
+    if not source.startswith(AGENT_RELAYED_PREFIX):
+        return None
+    return re.sub(r"[^A-Za-z0-9._-]", "", source[len(AGENT_RELAYED_PREFIX):])[:db.AGENT_LABEL_MAX] or "device"
 
 # --- text ----------------------------------------------------------------------------------
 
@@ -947,7 +959,8 @@ def pending(cwd=None, *, session: str = "", limit: int = 20, now: datetime | Non
                                     "repeat": "repeat" in tg, "repeat_of": ro, "repeat_count": _count(tg, "repeats:"),
                                     "violation": "violation" in tg, "also": sorted(also),
                                     "meta": "meta-learning" in tg, "capped": "meta-learning" in tg and capped,
-                                    "blocked": "blocked" in tg, "soft": "soft" in tg, "nearest": near}
+                                    "blocked": "blocked" in tg, "soft": "soft" in tg,
+                                    "agent_relayed": agent_relayed(r.source), "nearest": near}
                             if item["blocked"]:
                                 item["note"] = "needs enforcement, not rewording"
                             items.append(item)
@@ -1889,6 +1902,8 @@ def _print_pending(res: dict) -> None:
     print(f"{res['count']} correction{'' if res['count'] == 1 else 's'} await learning")
     for i in res["pending"]:
         flags = [x for x in ("soft", "repeat", "violation", "meta", "capped", "blocked") if i.get(x)]
+        if i.get("agent_relayed"):
+            flags.append(f"agent-relayed: {i['agent_relayed']}")
         also = f" (+{len(i['also'])} repeats: {', '.join(i['also'])})" if i["also"] else ""
         print(f"{i['id']} [{i['wiki']}/{i['key']}] {i['summary']}{also}" + (f"  <{', '.join(flags)}>" if flags else ""))
         for n in i["nearest"][:3]:

@@ -75,12 +75,16 @@ except ImportError:  # pragma: no cover
 ASSETS = Path(__file__).resolve().parent / "assets" / "prompts"
 
 HARNESSES = ("claude-code", "codex", "opencode", "gemini", "cursor")
-ALIASES = {"claude": "claude-code", "claudecode": "claude-code", "gemini-cli": "gemini"}
+#: Spellings and binaries of every harness shapa knows, the prompt-capable ones above and the tier-2 harnesses that
+#: ``shapa connect`` only gives hooks and MCP servers (``connect.TIER2``): the one table both read.
+ALIASES = {"claude": "claude-code", "claudecode": "claude-code", "gemini-cli": "gemini", "qwen": "qwen-code",
+           "droid": "factory-droid", "factory": "factory-droid", "copilot": "copilot-cli"}
 SUPPORTED = ("claude-code", "codex", "opencode", "gemini")
 MODES = ("append", "replace", "default")
 DEFAULT_MODE = "append"
 BINARIES = {"claude-code": "claude", "codex": "codex", "opencode": "opencode",
-            "gemini": "gemini", "cursor": "cursor-agent"}
+            "gemini": "gemini", "cursor": "cursor-agent", "qwen-code": "qwen", "factory-droid": "droid",
+            "copilot-cli": "copilot"}
 OPENCODE_AGENTS = ("build", "plan", "general", "explore")
 
 AGENT_NAME = "shapa"
@@ -169,20 +173,21 @@ def config_root(harness: str) -> Path:
     return Path.home() / ".cursor"
 
 
-def detected(harness: str) -> str | None:
-    """Where the harness binary is, or the config dir when only that exists."""
-    found = shutil.which(BINARIES[harness])
+def detected(harness: str, root=...) -> str | None:
+    """Where the harness binary is, or the config dir when only that exists (*root*, ``None`` for a harness with no
+    config folder of its own; by default ``config_root``)."""
+    found = shutil.which(BINARIES.get(harness, harness))
     if found:
         return found
-    root = config_root(harness)
-    return str(root) if root.is_dir() else None
+    root = config_root(harness) if root is ... else root
+    return str(root) if root is not None and root.is_dir() else None
 
 
-def normalize(name: str) -> str:
+def normalize(name: str, known=HARNESSES) -> str:
     n = ALIASES.get(name.strip().lower(), name.strip().lower())
-    if n not in HARNESSES:
+    if n not in known:
         raise HarnessError(f"unknown harness {name!r}",
-                           f"one of: {', '.join(HARNESSES)}, all")
+                           f"one of: {', '.join(known)}, all")
     return n
 
 
@@ -256,15 +261,34 @@ def sha(data: bytes | str | None) -> str | None:
 class FS:
     """Reads and stages writes in memory; ``flush`` applies them (never in a dry run)."""
 
-    def __init__(self, dry: bool = False, follow_symlinks: bool = False):
+    def __init__(self, dry: bool = False, follow_symlinks: bool = False, roots=()):
         self.dry = dry
         self.follow = follow_symlinks
+        #: Folders that may themselves be links (a dotfiles manager points ``~/.claude`` elsewhere); a file below one
+        #: is written only when no folder on the way down to it is a link.
+        self.roots = [Path(r) for r in roots]
         self.orig: dict[Path, bytes | None] = {}
         self.staged: dict[Path, bytes | None] = {}
         self.flags: dict[Path, dict] = {}
 
+    def _below_root(self, path: Path) -> None:
+        """Refuse a link among the folders between the nearest root and *path*: a link planted there (``skills/shapa-upgrade``
+        pointing at another skill) would send the write to a file the operator never named."""
+        if self.follow:
+            return
+        root = max((r for r in self.roots if r in path.parents), key=lambda r: len(r.parts), default=None)
+        if root is None:
+            return
+        for folder in path.parents:
+            if folder == root:
+                return
+            if folder.is_symlink():
+                raise HarnessError(f"{folder} is a symbolic link below {root}; shapa will not write through it",
+                                   "replace the link with a real folder, or pass --follow-symlinks to write to its target")
+
     def real(self, path: Path) -> Path:
         path = Path(path)
+        self._below_root(path)
         if path.is_symlink():
             if not self.follow:
                 raise HarnessError(f"{path} is a symlink; shapa will not write through it",
@@ -414,14 +438,15 @@ def _atomic_write(path: Path, data: bytes, like: Path | None = None) -> None:
 
 
 @contextlib.contextmanager
-def _lock(dry: bool):
-    """One harness command at a time: concurrent installs queue instead of interleaving."""
+def _lock(dry: bool, name: str = "harness.lock"):
+    """One harness command at a time: concurrent installs queue instead of interleaving. ``shapa connect`` takes
+    its own lock (``connect.lock``) because it calls this module's install while it holds it."""
     if dry or fcntl is None:
         yield
         return
     home = shapa_home()
     home.mkdir(parents=True, exist_ok=True)
-    fh = open(home / "harness.lock", "a+")  # noqa: SIM115
+    fh = open(home / name, "a+")  # noqa: SIM115
     deadline = time.monotonic() + LOCK_WAIT
     try:
         while True:
@@ -430,8 +455,8 @@ def _lock(dry: bool):
                 break
             except OSError:
                 if time.monotonic() > deadline:
-                    raise HarnessError("another `shapa harness` command holds the lock",
-                                       f"retry, or remove {home / 'harness.lock'} if none is running") from None
+                    raise HarnessError(f"another `shapa {name.split('.')[0]}` command holds the lock",
+                                       f"retry, or remove {home / name} if none is running") from None
                 time.sleep(0.05)
         yield
     finally:
@@ -932,7 +957,7 @@ def _install_one(h: str, mode: str | None, state: dict, dry: bool, force: bool, 
     mode = mode or (old or {}).get("mode") or DEFAULT_MODE
     res.mode = mode
     opts = Opts(mode=mode, force=force, follow_symlinks=follow, allow_repo=allow_repo)
-    fs = FS(dry, follow)
+    fs = FS(dry, follow, [config_root(h), shapa_home()])
     try:
         guard_dir(config_root(h), f"the {h} config directory", allow_repo)
         guard_dir(prompts_dir(), "the prompts directory", allow_repo)
@@ -1002,7 +1027,7 @@ def uninstall(harnesses: list[str] | None = None, *, dry_run: bool = False, foll
                 res.action = "unsupported"
                 results.append(res)
                 continue
-            fs = FS(dry_run, follow_symlinks)
+            fs = FS(dry_run, follow_symlinks, [config_root(h), shapa_home()])
             try:
                 guard_dir(config_root(h), f"the {h} config directory", allow_repo_config)
                 res.notes += unwire(h, fs, state["harnesses"].get(h))

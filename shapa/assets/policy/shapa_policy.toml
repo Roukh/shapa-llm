@@ -18,6 +18,7 @@ why = "run it yourself in your own terminal, outside the agent"
 deny = [
   { words = ["policy", "set"], why = "changes the policy, which only the operator does" },
   { words = ["policy", "compile"], has_option = ["--out"], why = "writes the harness settings, which only the operator does" },
+  { words = ["connect"], why = "wires and unwires the hooks, the sandbox and the guard of every harness, which only the operator does" },
 ]
 
 # `python -m shapa.policycmd set ...` is the same command without the dispatcher.

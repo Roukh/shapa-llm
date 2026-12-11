@@ -484,3 +484,48 @@ def test_the_scope_heading_the_unscoped_line_and_the_note_name_one_tool_alike_on
         assert "scope_load" in text
     assert "wiki" in bootstrap.SCOPE_NOTE and "wiki" in consts["RELOAD_LINE"] and "summary of your context" in bootstrap.SCOPE_NOTE
     assert "operator's rules" not in scope.HEADING and "written by an agent" in scope.HEADING
+
+
+# --- device profiles (shapa/profiles.py and hosted/src/profiles.ts) ----------------------------------------
+
+#: The tool names the Worker judges a call under that are no MCP tool: a REST route is called by the nearest tool's name.
+_REST_ONLY_TOOLS = {"list", "record", "wiki_put", "sync"}
+
+
+def test_the_device_profile_table_is_the_same_file_byte_for_byte_and_both_sides_read_it():
+    from shapa import profiles
+
+    worker = (SRC / "device-profiles.json").read_bytes()
+    assert worker == profiles.PATH.read_bytes()
+    assert 'from "./device-profiles.json"' in (SRC / "profiles.ts").read_text(encoding="utf-8")
+    table = json.loads(worker)
+    assert tuple(table["tools"]) == profiles.TOOLS and tuple(table["kinds"]) == profiles.KINDS
+    assert table["max_writes_per_hour"] == profiles.MAX_WRITES_PER_HOUR
+
+
+def test_every_mcp_tool_is_a_profile_tool_and_every_store_operation_names_one():
+    from shapa import profiles
+
+    mcp_src = (SRC / "mcp.ts").read_text(encoding="utf-8")
+    registered = set(re.findall(r'\n  register\(\s*"([a-z_]+)"', mcp_src))
+    assert registered and registered <= set(profiles.TOOLS), registered - set(profiles.TOOLS)
+    assert set(profiles.TOOLS) - registered == _REST_ONLY_TOOLS & set(profiles.TOOLS)
+    assert set(profiles.WRITE_TOOLS) <= set(profiles.TOOLS)
+    store_ops = set(re.findall(r'this\.act\(cred, "([a-z_]+)"', (SRC / "store.ts").read_text(encoding="utf-8")))
+    assert store_ops and store_ops <= set(profiles.TOOLS), store_ops - set(profiles.TOOLS)
+    # a tool that is no read is a write tool, so a profile's quota and gate see it
+    reads = {"session_start", "focus", "skills", "skill", "scope_load", "workflows", "workflow", "skill_match", "serial",
+             "search", "get", "ledger_list", "tags", "related", "tasks", "projects", "project", "wikis", "list", "record"}
+    assert set(profiles.TOOLS) - set(profiles.WRITE_TOOLS) == reads
+
+
+def test_an_agent_relayed_correction_is_told_apart_the_same_way_on_both_sides():
+    """The Worker writes source `correction:agent:NAME` (the name cut to 24 safe characters) and a body line that says an agent relayed it;
+    `learn pending` and the metrics read the source."""
+    from shapa import learn
+
+    assert _consts()["CORRECTION_AGENT_PREFIX"] == learn.AGENT_RELAYED_PREFIX == "correction:agent:"
+    assert _consts()["CORRECTION_RELAYED_LINE"] == "Relayed by an agent, not typed by the operator: check it before acting on it."
+    assert learn.agent_relayed("correction:agent:Gr ok<Bot>:x") == "GrokBotx"
+    assert learn.agent_relayed("correction") is None and learn.agent_relayed("correction:manual") is None
+    assert learn.agent_relayed("correction:agent:") == "device"

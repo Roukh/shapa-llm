@@ -10,6 +10,8 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { type AuditEvent, Events } from "./audit.js";
+import { type CallOutcome, type CallRow, Calls } from "./calls.js";
+import { Sessions } from "./sessions.js";
 import { type Device, Devices, type Reach, needWiki, scopesCoherent, validDeviceName, validScopes, validWikis, wikiAllowed } from "./devices.js";
 import { ApiError, type ErrorCode, fail, run, type Out } from "./errors.js";
 import type { ReqMeta } from "./meta.js";
@@ -22,17 +24,19 @@ import * as workflows from "./workflows.js";
 import * as scopeload from "./scopeload.js";
 import type { SkillMatch } from "./skillmatch.js";
 import * as ledger from "./ledger.js";
+import { type Filed, fileCorrection } from "./corrections.js";
 import * as projectApi from "./projectapi.js";
 import * as tagApi from "./tagapi.js";
 import * as tasks from "./tasks.js";
-import { denyBaseline } from "./reach.js";
+import { denyBaseline, isAgent } from "./reach.js";
+import { type Profile, TOOL_NAMES, fromSpec, isWriteTool, narrowWikis, profileKinds, toolAllowed } from "./profiles.js";
 import { type CreateIn, type Kind, type PatchIn, type RecordWire, type Scope, type SyncResponseOut, nowIso } from "./records.js";
 import { Repo } from "./repo.js";
 import { migrate } from "./schema.js";
 import { search, getAcross } from "./search.js";
 import { serialBundle } from "./serial.js";
 import { sync } from "./sync.js";
-import { listWikis, putWiki, type WikiInfo } from "./wikis.js";
+import { listWikis, putWiki, removeWiki, type WikiInfo, type WikiRemoved } from "./wikis.js";
 
 /** What the Worker knows about a caller: a device id, the hashed token secret for device tokens, and where the request
  *  came from (the audit log, and the new-place check). */
@@ -40,6 +44,9 @@ export interface Cred {
   device: string;
   secretHash?: string;
   meta?: ReqMeta;
+  /** The MCP tool this call is (set only by mcp.ts, which is trusted code, never read from a request). A REST route has none and
+   *  is judged under the nearest tool's name (the `op` each store method passes to `act`). */
+  tool?: string;
 }
 
 export const STORE_NAME = "main";
@@ -59,23 +66,36 @@ interface Counted {
 }
 
 type Gate = { ok: true; d: Device } | { ok: false; code: ErrorCode; message: string; headers?: Record<string, string> };
+/** What `admit` decides: the device as the call may use it (with the session the skill gate holds for it), or the refusal and how the call log words it. */
+type Admit = { ok: true; d: Device; session: string; gated: boolean } | { ok: false; code: ErrorCode; message: string; outcome: CallOutcome; headers?: Record<string, string>; session?: string };
+
+/** The one write tool the skill gate never holds back: a correction is the operator's words and must always reach the learning loop. */
+const GATE_EXEMPT_TOOL = "correction";
+export const SKILL_GATE_REFUSAL =
+  "skill gate: writes wait until `skill_match` has run in this session. Call `skill_match` with the task you are about to do, read the skills it returns, then retry. A new `session_start` begins a new session and needs its own `skill_match`.";
 
 /** A device as listed to the owner: the row plus when its verification runs out. */
 export type DeviceListing = Device & { verify_expires: string | null };
 
 const RELOAD_LOG_PER_MINUTE = 30;
+/** The window of a profile's `writes_per_hour`: a sliding hour. */
+const WRITE_WINDOW_MS = 3_600_000;
 
 export class ShapaStore extends DurableObject<Env> {
   /** The unfiltered store. Operations never read it directly: they take the view of the device they serve (`act`). */
   private readonly root: Repo;
   private readonly devices: Devices;
   private readonly events: Events;
+  private readonly calls: Calls;
+  private readonly sessions: Sessions;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.root = new Repo(ctx.storage.sql);
     this.devices = new Devices(ctx.storage.sql);
     this.events = new Events(ctx.storage.sql);
+    this.calls = new Calls(ctx.storage.sql);
+    this.sessions = new Sessions(ctx.storage.sql);
     ctx.blockConcurrencyWhile(async () => {
       migrate(ctx.storage.sql);
       if ((await ctx.storage.getAlarm()) === null) await ctx.storage.setAlarm(Date.now() + DAY_MS);
@@ -129,17 +149,105 @@ export class ShapaStore extends DurableObject<Env> {
     return { ok: true, d };
   }
 
+  /** The device's profile, for the MCP server to list only the tools it offers (null: none). A pure read: the call itself is judged again by `act`. */
+  toolPolicy(cred: Cred): Out<Profile | null> {
+    const a = this.authenticate(cred);
+    return a.ok ? { ok: true, value: a.value.profile } : a;
+  }
+
   private authenticate(cred: Cred): Out<Device> {
     const g = this.ctx.storage.transactionSync(() => this.gate(cred));
     return g.ok ? { ok: true, value: g.d } : { ok: false, code: g.code, message: g.message };
   }
 
-  /** One operation as one device, in one transaction, through that device's view of the store. */
-  private act<T>(cred: Cred, fn: (repo: Repo, d: Device) => T): Out<T> {
-    const a = this.authenticate(cred);
-    if (!a.ok) return a;
-    const d = a.value;
-    return this.tx(() => fn(this.root.view(d.reach), d));
+  /** The device as this call may use it, or the refusal. The device's profile (the owner's narrowing, never a default) is
+   *  applied here, once, for every operation: a tool it may not call is refused, its wiki list is cut to the profile's, and the
+   *  kinds it may write are held by the view (`Repo.restrict`). The refusal is data: it must not roll back its own log line. */
+  private admit(d: Device, tool: string, cost: number): Admit {
+    const p = d.profile;
+    if (!toolAllowed(p, tool)) {
+      return { ok: false, code: "forbidden", outcome: "denied", message: `this device's profile ${JSON.stringify(p!.name)} does not allow the tool ${JSON.stringify(tool)}` };
+    }
+    // The skill gate (J262): an agent device's writes wait for `skill_match` in its current session. Checked before the quota, so a
+    // refused write spends none of it.
+    const gated = this.gateOn(d);
+    let session = "";
+    if (gated) {
+      const now = Date.now();
+      const s = this.sessions.live(d.id, now);
+      if (s) {
+        session = s.id;
+        this.sessions.touch(d.id, s, now);
+      }
+      if (isWriteTool(tool) && tool !== GATE_EXEMPT_TOOL && !(s && this.sessions.satisfied(s, now))) {
+        return { ok: false, code: "forbidden", outcome: "gate", session, message: SKILL_GATE_REFUSAL };
+      }
+    }
+    if (p !== null && p.writes_per_hour !== null && isWriteTool(tool)) {
+      const wait = this.takeWrite(d.id, p.writes_per_hour, cost);
+      if (wait > 0) {
+        return {
+          ok: false, code: "rate_limited", outcome: "quota", headers: { "Retry-After": String(wait) },
+          message: p.writes_per_hour === 0
+            ? `this device's profile ${JSON.stringify(p.name)} allows no writes`
+            : `this device's profile ${JSON.stringify(p.name)} allows ${p.writes_per_hour} writes an hour and they are used: try again in ${wait} seconds`,
+        };
+      }
+    }
+    return { ok: true, session, gated, d: p === null ? d : { ...d, wikis: narrowWikis(d.wikis, p) } };
+  }
+
+  /** Whether the skill gate holds this device: an agent device (an OAuth grant, or a baseline one), unless the Worker is run with
+   *  `SHAPA_SKILL_GATE=0`. The operator's own device token is never gated. */
+  private gateOn(d: Device): boolean {
+    return isAgent(d) && (this.env as { SHAPA_SKILL_GATE?: string }).SHAPA_SKILL_GATE !== "0";
+  }
+
+  /** Count one write attempt of this device against its hourly cap, in the transaction that admits it (so a burst of parallel
+   *  calls is counted one by one: the Durable Object runs this synchronously). Returns 0 when the attempt is counted, else the
+   *  seconds until the oldest write of the hour falls out of it. An attempt counts when it is made, whether the write then
+   *  succeeds or is refused for another reason, so a flood of failing writes spends the quota too. A refused attempt writes no row.
+   *  `cost` is how many writes the call is: a sync of N ops is N, taken whole or not at all (one call must not carry a thousand
+   *  records for the price of one). */
+  private takeWrite(device: string, cap: number, cost: number): number {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    sql.exec(`DELETE FROM write_log WHERE device = ? AND ts <= ?`, device, now - WRITE_WINDOW_MS);
+    if (cap === 0) return WRITE_WINDOW_MS / 1000;
+    const rows = sql.exec(`SELECT ts FROM write_log WHERE device = ? ORDER BY ts LIMIT 1`, device).toArray();
+    const used = Number(sql.exec(`SELECT COALESCE(SUM(n), 0) AS n FROM write_log WHERE device = ?`, device).one()["n"]);
+    if (used + cost > cap) return Math.max(1, Math.ceil((Number(rows[0]?.["ts"] ?? now) + WRITE_WINDOW_MS - now) / 1000));
+    sql.exec(`INSERT INTO write_log (device, ts, n) VALUES (?, ?, ?)`, device, now, cost);
+    return 0;
+  }
+
+  /** One operation as one device, in one transaction, through that device's view of the store. `op` is the tool this store
+   *  method is when no MCP tool named it: what a profile's tool lists are matched against. */
+  private act<T>(cred: Cred, op: string, about: string, fn: (repo: Repo, d: Device) => T, cost = 1): Out<T> {
+    const tool = cred.tool !== undefined && TOOL_NAMES.includes(cred.tool) ? cred.tool : op;
+    const meta = cred.meta ?? NO_META;
+    const g = this.ctx.storage.transactionSync((): Admit | Extract<Gate, { ok: false }> => {
+      const a = this.gate(cred);
+      if (!a.ok) return a;
+      const r = this.admit(a.d, tool, cost);
+      if (!r.ok) this.calls.add({ device: a.d.id, tool, wiki: about, outcome: r.outcome, code: r.code, detail: r.message, ...(r.session ? { session: r.session } : {}) }, meta);
+      return r;
+    });
+    if (!g.ok) return { ok: false, code: g.code, message: g.message, ...(g.headers ? { headers: g.headers } : {}) };
+    const d = g.d;
+    const out = this.tx(() => fn(this.root.view(d.reach).restrict(profileKinds(d.profile), d.profile?.name ?? ""), d));
+    // The call is logged once it has ended, apart from its own transaction: a refusal rolls that back, and the log line must stay.
+    // The same step moves the skill gate: a session_start begins a new session, a skill_match that succeeded marks the session matched.
+    this.ctx.storage.transactionSync(() => {
+      let session = g.session;
+      if (g.gated && out.ok) {
+        const now = Date.now();
+        if (tool === "session_start") session = this.sessions.open(d.id, now).id;
+        else if (tool === "skill_match") session = this.sessions.matched(d.id, now).id;
+      }
+      this.calls.add({ device: d.id, tool, wiki: about, outcome: out.ok ? "ok" : "error", ...(out.ok ? {} : { code: out.code, detail: out.message }), ...(session ? { session } : {}) }, meta);
+    });
+    return out;
   }
 
   // --- identity and devices -----------------------------------------------------------------
@@ -156,16 +264,33 @@ export class ShapaStore extends DurableObject<Env> {
 
   /** A new device, through the admin API (a token) or the consent page (an OAuth grant): the caller has already passed the
    *  owner key and a one-time code. */
-  createDevice(a: { name: string; scopes: Scope[]; wikis: string[] | null; source: "token" | "oauth"; tokenHash: string; reach?: Reach; clientId?: string }, meta: ReqMeta = NO_META): Out<Device> {
+  createDevice(a: { name: string; scopes: Scope[]; wikis: string[] | null; source: "token" | "oauth"; tokenHash: string; reach?: Reach; clientId?: string; profile?: unknown }, meta: ReqMeta = NO_META): Out<Device> {
     return this.tx(() => {
+      const profile = a.profile === undefined || a.profile === null ? null : fromSpec(a.profile);
+      if (typeof profile === "string") fail("invalid", profile);
       if (!validDeviceName(a.name)) fail("invalid", "name must be 1-64 characters, no control characters, no surrounding spaces");
       if (!validScopes(a.scopes)) fail("invalid", "scopes must be a non-empty list of read, write, delete");
       if (!scopesCoherent(a.scopes)) fail("invalid", "write needs read, and delete needs read and write");
       if (!validWikis(a.wikis)) fail("invalid", "wikis must be null or a list of wiki keys");
       if (a.reach !== undefined && a.reach !== "full" && a.reach !== "baseline") fail("invalid", "reach must be full or baseline");
-      const d = this.devices.create(a);
-      this.events.add(a.source === "oauth" ? "grant" : "mint", d.id, meta, `${d.name} reach ${d.reach} scopes ${d.scopes.join(",")}${a.clientId ? ` client ${a.clientId.slice(0, 40)}` : ""}`);
+      const d = this.devices.create({ ...a, profile });
+      this.events.add(a.source === "oauth" ? "grant" : "mint", d.id, meta, `${d.name} reach ${d.reach} scopes ${d.scopes.join(",")}${profile ? ` profile ${profile.name}` : ""}${a.clientId ? ` client ${a.clientId.slice(0, 40)}` : ""}`);
       return d;
+    });
+  }
+
+  /** The owner narrows a device (a built-in profile, with fields of its own laid over it) or, with null, lifts the narrowing
+   *  (owner key and a one-time code were checked by the route). Takes effect on the device's next call: every call re-reads the row. */
+  setProfile(id: string, spec: unknown, meta: ReqMeta = NO_META): Out<DeviceListing> {
+    return this.tx(() => {
+      const d = this.devices.get(id);
+      if (!d) fail("not_found", `no device ${id}`);
+      if (d.revoked) fail("conflict", `device ${id} is revoked`);
+      const p = spec === null ? null : fromSpec(spec);
+      if (typeof p === "string") fail("invalid", p);
+      this.devices.setProfile(id, p);
+      this.events.add("profile", id, meta, `${d.name}: ${p === null ? "profile cleared" : `profile ${p.name} (${p.tools_allow === null ? "all tools" : `${p.tools_allow.length} tools`}, deny ${p.tools_deny.length}, kinds ${p.kinds === null ? "all" : p.kinds.length}, wikis ${p.wikis === null ? "all" : p.wikis.length}, writes/h ${p.writes_per_hour ?? "unlimited"})`}`);
+      return this.listing(this.devices.get(id)!);
     });
   }
 
@@ -186,6 +311,16 @@ export class ShapaStore extends DurableObject<Env> {
       this.devices.revoke(id);
       if (!before.revoked) this.events.add("revoke", id, meta, before.name);
       return this.listing(this.devices.get(id)!);
+    });
+  }
+
+  /** Remove a hosted wiki (the owner's act: the route has checked the owner key and a one-time code): see `removeWiki`. Logged as a
+   *  `delete` event naming the key and the count, never what the records held. */
+  removeWiki(key: string, force: boolean, meta: ReqMeta = NO_META): Out<WikiRemoved> {
+    return this.tx(() => {
+      const r = removeWiki(this.root, key, force);
+      this.events.add("delete", "", meta, `wiki ${key} removed (${r.records} records${r.node ? ", and its node document" : ""})`);
+      return r;
     });
   }
 
@@ -259,6 +394,15 @@ export class ShapaStore extends DurableObject<Env> {
     });
   }
 
+  /** The per-call log (what each device called, with what outcome), newest first: the owner's, apart from the security events. */
+  listCalls(q: { device?: string; outcome?: string; limit: number }): Out<CallRow[]> {
+    return this.tx(() => {
+      this.calls.prune();
+      this.sessions.prune(Date.now());
+      return this.calls.list(q);
+    });
+  }
+
   // --- refresh-token replay -----------------------------------------------------------------
 
   /** Whether the provider accepted this refresh token (by hash) before. */
@@ -290,7 +434,10 @@ export class ShapaStore extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       this.events.prune();
+      this.calls.prune();
+      this.sessions.prune(Date.now());
       this.ctx.storage.sql.exec(`DELETE FROM refresh_seen WHERE ts < ?`, Date.now() - (REFRESH_MAX_AGE_S + 86_400) * 1000);
+      this.ctx.storage.sql.exec(`DELETE FROM write_log WHERE ts <= ?`, Date.now() - WRITE_WINDOW_MS);
       for (const d of this.devices.live()) {
         const at = Date.parse(d.verified_at);
         if (Date.now() - (Number.isFinite(at) ? at : Date.parse(d.created)) > PURGE_AFTER_DAYS * DAY_MS) {
@@ -467,18 +614,18 @@ export class ShapaStore extends DurableObject<Env> {
   // --- wikis ----------------------------------------------------------------------------------
 
   wikis(cred: Cred): Out<WikiInfo[]> {
-    return this.act(cred, (repo, d) => listWikis(repo, d));
+    return this.act(cred, "wikis", "", (repo, d) => listWikis(repo, d));
   }
 
   putWiki(cred: Cred, key: string, body: { name: string; kind: "global" | "repo"; origin: string }): Out<{ wiki: WikiInfo; created: boolean }> {
-    return this.act(cred, (repo, d) => putWiki(repo, d, key, body));
+    return this.act(cred, "wiki_put", key, (repo, d) => putWiki(repo, d, key, body));
   }
 
   // --- read -----------------------------------------------------------------------------------
 
   instructions(cred: Cred, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string }): Out<{ text: string }> {
-    return this.act(cred, (repo, d) => {
-      const out = composeInstructions(repo, d, opts);
+    return this.act(cred, "session_start", opts.wiki ?? "", (repo, d) => {
+      const out = composeInstructions(repo, d, { ...opts, gate: this.gateOn(d) });
       // Each reload is logged for the owner (`shapa remote events`): which device, why, and every rule it loaded with its revision.
       // A device that reloads in a loop logs the first RELOAD_LOG_PER_MINUTE lines of each minute, so it cannot fill the log.
       if (opts.reload && this.events.countRecent(d.id, "reload", 60_000) < RELOAD_LOG_PER_MINUTE) {
@@ -492,84 +639,84 @@ export class ShapaStore extends DurableObject<Env> {
 
   /** The northstar, the fires with their tree, and the candidates for the next free slot. */
   focus(cred: Cred, wiki: string): Out<focus.FocusView> {
-    return this.act(cred, (repo, d) => focus.getFocus(repo, d, wiki));
+    return this.act(cred, "focus", wiki, (repo, d) => focus.getFocus(repo, d, wiki));
   }
 
   setFocus(cred: Cred, wiki: string, body: Parameters<typeof focus.setFocus>[3]): Out<focus.FocusView> {
-    return this.act(cred, (repo, d) => {
+    return this.act(cred, "focus_set", wiki, (repo, d) => {
       denyBaseline(d, "this device does not set the focus");
       return focus.setFocus(repo, d, wiki, body);
     });
   }
 
   promoteFocus(cred: Cred, wiki: string, body: Parameters<typeof focus.promote>[3]): Out<focus.FocusView> {
-    return this.act(cred, (repo, d) => {
+    return this.act(cred, "focus_set", wiki, (repo, d) => {
       denyBaseline(d, "this device does not set the focus");
       return focus.promote(repo, d, wiki, body);
     });
   }
 
   skills(cred: Cred, wiki: string): Out<skills.SkillSummary[]> {
-    return this.act(cred, (repo, d) => skills.listSkills(repo, d, wiki));
+    return this.act(cred, "skills", wiki, (repo, d) => skills.listSkills(repo, d, wiki));
   }
 
   /** The skills of a wiki as one page of a size-bounded listing (the MCP `skills` tool). */
   skillsPage(cred: Cred, wiki: string, page: number): Out<skills.SkillPage> {
-    return this.act(cred, (repo, d) => skills.listPage(skills.listSkills(repo, d, wiki), page));
+    return this.act(cred, "skills", wiki, (repo, d) => skills.listPage(skills.listSkills(repo, d, wiki), page));
   }
 
   skill(cred: Cred, wiki: string, name: string, version?: number): Out<skills.SkillVersion> {
-    return this.act(cred, (repo, d) => skills.getSkill(repo, d, wiki, name, version));
+    return this.act(cred, "skill", wiki, (repo, d) => skills.getSkill(repo, d, wiki, name, version));
   }
 
   /** The records tagged for an action, service or folder, in full, one page at a time. Every device, through its own view. */
   scopeLoad(cred: Cred, wiki: string | undefined, scopes: scopeload.Scopes, page = 1): Out<scopeload.ScopeLoad> {
-    return this.act(cred, (repo, d) => scopeload.loadScope(repo, d, wiki, scopes, page));
+    return this.act(cred, "scope_load", wiki ?? "", (repo, d) => scopeload.loadScope(repo, d, wiki, scopes, page));
   }
 
   workflows(cred: Cred, wiki: string): Out<workflows.WorkflowSummary[]> {
-    return this.act(cred, (repo, d) => workflows.listWorkflows(repo, d, wiki));
+    return this.act(cred, "workflows", wiki, (repo, d) => workflows.listWorkflows(repo, d, wiki));
   }
 
   workflow(cred: Cred, wiki: string, name: string, version?: number): Out<workflows.WorkflowVersion> {
-    return this.act(cred, (repo, d) => workflows.getWorkflow(repo, d, wiki, name, version));
+    return this.act(cred, "workflow", wiki, (repo, d) => workflows.getWorkflow(repo, d, wiki, name, version));
   }
 
   /** A NEW workflow as a pending version 1; never an agent device, never active (the operator activates it). */
   createWorkflow(cred: Cred, wiki: string, body: { name: unknown; body: unknown }): Out<workflows.WorkflowVersion> {
-    return this.act(cred, (repo, d) => workflows.createWorkflow(repo, d, wiki, body));
+    return this.act(cred, "workflow_create", wiki, (repo, d) => workflows.createWorkflow(repo, d, wiki, body));
   }
 
   /** At most six active skills that fit a task text (BM25 over name and description). Every device. */
   skillMatch(cred: Cred, text: string, wiki?: string): Out<SkillMatch[]> {
-    return this.act(cred, (repo, d) => skills.matchTask(repo, d, text, wiki));
+    return this.act(cred, "skill_match", wiki ?? "", (repo, d) => skills.matchTask(repo, d, text, wiki));
   }
 
   /** The bundle of one serial (S plus digits): its agent task, repo, rules, skills, and the northstar and fires for the
    *  session only. Read-only: the focus record is never touched. Every device; a baseline one reads what its view shows. */
   serial(cred: Cred, serial: string): Out<{ text: string; resolved: boolean }> {
-    return this.act(cred, (repo, d) => serialBundle(repo, d, serial));
+    return this.act(cred, "serial", "", (repo, d) => serialBundle(repo, d, serial));
   }
 
   search(cred: Cred, q: { query: string; k: number; wiki?: string; types?: string[]; tags?: string[] }): Out<ReturnType<typeof search>> {
-    return this.act(cred, (repo, d) => search(repo, d, q));
+    return this.act(cred, "search", q.wiki ?? "", (repo, d) => search(repo, d, q));
   }
 
   get(cred: Cred, ref: string, wiki?: string): Out<ReturnType<typeof getAcross>> {
-    return this.act(cred, (repo, d) => getAcross(repo, d, ref, wiki));
+    return this.act(cred, "get", wiki ?? "", (repo, d) => getAcross(repo, d, ref, wiki));
   }
 
   list(cred: Cred, wiki: string, f: { kind?: Kind; status?: string; tag?: string; after: number; limit: number }): Out<{ records: RecordWire[]; next: number | null }> {
-    return this.act(cred, (repo, d) => ledger.listRecords(repo, d, wiki, f));
+    return this.act(cred, "list", wiki, (repo, d) => ledger.listRecords(repo, d, wiki, f));
   }
 
   record(cred: Cred, wiki: string, ref: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.getRecord(repo, d, wiki, ref));
+    return this.act(cred, "record", wiki, (repo, d) => ledger.getRecord(repo, d, wiki, ref));
   }
 
   /** Live features with their jobs and tasks, for one wiki or every wiki the device may use. */
   ledger(cred: Cred, wiki?: string): Out<{ wiki: string; features: ledger.LedgerNode[] }[]> {
-    return this.act(cred, (repo, d) => {
+    return this.act(cred, "ledger_list", wiki ?? "", (repo, d) => {
       if (!d.scopes.includes("read")) fail("forbidden", "this device lacks the read scope");
       if (wiki !== undefined) {
         needWiki(d, wiki);
@@ -585,66 +732,77 @@ export class ShapaStore extends DurableObject<Env> {
   // --- tags, relations, tasks, projects ---------------------------------------------------------
 
   tags(cred: Cred, q: { wiki?: string; system?: boolean; prefix?: string; limit?: number }): Out<ReturnType<typeof tagApi.getTags>> {
-    return this.act(cred, (repo, d) => tagApi.getTags(repo, d, q));
+    return this.act(cred, "tags", q.wiki ?? "", (repo, d) => tagApi.getTags(repo, d, q));
   }
 
   related(cred: Cred, wiki: string, ref: string, limit?: number): Out<ReturnType<typeof tagApi.related>> {
-    return this.act(cred, (repo, d) => tagApi.related(repo, d, wiki, ref, limit));
+    return this.act(cred, "related", wiki, (repo, d) => tagApi.related(repo, d, wiki, ref, limit));
   }
 
   tasks(cred: Cred, q: tasks.TaskQueryIn): Out<ReturnType<typeof tasks.listTasks>> {
-    return this.act(cred, (repo, d) => tasks.listTasks(repo, d, q));
+    return this.act(cred, "tasks", q.wiki ?? "", (repo, d) => tasks.listTasks(repo, d, q));
   }
 
   projects(cred: Cred, wiki: string): Out<ReturnType<typeof projectApi.listProjects>> {
-    return this.act(cred, (repo, d) => projectApi.listProjects(repo, d, wiki));
+    return this.act(cred, "projects", wiki, (repo, d) => projectApi.listProjects(repo, d, wiki));
   }
 
   project(cred: Cred, key: string, wiki: string): Out<projectApi.ProjectOut> {
-    return this.act(cred, (repo, d) => projectApi.showProject(repo, d, key, wiki));
+    return this.act(cred, "project", wiki, (repo, d) => projectApi.showProject(repo, d, key, wiki));
   }
 
   projectNew(cred: Cred, key: string, wiki: string, title?: string): Out<ReturnType<typeof projectApi.newProject>> {
-    return this.act(cred, (repo, d) => projectApi.newProject(repo, d, key, wiki, title));
+    return this.act(cred, "project_new", wiki, (repo, d) => projectApi.newProject(repo, d, key, wiki, title));
   }
 
   projectAdd(cred: Cred, key: string, wiki: string, section: string, text: string): Out<ReturnType<typeof projectApi.addItem>> {
-    return this.act(cred, (repo, d) => projectApi.addItem(repo, d, key, wiki, section, text));
+    return this.act(cred, "project_add", wiki, (repo, d) => projectApi.addItem(repo, d, key, wiki, section, text));
   }
 
   // --- write ----------------------------------------------------------------------------------
 
   create(cred: Cred, wiki: string, body: CreateIn): Out<ledger.Created> {
-    return this.act(cred, (repo, d) => ledger.createRecord(repo, d, wiki, body));
+    return this.act(cred, "save", wiki, (repo, d) => {
+      // A create that also edits or deletes is judged as those tools too: `merge` appends to an existing document (an update) and
+      // `supersedes` retires older rules (a delete), so a profile that denies `update` or `delete` is not got round through `save`.
+      if (body.merge === true && !toolAllowed(d.profile, "update")) throw new ApiError("forbidden", `this device's profile ${JSON.stringify(d.profile?.name ?? "")} does not allow the tool "update", which a merge into an existing document is`);
+      if (body.supersedes?.length && !toolAllowed(d.profile, "delete")) throw new ApiError("forbidden", `this device's profile ${JSON.stringify(d.profile?.name ?? "")} does not allow the tool "delete", which replacing a rule is`);
+      return ledger.createRecord(repo, d, wiki, body);
+    });
   }
 
   patch(cred: Cred, wiki: string, ref: string, patch: PatchIn): Out<ledger.Patched> {
-    return this.act(cred, (repo, d) => ledger.patchRecord(repo, d, wiki, ref, patch));
+    return this.act(cred, "update", wiki, (repo, d) => ledger.patchRecord(repo, d, wiki, ref, patch));
+  }
+
+  /** The MCP `correction` tool: an agent device files what the operator corrected as an issue row the server writes (corrections.ts). */
+  correction(cred: Cred, wiki: string, input: { text: string; before?: string }): Out<Filed> {
+    return this.act(cred, "correction", wiki, (repo, d) => fileCorrection(repo, d, wiki, input));
   }
 
   claim(cred: Cred, wiki: string, ref: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.claim(repo, d, wiki, ref));
+    return this.act(cred, "ledger_set", wiki, (repo, d) => ledger.claim(repo, d, wiki, ref));
   }
 
   release(cred: Cred, wiki: string, ref: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.release(repo, d, wiki, ref));
+    return this.act(cred, "ledger_set", wiki, (repo, d) => ledger.release(repo, d, wiki, ref));
   }
 
   close(cred: Cred, wiki: string, ref: string, reason: string, gitRef?: string): Out<{ record: RecordWire; closed: string[] }> {
-    return this.act(cred, (repo, d) => ledger.close(repo, d, wiki, ref, reason, gitRef));
+    return this.act(cred, "ledger_set", wiki, (repo, d) => ledger.close(repo, d, wiki, ref, reason, gitRef));
   }
 
   remove(cred: Cred, wiki: string, ref: string, survivor?: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.deleteRecord(repo, d, wiki, ref, survivor));
+    return this.act(cred, "delete", wiki, (repo, d) => ledger.deleteRecord(repo, d, wiki, ref, survivor));
   }
 
   /** The MCP `delete` tool: no delete scope needed. An agent (baseline) device names a survivor and may delete what it can
    *  read; a full device deletes only a record it wrote. */
   removeOwn(cred: Cred, wiki: string, ref: string, survivor?: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.deleteOwn(repo, d, wiki, ref, survivor));
+    return this.act(cred, "delete", wiki, (repo, d) => ledger.deleteOwn(repo, d, wiki, ref, survivor));
   }
 
   sync(cred: Cred, wiki: string, req: Parameters<typeof sync>[3]): Out<SyncResponseOut> {
-    return this.act(cred, (repo, d) => sync(repo, d, wiki, req));
+    return this.act(cred, "sync", wiki, (repo, d) => sync(repo, d, wiki, req), Math.max(1, Array.isArray(req.ops) ? req.ops.length : 1));
   }
 }

@@ -11,6 +11,7 @@
 // never forge a heading or an instruction block of its own, nor break out of the JSON.
 
 import { type Device, needScope, wikiAllowed } from "./devices.js";
+import type { Profile } from "./profiles.js";
 import { fail } from "./errors.js";
 import { focusView } from "./focus.js";
 import { ledgerTree } from "./ledger.js";
@@ -30,6 +31,20 @@ const PRECEDENCE =
 export const SKILL_GATE =
   "SKILL GATE: before any build, research, reading or implementation task, call `skill_match` with the task and invoke every skill it returns. " +
   "If none fits the task, stop and ask the operator to install one.";
+/** Printed after the SKILL GATE line for an agent device that the gate holds (J262): the Worker REFUSES its writes until `skill_match`
+ *  has run in the session, so the text says so rather than leaving the agent to find out by a refusal. */
+export const SKILL_GATE_ENFORCED =
+  "SKILL GATE ENFORCED ON THIS DEVICE: your writes (save, update, delete, ledger_add, ledger_set, focus_set, workflow_create, project_new, project_add) are refused until `skill_match` has run in this session. " +
+  "A new `session_start` begins a new session, so call `skill_match` again after it, for each new task. Filing a `correction` is never held back.";
+/** What the owner narrowed this device to, in one line (J258): its profile is policy, so the text states it. Empty when it has none. */
+export function profileLine(p: Profile | null): string {
+  if (p === null) return "";
+  const list = (v: readonly string[] | null) => (v === null ? "all" : v.length ? v.join(", ") : "none");
+  const line =
+    `PROFILE ${p.name} (set by the operator; calls outside it are refused): tools ${list(p.tools_allow)}${p.tools_deny.length ? `, except ${p.tools_deny.join(", ")}` : ""}; ` +
+    `writes ${list(p.kinds)} records; wikis ${list(p.wikis)}; ${p.writes_per_hour === null ? "no write cap" : `${p.writes_per_hour} writes an hour at most (429 past that)`}.`;
+  return line.slice(0, 900);
+}
 /** The reload (`session_start` with `reload`): what it says first, the skills line, and the one line of the ordinary session text that tells an
  *  agent when to ask for it. The local engine prints the first two alike (`bootstrap.RELOAD_HEAD`, `RELOAD_SKILLS`; tests/test_parity.py). */
 export const RELOAD_HEAD = "RELOAD ({trigger}): the standing rules and focus below are loaded again because your context changed; apply them to the work in front of you without being asked.";
@@ -300,7 +315,7 @@ export function mempmSection(m: Mempm, room: number): { block: string; note: str
 }
 
 export function composeInstructions(
-  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string },
+  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string; gate?: boolean },
 ): { text: string; loaded: string[]; skills: string[] } {
   needScope(d, "read");
   const { min, max } = LIMITS.instructionsBudget;
@@ -334,9 +349,11 @@ export function composeInstructions(
   const names = reload && opts.text ? matchTask(repo, d, opts.text, opts.wiki).map((m) => m.name).filter((n) => /^[a-z0-9][a-z0-9-]{0,63}$/.test(n)) : [];
   const parts: string[] = [];
   const head = reload ? `${RELOAD_HEAD.replace("{trigger}", reload)}\n\n${section("PRECEDENCE", PRECEDENCE)}` : section("PRECEDENCE", PRECEDENCE);
+  // What this device is held to, said after the gate line: the enforced skill gate (agent devices) and the owner's profile (none by default).
+  const policy = `${opts.gate ? `${SKILL_GATE_ENFORCED}\n` : ""}${d.profile ? `${profileLine(d.profile)}\n` : ""}`;
   const tail = reload
-    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${write}`
-    : `${RELOAD_LINE}\n${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${write}`;
+    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${policy}${write}`
+    : `${RELOAD_LINE}\n${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${policy}${write}`;
   let room = budget - head.length - tail.length - 8;
   // Each section gets a share of what is left after the fixed text, so one long note cannot
   // starve the focus and the mempm (they keep at least a fifth).

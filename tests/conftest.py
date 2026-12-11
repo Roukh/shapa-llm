@@ -52,6 +52,13 @@ atexit.register(shutil.rmtree, _REMOTE_DIR, True)
 
 
 @pytest.fixture(autouse=True)
+def isolate_registry(monkeypatch, tmp_path):
+    """A private, empty wiki registry per test: which checkout is registered first decides which one is a repo's primary, so a
+    checkout another test registered must never be one."""
+    monkeypatch.setenv("SHAPA_REGISTRY", str(tmp_path / "registry-state" / "wikis.json"))
+
+
+@pytest.fixture(autouse=True)
 def isolate_remote(monkeypatch, tmp_path):
     """A private, empty remote dir per test; the owner key never leaks in."""
     monkeypatch.setenv("SHAPA_REMOTE_DIR", str(tmp_path / "remote-state"))

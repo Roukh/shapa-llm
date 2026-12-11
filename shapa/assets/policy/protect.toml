@@ -109,7 +109,7 @@ files = ["shapa.toml", ".shapa.toml", ".shapa/shapa.toml", "shapa/shapa.toml", "
 # shapa's own files an agent never writes: the pointer to the global wiki (moving it moves the global policy) and the
 # registry of repo wikis (the policy finds a repo's root there).
 [tables.shapa_home]
-files = ["~/.shapa/config.json", "~/.shapa/wikis.json"]
+files = ["~/.shapa/config.json", "~/.shapa/wikis.json", "~/.shapa/connect.toml", "~/.shapa/connect.json"]
 
 # The harnesses' per-user settings and the OpenCode plugin in the home folder.
 [tables.home_settings]
