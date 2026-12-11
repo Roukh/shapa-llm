@@ -17,8 +17,8 @@ uv tool install 'shapa[semantic,mcp]'    # or: pipx install shapa
 ```
 
 The core needs Python 3.11 and no packages. `[semantic]` adds fused vector and BM25 recall,
-`[mcp]` the MCP SDK. Upgrade with `uv tool upgrade shapa` (or `pipx upgrade shapa`), then run
-`shapa upgrade --all --check`.
+`[mcp]` the MCP SDK. Upgrade with `shapa update` (below), or by hand with `uv tool upgrade shapa`
+(or `pipx upgrade shapa`) and `shapa upgrade --all --check`.
 
 The package installs the command only. To wire Claude Code's hooks too, run the installer; it
 also installs the command, from the repo's `main`, and a re-run upgrades it:
@@ -93,6 +93,7 @@ names the fix when something is missing. Then use your agent as usual.
 | `status` | the same report, never exit 1 |
 | `where` | print the memory directory |
 | `upgrade` | bring wikis to the current format; `--all`, `--check` |
+| `update` | after a merge or a release, everything in one go: reinstall the CLI, rewire hooks and prompts, upgrade and sync your wikis, deploy the Worker, run `doctor`; `--dry-run`, `--local`, `--yes`, `--json` |
 | **Read** | |
 | `bootstrap` | session start: northstar, fires and their tree, baseline; `--full` for all |
 | `fetch` | rank memory for a prompt; `--tag T` reads a tag |
@@ -158,6 +159,34 @@ skills are fetched with the `tasks`, `search`/`get`, `projects`, `skills` and `s
   set the focus or delete.
 - **Stage 0** is written only from your own machine.
 - Deploy the Worker before upgrading the CLI.
+
+**Keeping it all current.** After a merge (or on a server) run `shapa update`; `--dry-run` prints
+the plan first. From a shapa-llm checkout it reinstalls the CLI from there and re-runs itself as
+the new version; anywhere else it upgrades the uv tool. Then it:
+
+1. rewires the hooks and harness prompts (each harness keeps its stored mode);
+2. upgrades every wiki you initialised or upgraded (a wiki a session only opened, such as one
+   shipped inside a cloned repo, is listed and left alone, even when it has a sync state: the sync
+   hook makes one for every repo a session opens; `--trust PATH` admits one). A wiki whose
+   `AGENTS.md`, `placement.md`, `.gitignore` or `.gitattributes` is a symlink is refused, not written;
+3. deploys the Worker, only on a machine with `hosted/` and Cloudflare credentials (`wrangler
+   login`, or `CLOUDFLARE_API_TOKEN` in the environment): a missing `SHAPA_TOTP_KEY` is generated
+   and sent to Wrangler on stdin, a missing `SHAPA_OWNER_KEY` is read from `$SHAPA_OWNER_KEY` or
+   a hidden prompt (never generated), and a server with no second factor gets the enrolment
+   window at your terminal (open, enrol, closed again, whatever happens in between);
+4. syncs the wikis that already sync, after the deploy (and not at all when the deploy failed,
+   so a new CLI never talks to an old Worker), and runs `shapa doctor`.
+
+Each step prints done, skipped (with why) or failed; the exit status is 0 only if none failed.
+Every command it starts gets the environment minus the secrets it does not use (the owner key
+reaches only the enrolment, the Cloudflare credentials only Wrangler), a child `shapa` runs with
+`-P` so a `shapa/` folder in the working directory is never imported, and the re-run into the new
+install is the `shapa` that `uv tool dir --bin` names, told of your confirmation by a one-time token.
+A Wrangler config that sets `SHAPA_TOTP_ENROLL` in its own `vars` is refused.
+On a VPS run the same command: it skips the Worker without credentials, and with no terminal it
+needs `--yes`. To deploy from CI instead, set the `CLOUDFLARE_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID` repository secrets: `.github/workflows/deploy-worker.yml` then tests and
+deploys `hosted/` on every merge to `main` (it never sets a secret or enrols).
 
 ## Files and privacy
 

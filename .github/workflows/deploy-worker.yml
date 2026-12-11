@@ -1,0 +1,104 @@
+name: deploy-worker
+
+# Optional: deploys the hosted Worker (hosted/) when its code changes on main, after its tests pass.
+# It stays off until the repository has BOTH secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID
+# (Settings > Secrets and variables > Actions); without them the `gate` job reports that and the
+# deploy job is skipped, so a fork or a clone of this repository never tries to deploy.
+#
+# Optional third secret SHAPA_DEPLOY_CONFIG: the base64 of your untracked hosted/wrangler.deploy.jsonc
+# (it carries your KV namespace id). Without it the tracked hosted/wrangler.jsonc is used, which has
+# no id, so Wrangler provisions a namespace: set it once you have a real deployment, or the OAuth
+# state (grants, tokens) may start empty.
+#
+# Every action is pinned to a commit SHA (the tag is in the comment); bump the SHA with the tag.
+#
+# What this never does: set a Worker secret, or run the second-factor enrolment. Those need a person
+# at a terminal: `shapa update` (docs: hosted/README.md, "Update").
+on:
+  push:
+    branches: [main]
+    paths: ["hosted/**", ".github/workflows/deploy-worker.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hosted
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: hosted/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Deploy is off: set the CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets to turn it on."
+          fi
+
+  deploy:
+    needs: [test, gate]
+    # a manual run (workflow_dispatch) of another branch tests it but never deploys it
+    if: needs.gate.outputs.enabled == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hosted
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: hosted/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DEPLOY_CONFIG: ${{ secrets.SHAPA_DEPLOY_CONFIG }}
+        run: |
+          config=wrangler.jsonc
+          if [ -n "$DEPLOY_CONFIG" ]; then
+            printf '%s' "$DEPLOY_CONFIG" | base64 -d > wrangler.deploy.jsonc
+            config=wrangler.deploy.jsonc
+          else
+            echo "::warning::SHAPA_DEPLOY_CONFIG is not set: deploying with the tracked config, which has no KV namespace id."
+          fi
+          npx wrangler deploy -c "$config"

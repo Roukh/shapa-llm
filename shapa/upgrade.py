@@ -107,7 +107,7 @@ class WorkItem:
 @dataclass
 class WikiReport:
     path: str
-    status: str                 # current | behind | ahead | missing | not-a-wiki
+    status: str                 # current | behind | ahead | missing | not-a-wiki | refused
     format: int | None
     current_format: int = registry.CURRENT_FORMAT
     mechanical: dict[str, list[str]] = field(default_factory=dict)
@@ -119,6 +119,10 @@ class WikiReport:
     @property
     def behind(self) -> bool:
         return self.status == "behind"
+
+    @property
+    def refused(self) -> bool:
+        return self.status == "refused"
 
 
 # --- helpers -----------------------------------------------------------------
@@ -141,6 +145,16 @@ def _frontmatter_close(lines: list[str]) -> int | None:
     if not lines or lines[0].rstrip() != "---":
         return None
     return next((i for i in range(1, len(lines)) if lines[i].rstrip() == "---"), None)
+
+
+#: The files the mechanical steps write at the top of a wiki, besides notes and the database.
+_WRITTEN_AT_ROOT = (*MANAGED_DOCS, ".gitignore", ".gitattributes")
+
+
+def symlinked_managed_files(root: Path) -> list[str]:
+    """The managed files of *root* that are symlinks (dangling ones too): ``write_text`` would follow them
+    and overwrite whatever they point at."""
+    return [n for n in _WRITTEN_AT_ROOT if os.path.islink(root / n)]
 
 
 def _write_if_changed(path: Path, text: str, dry_run: bool) -> bool:
@@ -568,6 +582,11 @@ def upgrade_wiki(path, *, check: bool = False) -> WikiReport:
         # Written by a newer shapa: an older one must never touch it (it
         # would regress AGENTS.md to its own, older asset).
         return WikiReport(str(root), "ahead", fmt)
+    linked = symlinked_managed_files(root)
+    if linked:
+        return WikiReport(str(root), "refused", fmt, work=[WorkItem(
+            "symlink", "a managed file is a symlink and upgrading would write through it: replace it with a "
+                       "regular file (or remove it) and run the upgrade again", linked)])
 
     counters = counter_lines(root)  # before the step deletes them
     mechanical = {}
@@ -763,7 +782,7 @@ def main(argv: list[str] | None = None) -> None:
         _print_human(reports, args.check)
         for r in mirrored:
             print(f"skills mirrored ({r.scope}): +{len(r.added)} ~{len(r.updated)} -{len(r.deleted)}")
-    sys.exit(1 if any(r.behind for r in reports) else 0)
+    sys.exit(1 if any(r.behind or r.refused for r in reports) else 0)
 
 
 if __name__ == "__main__":
