@@ -50,7 +50,7 @@ from pathlib import Path
 from shapa import config, db
 from shapa.policy import SERVICE_FILE  # the service folder's marker is the policy's file: one name
 
-FAMILIES = {"action": db.ACTION_PREFIX, "service": db.SERVICE_PREFIX, "folder": db.FOLDER_PREFIX}
+FAMILIES = {"action": db.ACTION_PREFIX, "service": db.SERVICE_PREFIX, "folder": db.FOLDER_PREFIX, "type": db.TYPE_PREFIX}
 #: Characters of one page of a load: under the hook cap (``hookcap.HOOK_CAP``, 8,000) with the heading and the more-line.
 PAGE_CHARS = 6000
 OPEN = "<shapa-scope>"
@@ -87,6 +87,13 @@ def tag_of(family: str, value: str) -> str:
 def add_scope(conn: sqlite3.Connection, ident: str, family: str, value: str, *, privileged: bool = True) -> str:
     """Give a record one more scope tag (an existing one is kept); returns its id."""
     tag = tag_of(family, value)
+    if family == "type":
+        from shapa import hierarchy
+
+        known = hierarchy.record_types()
+        if value not in known:
+            raise db.LedgerError(f"{value!r} is not one of the record types ({', '.join(known)}); "
+                                 "`shapa hierarchy recordtype add NAME` extends the list")
     rid = _resolve(conn, ident)
     if not (db.takes_scope(rid[:1], db._tags_of(conn, rid)) or (family == "action" and rid[:1] in ("J", "T"))):
         raise db.LedgerError("a scope applies to rules, memories, skill versions and workflows only (and an action to a job or task)")
@@ -130,14 +137,17 @@ class Scopes:
     folders: list[str] = field(default_factory=list)
     #: the records that carry NO scope tag (``shapa scope load --unscoped``): no scope names them, so no hook ever asks for them
     unscoped: bool = False
+    #: ``type:language``: what a record is about (a name of the operator's ``record_types``); never inferred from a tool call,
+    #: only named: by the subagent start, ``scope_load`` or ``shapa scope load --type``
+    types: list[str] = field(default_factory=list)
 
     def keys(self) -> list[str]:
-        """``action:build``, ``service:api``, ``folder:hosted/src``: the tags a record carries for them, in a fixed order."""
+        """``action:build``, ``service:api``, ``folder:hosted/src``, ``type:code``: the tags a record carries for them, in a fixed order."""
         return [*(db.ACTION_PREFIX + a for a in self.actions), *(db.SERVICE_PREFIX + s for s in self.services),
-                *(db.FOLDER_PREFIX + f for f in self.folders)]
+                *(db.FOLDER_PREFIX + f for f in self.folders), *(db.TYPE_PREFIX + t for t in self.types)]
 
     def __bool__(self) -> bool:
-        return bool(self.actions or self.services or self.folders or self.unscoped)
+        return bool(self.actions or self.services or self.folders or self.types or self.unscoped)
 
     def label(self) -> str:
         return "unscoped" if self.unscoped else " ".join(self.keys())
@@ -146,7 +156,7 @@ class Scopes:
         if self.unscoped:
             return "--unscoped"
         return " ".join([*(f"--action {a}" for a in self.actions), *(f"--service {s}" for s in self.services),
-                         *(f"--folder {f}" for f in self.folders)])
+                         *(f"--folder {f}" for f in self.folders), *(f"--type {t}" for t in self.types)])
 
 
 def _uniq(items) -> list[str]:
@@ -159,7 +169,8 @@ def valid(scopes: Scopes) -> Scopes:
         [a for a in _uniq(scopes.actions) if a in db.ACTIONS],
         [s for s in _uniq(scopes.services) if db._SERVICE_RE.fullmatch(s) and len(db.SERVICE_PREFIX + s) <= 80],
         [f for f in _uniq(scopes.folders) if db._FOLDER_RE.fullmatch(f) and len(db.FOLDER_PREFIX + f) <= 80
-         and not any(p in (".", "..") for p in f.split("/"))], scopes.unscoped)
+         and not any(p in (".", "..") for p in f.split("/"))], scopes.unscoped,
+        [t for t in _uniq(scopes.types) if db._SERVICE_RE.fullmatch(t) and len(db.TYPE_PREFIX + t) <= 80])
 
 
 _ENV = re.compile(r"^(?:\w+=\S*\s+)+")
@@ -311,6 +322,11 @@ def service_of(rel: str, root: Path | None) -> str | None:
     only looked for, never read."""
     if root is None:
         return None
+    from shapa import services
+
+    mapped = services.service_map(root).of_path(rel.rsplit("/", 1)[0] if "/" in rel else "")
+    if mapped is not None:
+        return mapped.name
     parts = rel.split("/")[:-1]
     for i in range(len(parts), 0, -1):
         f = root.joinpath(*parts[:i]) / SERVICE_FILE
@@ -411,7 +427,7 @@ def _scoped_ids(conn: sqlite3.Connection) -> set[str]:
     """Ids that carry a scope tag, or stage 0 (the session start has those)."""
     return {r[0] for r in conn.execute(
         "SELECT DISTINCT id FROM tags WHERE (tag >= 'action:' AND tag < 'action;') OR (tag >= 'service:' AND tag < 'service;') "
-        "OR (tag >= 'folder:' AND tag < 'folder;') OR tag = 'stage:0'")}
+        "OR (tag >= 'folder:' AND tag < 'folder;') OR (tag >= 'type:' AND tag < 'type;') OR tag = 'stage:0'")}
 
 
 def _active_version_ids(conn: sqlite3.Connection) -> set[str]:
@@ -684,7 +700,8 @@ def hook(data: dict) -> str:
 
 
 def _scopes_from_args(args) -> Scopes:
-    return Scopes(list(args.action or []), list(args.service or []), list(args.folder or []), bool(getattr(args, "unscoped", False)))
+    return Scopes(list(args.action or []), list(args.service or []), list(args.folder or []), bool(getattr(args, "unscoped", False)),
+                  list(getattr(args, "type", None) or []))
 
 
 def run_scope(argv: list[str]) -> int:
@@ -709,6 +726,7 @@ def run_scope(argv: list[str]) -> int:
     ld.add_argument("--action", action="append", choices=list(db.ACTIONS))
     ld.add_argument("--service", action="append")
     ld.add_argument("--folder", action="append")
+    ld.add_argument("--type", action="append", help="a record type (language, code, git ...)")
     ld.add_argument("--unscoped", action="store_true", help="the records that carry no scope tag (the ones no load brings)")
     ld.add_argument("--page", type=int, default=1)
     ld.add_argument("--json", action="store_true")

@@ -207,7 +207,7 @@ def _inherited_stage(conn, prev: SkillVersion | None, privileged: bool) -> list[
     if prev is None:
         return []
     have = db._tags_of(conn, prev.doc_id)
-    out = [t for t in sorted(have) if t.startswith((db.ACTION_PREFIX, db.SERVICE_PREFIX, db.FOLDER_PREFIX))]
+    out = [t for t in sorted(have) if t.startswith((db.ACTION_PREFIX, db.SERVICE_PREFIX, db.FOLDER_PREFIX, db.TYPE_PREFIX))]
     n = db.stage_of(have)
     if n is None:
         return out

@@ -28,7 +28,7 @@ from shapa import __version__, config, registry
 
 _SUBMODULES = (
     "bootstrap", "fetch", "capture", "save", "maintain", "heartbeat", "score",
-    "validate", "serve", "mcp", "upgrade", "get", "status", "commit", "update",
+    "validate", "serve", "mcp", "upgrade", "get", "status", "commit", "update", "services",
 )
 
 #: Docs shipped with the tool and installed into a wiki by ``shapa init``:
@@ -194,6 +194,9 @@ commands:
   workflow ...   checklists agents follow, as versioned records, global or per repo:
                  list, show NAME, add NAME --scope S --body TEXT, edit NAME
                  (a new version, the old one kept), activate NAME
+  services [--json]
+                 the service folders of this repo: declared in its shapa.toml
+                 ([[service]] name, folder) or derived from the checkout
   classify [--dry-run] [--json] [--scope global|repo|all]
                  give every rule, memory, skill and workflow the action,
                  service and folder scopes its text shows; an unclear one is

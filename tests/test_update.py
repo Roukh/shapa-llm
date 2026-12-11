@@ -1019,7 +1019,7 @@ def test_classify_runs_after_the_upgrade_before_the_worker_and_tags_what_the_tex
     assert step["name"] == "classify" and step["status"] == "done"
     assert f"classify {mine}: 2 scanned, 1 changed, 1 unclear" in step["details"][0]
     assert any(f"{rid} +action:deploy" in d for d in step["details"])      # one line per change
-    assert _tags(mine, rid) == {"action:deploy"} and _tags(mine, vague) == set()   # the unclear record is left, not guessed
+    assert _tags(mine, rid) == {"action:deploy", "type:deploy"} and _tags(mine, vague) == set()   # the unclear record is left, not guessed
     assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 0   # a second run changes nothing
     again = report(capsys)["steps"][3]
     assert "0 changed" in again["details"][0] and not any(" +action:" in d for d in again["details"])
@@ -1057,4 +1057,4 @@ def test_one_unreadable_wiki_fails_the_step_and_the_others_still_run(tmp_path, c
     assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 1
     step = report(capsys)["steps"][3]
     assert step["status"] == "failed" and str(bad) in step["reason"] and "RuntimeError" in step["reason"]
-    assert _tags(good, rid) == {"action:deploy"}
+    assert _tags(good, rid) == {"action:deploy", "type:deploy"}

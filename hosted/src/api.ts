@@ -140,6 +140,7 @@ export function registerV1(app: App): void {
           action: z.string().max(300).optional().openapi({ description: "Comma separated: build, review, test, deploy, commit, research, write, plan." }),
           service: z.string().max(700).optional().openapi({ description: "Comma separated service names." }),
           folder: z.string().max(1000).optional().openapi({ description: "Comma separated repo-relative folders." }),
+          type: z.string().max(700).optional().openapi({ description: "Comma separated record types (language, code, git ...)." }),
           unscoped: z.enum(["1", "true"]).optional().openapi({ description: "The records that carry no scope tag." }),
           page: z.coerce.number().int().min(1).max(10_000).optional(),
         }),
@@ -149,7 +150,7 @@ export function registerV1(app: App): void {
     async (c) => {
       const q = c.req.valid("query");
       const list = (v?: string): string[] => (v ? v.split(",").map((x) => x.trim()).filter(Boolean).slice(0, 8) : []);
-      return c.json(await unwrap(store(c.env).scopeLoad(cred(c), c.req.valid("param").wiki, { actions: list(q.action), services: list(q.service), folders: list(q.folder), unscoped: q.unscoped !== undefined }, q.page ?? 1)) as never, 200);
+      return c.json(await unwrap(store(c.env).scopeLoad(cred(c), c.req.valid("param").wiki, { actions: list(q.action), services: list(q.service), folders: list(q.folder), types: list(q.type), unscoped: q.unscoped !== undefined }, q.page ?? 1)) as never, 200);
     },
   );
 

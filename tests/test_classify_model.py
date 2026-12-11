@@ -162,7 +162,7 @@ def test_a_dry_run_makes_no_model_call_writes_nothing_and_says_how_many_it_would
 def test_a_baseline_record_and_one_that_already_has_an_action_are_never_asked(repo):
     c = repo.conn(repo.global_wiki)
     base, _ = db.add_row(c, "R", "Always check the numbers twice before you say a thing is done", "", tags=["stage:0"], privileged=True)
-    have, _ = db.add_row(c, "R", "Always weigh the findings twice before you say a thing is shipped", "", tags=["action:review"], privileged=True)
+    have, _ = db.add_row(c, "R", "Always weigh the findings twice before you say a thing is shipped", "", tags=["action:review", "type:research"], privileged=True)
     fake = Fake("{}")
     classify.classify_conn(c, "global", None, vectors=False, model=fake)
     c.close()

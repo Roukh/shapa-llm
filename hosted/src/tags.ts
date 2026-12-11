@@ -4,7 +4,7 @@
 // relation index (relations.ts), the session text, the stage gate and the reach filter all read
 // from here.
 
-import { ACTION_PREFIX, FOLDER_PREFIX, NODE_TAG, PROJECT_PREFIX, RANK_PREFIX, REPO_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, cmp, type Kind } from "./records.js";
+import { ACTION_PREFIX, FOLDER_PREFIX, NODE_TAG, PROJECT_PREFIX, RANK_PREFIX, REPO_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, TYPE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, cmp, type Kind } from "./records.js";
 
 export const STAGE_MAX = 9;
 export const STAGE_PREFIX = "stage:";
@@ -25,7 +25,7 @@ export const LEARNING_PREFIXES: readonly string[] = ["violations:", "revisions:"
 
 /** Tags that are the engine's, not topics: never listed in TOPICS or the tag index (unless asked). */
 export const SYSTEM_TAGS: readonly string[] = ["skill", "focus", NODE_TAG, WORKFLOW_TAG, "human_task", "agent_task", IDEA_TAG, DECISION_TAG, ...LEARNING_TAGS];
-export const SYSTEM_PREFIXES: readonly string[] = [STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", RANK_PREFIX, PROJECT_PREFIX, REPO_PREFIX, SERIAL_PREFIX, WORKFLOW_PREFIX, ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, ...LEARNING_PREFIXES];
+export const SYSTEM_PREFIXES: readonly string[] = [STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", RANK_PREFIX, PROJECT_PREFIX, REPO_PREFIX, SERIAL_PREFIX, WORKFLOW_PREFIX, ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, TYPE_PREFIX, ...LEARNING_PREFIXES];
 
 export function isSystemTag(tag: string): boolean {
   return SYSTEM_TAGS.includes(tag) || SYSTEM_PREFIXES.some((p) => tag.startsWith(p));
@@ -50,10 +50,10 @@ export function systemTagSql(col = "tag"): string {
   return `(${col} IN (${names}) OR ${prefixes})`;
 }
 
-/** The scope tags of a record by family (`action:`, `service:`, `folder:`), sorted, as the local engine's `db.scope_tags_of`. */
-export function scopesOf(tags: readonly string[]): { action: string[]; service: string[]; folder: string[] } {
+/** The scope tags of a record by family (`action:`, `service:`, `folder:`, `type:`), sorted, as the local engine's `db.scope_tags_of`. */
+export function scopesOf(tags: readonly string[]): { action: string[]; service: string[]; folder: string[]; type: string[] } {
   const pick = (prefix: string) => [...new Set(tags.filter((t) => t.startsWith(prefix)).map((t) => t.slice(prefix.length)))].sort(cmp);
-  return { action: pick(ACTION_PREFIX), service: pick(SERVICE_PREFIX), folder: pick(FOLDER_PREFIX) };
+  return { action: pick(ACTION_PREFIX), service: pick(SERVICE_PREFIX), folder: pick(FOLDER_PREFIX), type: pick(TYPE_PREFIX) };
 }
 
 /** The stage of a record from its `stage:N` tag (the lowest if a stray second one exists), else null. */

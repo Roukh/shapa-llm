@@ -35,7 +35,7 @@ def test_a_new_workflow_is_version_one_and_active(g):
     assert (v.name, v.version, v.status) == ("release", 1, "active")
     assert tags(g, v.doc_id) == {"workflow", "workflow:release", "v:1", "status:active"}
     assert workflow.get(g, "release").body == BODY
-    assert workflow.summaries(g) == [{"name": "release", "active": 1, "pending": [], "versions": 1, "steps": 3, "scopes": {"action": [], "service": [], "folder": []}}]
+    assert workflow.summaries(g) == [{"name": "release", "active": 1, "pending": [], "versions": 1, "steps": 3, "scopes": {"action": [], "service": [], "folder": [], "type": []}}]
 
 
 @pytest.mark.parametrize("body", ["", "   ", "no checklist here", "- plain bullet\n- another", "[ ] no bullet", "- [] empty box"])
@@ -71,7 +71,7 @@ def test_a_new_version_keeps_the_scopes_and_the_stage_of_the_one_before(g):
     v2 = workflow.add_version(g, "release", BODY + "\n- [ ] more", privileged=True)
     assert {"action:deploy", "service:api", "stage:3"} <= tags(g, v2.doc_id)
     workflow.activate(g, "release")
-    assert workflow.summaries(g)[0]["scopes"] == {"action": ["deploy"], "service": ["api"], "folder": []}
+    assert workflow.summaries(g)[0]["scopes"] == {"action": ["deploy"], "service": ["api"], "folder": [], "type": []}
 
 
 def test_an_unprivileged_edit_cannot_carry_stage_zero_and_a_workflow_is_no_project_document(g):
