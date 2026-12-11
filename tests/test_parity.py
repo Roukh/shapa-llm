@@ -292,6 +292,16 @@ def test_the_action_list_scope_prefixes_and_patterns_match():
     assert _number("MAX_SCOPE_TAGS") == db.MAX_SCOPE_TAGS
 
 
+def test_the_workflow_patterns_and_caps_match_the_worker():
+    from shapa import workflow
+
+    ts = (SRC / "workflows.ts").read_text(encoding="utf-8")
+    assert re.search(r"export const WORKFLOW_NAME_RE = /(.*)/;", ts).group(1) == workflow.NAME_RE.pattern
+    assert re.search(r"export const WORKFLOW_ITEM_RE = /(.*)/m;", ts).group(1) == workflow.ITEM_RE.pattern
+    assert _number("WORKFLOW_BODY_MAX") == workflow.BODY_MAX
+    assert _number("WORKFLOW_MAX_PENDING") == workflow.MAX_PENDING
+
+
 def test_the_atomic_rule_word_list_and_the_shared_cases_match_the_worker():
     ts = (SRC / "atomic.ts").read_text(encoding="utf-8")
     words = re.search(r"const COMMAND_WORD_LIST[^=]*=\s*\[(.*?)\];", ts, re.S).group(1)

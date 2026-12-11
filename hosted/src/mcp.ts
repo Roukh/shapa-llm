@@ -147,6 +147,43 @@ export function buildServer(env: Env, cred: Cred): McpServer {
   );
 
   server.registerTool(
+    "workflows",
+    {
+      title: "List workflows",
+      description: "The workflows (checklists) stored in a wiki (default `global`): name, the active version, the pending ones, steps and scopes (action, service, folder).",
+      inputSchema: z.object({ wiki: wikiKey.default("global") }),
+      annotations: READ,
+    },
+    ({ wiki }) =>
+      guarded(async () => {
+        const list = await unwrap(s.workflows(cred, wiki));
+        return list.length ? json(list) : text("No workflows.");
+      }),
+  );
+
+  server.registerTool(
+    "workflow",
+    {
+      title: "Read a workflow",
+      description: "One workflow's checklist: its active version, or `version` N (a pending one included).",
+      inputSchema: z.object({ name: z.string().min(1).max(64), wiki: wikiKey.default("global"), version: z.number().int().min(1).max(999_999).optional() }),
+      annotations: READ,
+    },
+    ({ name, wiki, version }) => guarded(async () => json(await unwrap(s.workflow(cred, wiki, name, version)))),
+  );
+
+  server.registerTool(
+    "workflow_create",
+    {
+      title: "Create a workflow",
+      description: "Create a NEW workflow as a pending version 1: `name` (a slug) and `body` (a markdown checklist, `- [ ] step`). It is never active until the operator runs `shapa workflow activate`; a device that is an agent (an OAuth connection, or baseline reach) cannot create one, and an existing name is a conflict.",
+      inputSchema: z.object({ name: z.string().min(1).max(64), body: z.string().min(1).max(200_000), wiki: wikiKey.default("global") }),
+      annotations: WRITE,
+    },
+    ({ name, body, wiki }) => guarded(async () => json(await unwrap(s.createWorkflow(cred, wiki, { name, body })))),
+  );
+
+  server.registerTool(
     "skill_match",
     {
       title: "Which skills fit this task",

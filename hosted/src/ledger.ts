@@ -19,7 +19,7 @@ import { backlinkProject, projectLinks } from "./projectapi.js";
 import { documentTags, gateNewDocument, gateProjectNote, mergedBody, projectHolder, refusal } from "./projects.js";
 import { AGENT_DELETES_PER_HOUR, SURVIVOR_MIN_AGE_MS, baselineKeepsEngineTags, baselineKeepsEngineText, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isAgent, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
 import {
-  AGENT_SOURCE_PREFIX, CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PATCH_FIELDS, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, oneLine, projectOf,
+  AGENT_SOURCE_PREFIX, CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PATCH_FIELDS, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, WORKFLOW_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, oneLine, projectOf,
   type CreateIn, type CreateType, type Data, type Kind, type Normalized, type PatchIn, type RecordWire,
 } from "./records.js";
 import { Repo, stampAfter, toNormalized, toWire, type Stored } from "./repo.js";
@@ -376,6 +376,9 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
   }
   if (k === "D" && rec.tags.includes(SKILL_TAG)) {
     fail("invalid", `${rec.id} is a skill version: it is activated, edited or retired with \`shapa skill\` on the operator's machine, never through the API or MCP`);
+  }
+  if (k === "D" && rec.tags.includes(WORKFLOW_TAG)) {
+    fail("invalid", `${rec.id} is a workflow: it is edited and activated with \`shapa workflow\` on the operator's machine, never through the API or MCP`);
   }
   let nextTags = rec.tags;
   let notice: string | undefined;

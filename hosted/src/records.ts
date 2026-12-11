@@ -578,6 +578,18 @@ export const SkillVersionOut = z.object({
   description: z.string(), id: z.string(), body: z.string(),
 }).openapi("SkillVersion");
 
+const WorkflowScopes = z.object({ action: z.array(z.string()), service: z.array(z.string()), folder: z.array(z.string()) });
+export const WorkflowSummary = z.object({
+  name: z.string(), active: z.number().int().nullable(), pending: z.array(z.number().int()), versions: z.number().int(),
+  steps: z.number().int(), scopes: WorkflowScopes,
+}).openapi("WorkflowSummary");
+export const WorkflowVersionOut = z.object({
+  name: z.string(), version: z.number().int(), status: z.enum(["active", "pending", "previous"]), id: z.string(), body: z.string(), scopes: WorkflowScopes,
+}).openapi("WorkflowVersion");
+export const WorkflowCreate = z.object({
+  name: z.string().min(1).max(64), body: z.string().min(1).max(200_000),
+}).openapi("WorkflowCreate");
+
 export const SearchHit = z.object({
   wiki: z.string(), id: z.string(), type: z.string(), summary: z.string(), updated: z.string(),
 }).openapi("SearchHit");

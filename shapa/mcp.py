@@ -578,6 +578,61 @@ def tool_skill(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
         conn.close()
 
 
+def tool_workflow(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
+    """Workflows (checklists) as versioned records: list and show read them; add and update write a PENDING version.
+    Activation is the operator's (`shapa workflow activate`), never a tool, as for a skill."""
+    from shapa import db, workflow
+
+    action = str(args.get("action") or ("show" if args.get("name") else "list")).strip()
+    if action in ("list", "show"):
+        out: list[Any] = []
+        taken: set[str] = set()
+        for wr in sorted(config.wiki_roots(args.get("root") or cwd), key=lambda r: r.kind != "global"):
+            if wr.kind not in ("global", "repo") or not db.exists(wr.path):
+                continue
+            conn = db.connect(wr.path)
+            try:
+                if action == "list":
+                    mine = [s for s in workflow.summaries(conn) if wr.kind == "global" or s["name"] not in taken]
+                    out += [{**s, "scope": wr.kind} for s in mine]
+                    if wr.kind == "global":
+                        taken |= {s["name"] for s in mine}
+                else:
+                    name = str(args.get("name") or "")
+                    if wr.kind == "repo" and name in taken:
+                        continue
+                    v = workflow.get(conn, name, int(args["version"]) if args.get("version") else None)
+                    if v is not None:
+                        out.append({**workflow.as_dict(v, body=True), "scope": wr.kind})
+                        if wr.kind == "global":
+                            taken.add(name)
+            except (ValueError, TypeError) as exc:
+                return {"error": str(exc)}
+            finally:
+                conn.close()
+        if action == "show" and not out:
+            return {"error": f"no workflow {args.get('name')!r} in any wiki in scope"}
+        return {"workflows": out}
+    if action not in ("add", "update"):
+        return {"error": f"action must be list, show, add or update (got {action!r}); "
+                         "a version is activated with `shapa workflow activate`, not over MCP"}
+    root, err = _scope_root(args, cwd, required=True)
+    if err:
+        return err
+    conn = db.connect(root) if db.exists(root) else None
+    if conn is None:
+        return {"error": f"{root} has no database - run `shapa upgrade {root}`"}
+    try:
+        try:
+            v = workflow.add_version(conn, str(args.get("name") or ""), str(args.get("body") or ""),
+                                     new=action == "add", active=False, source="mcp")
+        except (db.LedgerError, ValueError, TypeError) as exc:
+            return {"error": str(exc)}
+        return workflow.as_dict(v)
+    finally:
+        conn.close()
+
+
 def tool_partition(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     """A fire's related files (``partition``), or the code map's build (``map``). Both are local:
     they read this checkout, so the hosted store neither holds nor serves them."""
@@ -828,6 +883,7 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], str | None], dict[str, Any]]] = {
     "focus": tool_focus,
     "skill": tool_skill,
     "skill_match": tool_skill_match,
+    "workflow": tool_workflow,
     "serial": tool_serial,
     "reload": tool_reload,
     "partition": tool_partition,
@@ -1084,6 +1140,24 @@ TOOLS: list[dict[str, Any]] = [
                 "scope": {"type": "string", "enum": ["global", "repo"]},
                 "name": {"type": "string"}, "description": {"type": "string"},
                 "body": {"type": "string"}, "version": {"type": "integer"},
+                "root": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "workflow",
+        "description": (
+            "Workflows: checklists agents follow, stored as versioned records, global or per repo. action `list` "
+            "(default) and `show` {name, version?} read them; `add` {name, body} and `update` {name, body} "
+            "write a PENDING version (they need `scope`; the body is a markdown checklist, `- [ ] step`). "
+            "Nothing here activates a version: the operator does, with `shapa workflow activate`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "show", "add", "update"]},
+                "scope": {"type": "string", "enum": ["global", "repo"]},
+                "name": {"type": "string"}, "body": {"type": "string"}, "version": {"type": "integer"},
                 "root": {"type": "string"},
             },
         },

@@ -40,6 +40,9 @@ async function seed(): Promise<World> {
   await hide(await create(op, w, { type: "issue", summary: `${HIDDEN}-ISSUE`, tags: ["hidden-only-tag"] }));
   await sync(op, w, { ops: [put(skillDoc("D80", "hidden-skill", 1, "pending", ["stage:1", "hidden-only-tag"], `${HIDDEN}-SKILLBODY`))] });
   hiddenIds.push("D80");
+  await sync(op, w, { ops: [put({ ...row("D81", "hidden-flow"), kind: "D", data: { title: "hidden-flow", body: `- [ ] ${HIDDEN}-WORKFLOW`, alias: null, mime: "text/markdown", source: "" },
+    tags: ["workflow", "workflow:hidden-flow", "v:1", "status:pending", "stage:1", "hidden-only-tag"] })] });
+  hiddenIds.push("D81");
   const stage0 = await sync(op, "global", { ops: [put(row(`R${500 + k}`, "VISIBLE-S0-RULE", { tags: ["stage:0", "shared-tag", `project:${project}`] })), put(skillDoc(`D${800 + k}`, "visible-skill", 1, "active", ["stage:0"], "VISIBLE-SKILLBODY"))] });
   expect(stage0.body.results.map((r: { status: string }) => r.status)).toEqual(["accepted", "accepted"]);
   const idea = await create(op, w, { type: "idea", summary: "VISIBLE-IDEA", tags: ["shared-tag"], project });
@@ -250,6 +253,8 @@ describe("reach: what a baseline device reads", () => {
       "/v1/wikis/{wiki}/focus": [`/v1/wikis/${w}/focus`],
       "/v1/wikis/{wiki}/skills": [`/v1/wikis/${w}/skills`, "/v1/wikis/global/skills"],
       "/v1/wikis/{wiki}/skills/{name}": [`/v1/wikis/${w}/skills/hidden-skill?version=1`, `/v1/wikis/${w}/skills/hidden-skill`, "/v1/wikis/global/skills/visible-skill"],
+      "/v1/wikis/{wiki}/workflows": [`/v1/wikis/${w}/workflows`, "/v1/wikis/global/workflows"],
+      "/v1/wikis/{wiki}/workflows/{name}": [`/v1/wikis/${w}/workflows/hidden-flow?version=1`, `/v1/wikis/${w}/workflows/hidden-flow`],
       "/v1/search": [`/v1/search?q=${HIDDEN}`, `/v1/search?q=hidden&k=50`, "/v1/search?tags=hidden-only-tag", "/v1/search?tags=shared-tag&k=50", `/v1/search?q=VISIBLE&types=rule,memory,issue,skill`],
       "/v1/tags": ["/v1/tags?system=1&limit=1000", `/v1/tags?wiki=${w}&system=1`, "/v1/tags?prefix=hidden"],
       "/v1/get": [`/v1/get?id=R1`, `/v1/get?id=M1&wiki=${w}`, "/v1/get?id=D80", `/v1/get?id=${s.visible.rule}`],
@@ -269,6 +274,7 @@ describe("reach: what a baseline device reads", () => {
           expect(r.text, `${c.name} ${url}`).not.toContain(HIDDEN);
           expect(r.text, `${c.name} ${url}`).not.toContain("hidden-only-tag");
           if (r.status === 200) expect(r.text, `${c.name} ${path}`).not.toContain("hidden-skill"); // a 404 may echo the name asked for
+          if (r.status === 200) expect(r.text, `${c.name} ${path}`).not.toContain("hidden-flow");
           expect(r.text).not.toContain("stage:1");
         }
       }
@@ -280,6 +286,8 @@ describe("reach: what a baseline device reads", () => {
         focus: [{ wiki: w }, { wiki: "global" }],
         skills: [{ wiki: w }, { wiki: "global" }],
         skill_match: [{ text: "hidden skill description", wiki: w }, { text: HIDDEN }, { text: "visible skill description" }],
+        workflows: [{ wiki: w }, { wiki: "global" }],
+        workflow: [{ name: "hidden-flow", wiki: w, version: 1 }, { name: "hidden-flow", wiki: w }],
         skill: [{ name: "hidden-skill", wiki: w, version: 1 }, { name: "hidden-skill", wiki: w }, { name: "visible-skill", wiki: "global" }],
         search: [{ query: HIDDEN }, { query: "hidden", k: 50 }, { query: "", tags: ["hidden-only-tag"] }, { query: "", tags: ["shared-tag"], k: 50 }],
         get: [{ id: "R1", wiki: w }, { id: "D80" }, { id: "M1" }],
@@ -299,6 +307,7 @@ describe("reach: what a baseline device reads", () => {
           expect(r.text, `${c.name} ${name} ${JSON.stringify(args)}`).not.toContain(HIDDEN);
           expect(r.text).not.toContain("hidden-only-tag");
           if (!r.isError) expect(r.text).not.toContain("hidden-skill"); // an error may echo the name that was asked for
+          if (!r.isError) expect(r.text).not.toContain("hidden-flow");
           expect(r.text).not.toContain("stage:1");
         }
       }

@@ -50,6 +50,12 @@ export function systemTagSql(col = "tag"): string {
   return `(${col} IN (${names}) OR ${prefixes})`;
 }
 
+/** The scope tags of a record by family (`action:`, `service:`, `folder:`), sorted, as the local engine's `db.scope_tags_of`. */
+export function scopesOf(tags: readonly string[]): { action: string[]; service: string[]; folder: string[] } {
+  const pick = (prefix: string) => [...new Set(tags.filter((t) => t.startsWith(prefix)).map((t) => t.slice(prefix.length)))].sort(cmp);
+  return { action: pick(ACTION_PREFIX), service: pick(SERVICE_PREFIX), folder: pick(FOLDER_PREFIX) };
+}
+
 /** The stage of a record from its `stage:N` tag (the lowest if a stray second one exists), else null. */
 export function stageOf(tags: readonly string[]): number | null {
   let best: number | null = null;

@@ -180,6 +180,9 @@ commands:
                  set ID N (0 = baseline, served in full, capped at 6,000
                  characters; only this CLI sets it), clear, list, pending
                  (records agents proposed for stage 0)
+  workflow ...   checklists agents follow, as versioned records, global or per repo:
+                 list, show NAME, add NAME --scope S --body TEXT, edit NAME
+                 (a new version, the old one kept), activate NAME
   scope add|drop|list
                  where a rule, memory, skill or workflow applies: add ID
                  action|service|folder VALUE, drop, list
@@ -537,6 +540,11 @@ def main(argv: list[str] | None = None) -> None:
         from shapa import skills
 
         skills.main(rest)
+        return
+    if cmd == "workflow":
+        from shapa import workflow
+
+        workflow.main(rest)
         return
     if cmd == "node":
         from shapa import node

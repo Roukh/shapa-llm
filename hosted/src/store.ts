@@ -18,6 +18,7 @@ import { DAY_MS, LAPSED_MESSAGE, PLACE_MESSAGE, PURGE_AFTER_DAYS, REFRESH_MAX_AG
 import * as focus from "./focus.js";
 import { composeInstructions, type ReloadTrigger } from "./instructions.js";
 import * as skills from "./skills.js";
+import * as workflows from "./workflows.js";
 import type { SkillMatch } from "./skillmatch.js";
 import * as ledger from "./ledger.js";
 import * as projectApi from "./projectapi.js";
@@ -513,6 +514,19 @@ export class ShapaStore extends DurableObject<Env> {
 
   skill(cred: Cred, wiki: string, name: string, version?: number): Out<skills.SkillVersion> {
     return this.act(cred, (repo, d) => skills.getSkill(repo, d, wiki, name, version));
+  }
+
+  workflows(cred: Cred, wiki: string): Out<workflows.WorkflowSummary[]> {
+    return this.act(cred, (repo, d) => workflows.listWorkflows(repo, d, wiki));
+  }
+
+  workflow(cred: Cred, wiki: string, name: string, version?: number): Out<workflows.WorkflowVersion> {
+    return this.act(cred, (repo, d) => workflows.getWorkflow(repo, d, wiki, name, version));
+  }
+
+  /** A NEW workflow as a pending version 1; never an agent device, never active (the operator activates it). */
+  createWorkflow(cred: Cred, wiki: string, body: { name: unknown; body: unknown }): Out<workflows.WorkflowVersion> {
+    return this.act(cred, (repo, d) => workflows.createWorkflow(repo, d, wiki, body));
   }
 
   /** At most six active skills that fit a task text (BM25 over name and description). Every device. */

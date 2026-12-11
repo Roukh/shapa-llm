@@ -4,9 +4,10 @@
 
 import { fail } from "./errors.js";
 import { focusRecord } from "./focus.js";
-import { DOC_BODY_MAX, FOCUS_TAG, LIMITS, NODE_TAG, PROJECT_PREFIX, RESERVED_DOC_TAGS, SKILL_TAG, cleanProject, isNodeAlias, projectOf, type Data, type Normalized } from "./records.js";
+import { DOC_BODY_MAX, FOCUS_TAG, LIMITS, NODE_TAG, PROJECT_PREFIX, RESERVED_DOC_TAGS, SKILL_TAG, WORKFLOW_TAG, cleanProject, isNodeAlias, projectOf, type Data, type Normalized } from "./records.js";
 import type { Repo, Stored } from "./repo.js";
 import { NAME_RE } from "./skills.js";
+import { workflowHead } from "./workflows.js";
 import { projectKeyOf } from "./tags.js";
 
 /** The id of the live project document of `key` in `wiki`, ignoring the record with `exceptUid`. */
@@ -128,6 +129,9 @@ export function syncGate(repo: Repo, wiki: string, n: Normalized, target: Stored
     if (!NAME_RE.test(t("skill:")) || !/^\d{1,6}$/.test(t("v:")) || !["active", "pending", "previous"].includes(t("status:"))) {
       return "a skill version needs the tags skill:NAME, v:N and status:active|pending|previous";
     }
+  }
+  if (n.tags.includes(WORKFLOW_TAG) && !workflowHead(n.tags)) {
+    return "a workflow version needs the tags workflow, workflow:NAME, v:N and status:active|pending|previous";
   }
   if (n.tags.includes(FOCUS_TAG)) {
     let ok = false;

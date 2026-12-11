@@ -164,11 +164,12 @@ export function matchTask(repo: Repo, d: Device, text: string, wiki?: string): S
  *  not about an active version or the device may, else the put to store instead or the refusal. */
 export function activationGate(d: Device, n: Normalized, target: Stored | null): { put?: Normalized; error?: string } | null {
   if (n.kind !== "D" || n.deleted) return null;
-  const stored = target !== null && !target.deleted && target.tags.includes(SKILL_TAG) && target.tags.includes("status:active");
-  const carries = n.tags.includes(SKILL_TAG) && n.tags.includes("status:active");
+  const version = (tags: readonly string[]) => tags.includes(SKILL_TAG) || tags.includes("workflow");
+  const stored = target !== null && !target.deleted && version(target.tags) && target.tags.includes("status:active");
+  const carries = version(n.tags) && n.tags.includes("status:active");
   if (!stored && !carries) return null;
   if (d.source === "token" && d.scopes.includes("delete")) return null;
-  if (stored) return { error: "an active skill version changes only from a device token with the delete scope (the operator's machine); this device may add pending versions" };
+  if (stored) return { error: "an active skill or workflow version changes only from a device token with the delete scope (the operator's machine); this device may add pending versions" };
   return { put: { ...n, tags: normTags([...n.tags.filter((t) => !t.startsWith("status:")), "status:pending"]) } };
 }
 

@@ -7,7 +7,7 @@ import { store } from "./auth.js";
 import { ApiError, unwrap } from "./errors.js";
 import {
   CloseBody, CreateBody, ErrorBody, FocusOut, FocusPromote, FocusPut, KINDS, LIMITS, PATCH_FIELD_NAMES, PatchBody, strayPatchFields, ProjectCardOut, ProjectItemBody, ProjectItemOut,
-  ProjectNewBody, ProjectOut, ProjectsOut, RecordOut, RecordWithWiki, RelatedOut, SearchOut, SkillSummary, SkillVersionOut, SyncRequest, SyncResponse,
+  ProjectNewBody, ProjectOut, ProjectsOut, RecordOut, RecordWithWiki, RelatedOut, SearchOut, SkillSummary, SkillVersionOut, SyncRequest, SyncResponse, WorkflowCreate, WorkflowSummary, WorkflowVersionOut,
   TagsOut, TasksOut, WIKI_KEY_RE, WikiOut, WikiPut, type Kind,
 } from "./records.js";
 import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
@@ -128,6 +128,41 @@ export function registerV1(app: App): void {
       const v = c.req.valid("query").version;
       return c.json(await unwrap(store(c.env).skill(cred(c), wiki, name, v)) as never, 200);
     },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get", path: "/v1/wikis/{wiki}/workflows", tags: tag, security, summary: "The wiki's workflows (checklists): the active and pending versions of each",
+      request: { params: z.object({ wiki: wikiParam }) },
+      responses: { 200: body(z.object({ workflows: z.array(WorkflowSummary) }), "Workflows"), 404: err("No such wiki"), ...errors },
+    }),
+    async (c) => c.json({ workflows: await unwrap(store(c.env).workflows(cred(c), c.req.valid("param").wiki)) }, 200),
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get", path: "/v1/wikis/{wiki}/workflows/{name}", tags: tag, security,
+      summary: "One workflow: its active version, or ?version=N",
+      request: {
+        params: z.object({ wiki: wikiParam, name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).openapi({ param: { name: "name", in: "path" } }) }),
+        query: z.object({ version: z.coerce.number().int().min(1).max(999_999).optional() }),
+      },
+      responses: { 200: body(WorkflowVersionOut, "The version"), 404: err("No such workflow or version"), ...errors },
+    }),
+    async (c) => {
+      const { wiki, name } = c.req.valid("param");
+      return c.json(await unwrap(store(c.env).workflow(cred(c), wiki, name, c.req.valid("query").version)) as never, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post", path: "/v1/wikis/{wiki}/workflows", tags: tag, security,
+      summary: "Create a NEW workflow as a pending version 1 (never an agent device; the operator activates it with `shapa workflow activate`)",
+      request: { params: z.object({ wiki: wikiParam }), body: { content: { "application/json": { schema: WorkflowCreate } }, required: true } },
+      responses: { 201: body(WorkflowVersionOut, "The pending version"), 404: err("No such wiki"), 409: err("The name exists"), ...errors },
+    }),
+    async (c) => c.json(await unwrap(store(c.env).createWorkflow(cred(c), c.req.valid("param").wiki, c.req.valid("json"))) as never, 201),
   );
 
   app.openapi(
