@@ -66,8 +66,8 @@ def decide(event: Event, *, packs: packmod.PackSet | None = None, deadline_s: fl
         loaded = packs if packs is not None else packmod.load_default()
         budget.tables = loaded.tables
         return _evaluate(event, loaded, budget)
-    except DeadlineExceeded:
-        return Decision(DENY, "The policy check ran past its deadline, so the call is refused.", "engine.deadline")
+    except DeadlineExceeded as error:
+        return Decision(DENY, str(error) or "The policy check ran past its deadline, so the call is refused.", "engine.deadline")
     except packmod.PackError as error:
         return Decision(DENY, f"The policy pack is invalid, so every call is refused until it is fixed: {error}",
                         "engine.pack")

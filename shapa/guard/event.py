@@ -16,6 +16,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import shlex
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -96,6 +97,13 @@ PATCH_START = "*** Begin Patch"
 READ_PATH_KEYS = ("file_path", "filePath", "path", "dir_path", "notebook_path", "paths")
 READ_GLOB_KEYS = ("glob", "include")
 GLOB_TOOLS = {"glob"}
+
+
+def canonical_tool(name: str) -> str:
+    """The tool name as a table reads it: compatibility-folded, with spaces, control and zero-width characters dropped,
+    so ``Write `` or ``Bash`` plus an invisible character is the tool it imitates and not an unknown one."""
+    folded = unicodedata.normalize("NFKC", name)
+    return "".join(ch for ch in folded if not ch.isspace() and unicodedata.category(ch) not in ("Cc", "Cf", "Zs"))
 
 
 def _kind(harness: str, name: str) -> str:
@@ -239,9 +247,10 @@ def _normalize(harness: str, payload) -> Event:
         raise Malformed("cwd is not text")
     session = payload.get("session_id", "")
     session = session if isinstance(session, str) else ""
+    name = canonical_tool(name) or name
     kind = _kind(harness, name)
     data = payload.get("tool_input", payload.get("args", payload.get("input")))
-    if kind == "other" and isinstance(data, dict) and isinstance(data.get("command", data.get("cmd")), (str, list)):
+    if kind in ("other", "mcp") and isinstance(data, dict) and isinstance(data.get("command", data.get("cmd")), (str, list)):
         kind = "shell"  # a tool this table does not know that is handed a command line is read as a shell
     if kind in ("other", "mcp"):
         found = _mcp_paths(data) if isinstance(data, dict) else ()

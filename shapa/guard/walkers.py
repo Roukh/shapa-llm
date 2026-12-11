@@ -22,6 +22,7 @@ from pathlib import Path
 
 from shapa.guard.args import (has_long, has_short, is_short, looks_remote, operands_of, parse_cp_args, parse_tar_args,
                               parse_zip_args, rsync_files_from)
+from shapa.guard import globs
 from shapa.guard.facts import Fact
 from shapa.guard.secrets import expand_braces
 
@@ -210,7 +211,7 @@ class Walkers:
                 continue
             try:
                 target = self.resolve(source, cwd)
-                matches = (sorted(Path(m).resolve() for m in glob.glob(str(target), include_hidden=hidden)[:MAX_GLOB])
+                matches = (sorted(Path(m).resolve() for m in globs.expand(target, hidden=hidden, limit=MAX_GLOB))
                            if glob.has_magic(str(target)) else [target])
             except (OSError, ValueError, RuntimeError):
                 continue

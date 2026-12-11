@@ -19,7 +19,7 @@ reason = "{why}."
 
 [[rule]]
 id = "core.write-outside-roots"
-kind = ["write", "shell"]
+kind = ["write", "shell", "mcp", "other"]
 fact = "file.write"
 outside_roots = "path"
 decision = "deny"
@@ -34,7 +34,7 @@ reason = "The patch cannot be checked: {detail}, so what it touches cannot be ve
 
 [[rule]]
 id = "core.protected-path"
-kind = ["write", "shell"]
+kind = ["write", "shell", "mcp", "other"]
 fact = "file.write"
 where = { protected = [true] }
 decision = "deny"

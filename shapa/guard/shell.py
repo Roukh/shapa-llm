@@ -27,6 +27,7 @@ from shapa.guard.args import (TAR_VALUE_OPTIONS, has_long, has_short, is_short, 
 from shapa.guard.cli import (Cli, FUNCTION_DEF_RE, REDEFINING, REDEFINING_ENV, env_problem, installer_problem,
                              installer_script, uv_problem)
 from shapa.guard.event import PATCH_START, Event
+from shapa.guard import globs
 from shapa.guard.facts import Budget, Fact, inside
 from shapa.guard.git import Git, check_gh
 from shapa.guard.files import analyze as _analyze_files
@@ -607,7 +608,7 @@ class _Scan:
         if glob.has_magic(path) and inside(path, self.roots):
             if len(path) > MAX_TARGET_LEN // 2:
                 return self.dynamic(raw[:80], via, "a glob that is too long")
-            matches = glob.glob(path)
+            matches = globs.expand(path, limit=MAX_GLOB)
             if len(matches) >= MAX_GLOB:
                 return self.dynamic(raw[:80], via, "a glob with too many matches")
             candidates += [str(Path(m).resolve()) for m in matches]

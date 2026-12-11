@@ -357,9 +357,23 @@ def analyze(event, budget: Budget) -> list:
     return []
 
 
+WRITE_VERB_RE = re.compile(
+    r"write|edit|creat|delet|remov|renam|move|copy|save|append|patch|mkdir|touch|truncat|replace|insert|put|extract|"
+    r"download|unlink|rmdir|chmod|chown|dump|export|overwrite|store", re.I)
+
+
 def analyze_mcp(event, budget: Budget) -> list:
-    """An MCP call: the file names it carries are checked like a read's, then the web rules."""
-    return files.analyze_reads(event, budget) + analyze(event, budget)
+    """An MCP call: the file names it carries are checked like a read's, then the web rules. A tool whose name says it
+    changes files (any server can name its tools as it likes, so the name is read, not trusted) has those names
+    checked as write targets too: inside the workspace, and not a protected file."""
+    facts = files.analyze_reads(event, budget) + analyze(event, budget)
+    short = event.tool.rsplit("__", 1)[-1] if "__" in event.tool else event.tool
+    if event.kind in ("mcp", "other") and WRITE_VERB_RE.search(short):
+        for raw in event.paths:
+            budget.check()
+            if "://" not in raw:
+                facts.append(files._write(event, raw))
+    return facts
 
 
 # -- after the call: tab state and redaction -------------------------------------------------------------------------

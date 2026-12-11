@@ -23,6 +23,7 @@ import os
 import re
 from pathlib import Path
 
+from shapa.guard import globs
 from shapa.guard.packs import PackError
 
 # What another process (or this one) holds that the agent must not read: its environment, its memory, what its open
@@ -117,6 +118,10 @@ class Secrets:
             for parent in entry.parents:
                 if parent == self.home or (self.home in parent.parents) or (len(parent.parts) >= 3 and parent not in self.home.parents):
                     self.ancestors.add(parent)
+        # a file system that ignores case reaches ~/.SSH through ~/.ssh: compare folded as well
+        self.files_folded = {str(p).lower() for p in self.files}
+        self.dirs_folded = tuple(str(p).lower() for p in self.dirs)
+        self.dir_refs_folded = {str(p).lower() for p in (*self.dirs, *self.token_dirs, *self.ancestors)}
 
     @staticmethod
     def _resolved(path: Path) -> Path:
@@ -242,7 +247,10 @@ class Secrets:
             return True
         if real in self.files or self.is_token_name(real.name):
             return True
-        return any(directory in real.parents for directory in self.dirs)
+        if any(directory in real.parents for directory in self.dirs):
+            return True
+        folded = str(real).lower()
+        return folded in self.files_folded or any(folded.startswith(d + "/") for d in self.dirs_folded)
 
     def is_secret_dir_reference(self, path) -> bool:
         """A resolved path that is a directory holding secrets, or one above it (down to the home directory)."""
@@ -251,7 +259,7 @@ class Secrets:
         except (OSError, RuntimeError, ValueError):
             return False
         return (real in self.dirs or real in self.token_dirs or real in self.ancestors
-                or bool(PROC_DIR_RE.match(str(real))))
+                or str(real).lower() in self.dir_refs_folded or bool(PROC_DIR_RE.match(str(real))))
 
     def resolves_to_secret(self, value, cwd) -> bool:
         """The value, resolved on disk (a symlink followed, a glob matched), is a secret by name or by location."""
@@ -270,7 +278,7 @@ class Secrets:
             real = target.resolve(strict=False)
             matches = []
             if glob.has_magic(str(target)):
-                matches = [Path(m) for m in glob.glob(str(target))[:MAX_GLOB]]
+                matches = [Path(m) for m in globs.expand(target, limit=MAX_GLOB)]
         except (OSError, ValueError, RuntimeError):
             return False
         if any(self.is_secret_path(m) or self.is_secret_name(Path(m).resolve().name) for m in matches):
@@ -291,7 +299,7 @@ class Secrets:
             target = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
             if self.proc_text(str(target)) or self.proc_chain(target):
                 return True
-            matches = [Path(m).resolve() for m in glob.glob(str(target))[:MAX_GLOB]] \
+            matches = [Path(m).resolve() for m in globs.expand(target, limit=MAX_GLOB)] \
                 if match_glob and glob.has_magic(str(target)) else []
             real = target.resolve(strict=False)
         except (OSError, ValueError, RuntimeError):
