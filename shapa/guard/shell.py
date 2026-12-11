@@ -23,8 +23,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from shapa.guard.args import has_long, has_short, is_short, operands_of, option_values
-from shapa.guard.cli import (Cli, FUNCTION_DEF_RE, REDEFINING, REDEFINING_ENV, installer_problem, installer_script,
-                             uv_problem)
+from shapa.guard.cli import (Cli, FUNCTION_DEF_RE, REDEFINING, REDEFINING_ENV, env_problem, installer_problem,
+                             installer_script, uv_problem)
 from shapa.guard.event import PATCH_START, Event
 from shapa.guard.facts import Budget, Fact, inside
 from shapa.guard.git import Git, check_gh
@@ -38,6 +38,8 @@ MAX_DEPTH = 6          # nested shell -c, eval, $( ) and find -exec levels
 MAX_SEGMENTS = 20000   # commands read in one call
 MAX_TARGETS = 2000     # write targets reported in one call
 MAX_GLOB = 5000        # matches of one glob
+#: find words that leave -delete unfiltered: depth limits and output, not a test on the file
+UNFILTERED_FIND = {"-delete", "-depth", "-xdev", "-mount", "-print", "-maxdepth", "-mindepth", "-noleaf", "-ignore_readdir_race"}
 MAX_BRACE = 64
 MAX_TARGET_LEN = 4096
 MAX_CANDIDATES = 4000  # arguments and pieces of arguments checked for a secret in one command
@@ -514,7 +516,7 @@ class _Scan:
     def writer_program(self, tool: str, detail: str) -> None:
         self.facts.append(Fact("shell.writer_program", {"tool": tool, "detail": detail}))
 
-    def write(self, raw, cwd, via: str, *, create: bool = True, recursive: bool = False) -> None:
+    def write(self, raw, cwd, via: str, *, create: bool = True, recursive: bool = False, removal: bool = False) -> None:
         raw = str(raw)
         self.budget.check()
         self.targets += 1
@@ -531,9 +533,9 @@ class _Scan:
                 return self.dynamic(raw[:80], via, "a brace expansion that is too large")
             variants += [v for v in expanded if v != raw]
         for variant in variants:
-            self._write_one(variant, cwd, via, create, recursive)
+            self._write_one(variant, cwd, via, create, recursive, removal)
 
-    def _write_one(self, raw: str, cwd, via: str, create: bool, recursive: bool) -> None:
+    def _write_one(self, raw: str, cwd, via: str, create: bool, recursive: bool, removal: bool = False) -> None:
         if _dynamic(raw):
             return self.dynamic(raw, via, "shell expansion")
         if cwd is None and not raw.startswith(("/", "~")):
@@ -554,6 +556,8 @@ class _Scan:
             candidates += [str(Path(m).resolve()) for m in matches]
         for candidate in candidates:
             self.budget.check()
+            if removal:
+                self.facts.append(Fact("delete.target", {"path": candidate, "whole": recursive, "via": via}))
             self.facts.append(Fact("shell.write", {
                 "path": candidate, "raw": raw, "via": via, "create": create, "recursive": recursive,
                 "root_delete": bool(root_delete and candidate == path),
@@ -863,14 +867,14 @@ class _Scan:
             return
         script = installer_script(words, cwd)
         if script is not None:
-            problem = installer_problem(self, script)
+            problem = env_problem(self) or installer_problem(self, script)
             if problem:
                 self.facts.append(Fact("cli.refused", {
                     "cli": "installer", "why": f"the installer runs outside the sandbox, so it only runs reviewed code: {problem}"}))
         if Path(words[0]).name == "uv" and args[:1] == ["tool"]:
             rest = [a for a in args[1:] if not a.startswith("-")]
             if rest[:1] in (["install"], ["upgrade"]):
-                problem = uv_problem(self, args[1:], cwd)
+                problem = env_problem(self) or uv_problem(self, args[1:], cwd)
                 if problem:
                     self.facts.append(Fact("cli.refused", {"cli": "uv tool", "why": problem}))
 
@@ -1172,7 +1176,7 @@ class _Scan:
             self.stdin_names(name, paths, destination, replace)
         for position, path in enumerate(paths):
             create = name not in ("rm", "rmdir") and (name != "mv" or position == len(paths) - 1)
-            self.write(path, cwd, name, create=create, recursive=recursive)
+            self.write(path, cwd, name, create=create, recursive=recursive, removal=name == "rm")
 
     def link_sources(self, sources: list, destination: str, cwd, symbolic: bool) -> None:
         """What a link points at counts as written: a link to a place outside the workspace lets a later write
@@ -1225,8 +1229,11 @@ class _Scan:
             if arg in ("-fprint", "-fprint0", "-fls", "-fprintf") and position + 1 < len(args):
                 self.write(args[position + 1], cwd, arg)
         if mutates:
+            # no test before -delete: it removes every file below the start points
+            everything = "-delete" in args and all(a in UNFILTERED_FIND or a.isdigit() for a in args[i:])
             for root in roots:
-                self.write(root, cwd, "find", create=False, recursive="-delete" in args)
+                self.write(root, cwd, "find", create=False, recursive="-delete" in args,
+                           removal=everything)
         position = 0
         while position < len(args):
             if args[position] in ("-exec", "-execdir", "-ok", "-okdir"):

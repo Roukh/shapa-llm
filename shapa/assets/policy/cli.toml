@@ -35,6 +35,8 @@ installer_scripts = ["install.sh"]
 installer_paths = ["install.sh", "bootstrap.sh"]
 checkout_marker = "shapa/cli.py"
 uv_denied_options = ["--index", "--index-url", "-i", "--extra-index-url", "--default-index", "--find-links", "-f", "--with", "-w", "--with-editable", "--with-requirements", "--from", "--constraints", "-c", "--overrides", "--build-constraints", "-b"]
+installer_denied_env = ["PATH", "HOME", "SHELL", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND", "IFS", "CDPATH", "GLOBIGNORE", "TMPDIR", "NODE_OPTIONS", "NODE_PATH", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH", "OPENSSL_CONF", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "VIRTUAL_ENV", "EDITOR", "VISUAL", "PAGER"]
+installer_denied_env_prefixes = ["PYTHON", "LD_", "DYLD_", "UV_", "PIP_", "NPM_CONFIG_", "BASH_FUNC_", "GIT_", "XDG_", "CONDA_", "PIPX_"]
 uv_value_options = ["-p", "--python", "--python-preference", "--cache-dir", "--directory", "--project", "--config-file", "-C", "--config-setting", "--reinstall-package", "--upgrade-package", "-P", "--resolution", "--prerelease", "--index-strategy", "--keyring-provider", "--exclude-newer", "--color"]
 
 [[rule]]

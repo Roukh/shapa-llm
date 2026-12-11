@@ -379,6 +379,21 @@ def _special(tables: dict) -> dict:
     return table
 
 
+def env_problem(scan) -> str | None:
+    """The installer and ``uv tool`` run outside the sandbox with the environment the command line gives them, so a
+    variable that decides which code they load or where they fetch from (a library search path, a package index,
+    ``PATH``, a startup file, a proxy or certificate bundle) is refused, set in front of the command, with ``env``
+    or earlier in the same command line."""
+    table = _special(scan.budget.tables)
+    exact = {name.upper() for name in table["installer_denied_env"]}
+    prefixes = tuple(prefix.upper() for prefix in table["installer_denied_env_prefixes"])
+    named = sorted({name for name in (*scan.segment_env, *scan.assigned)
+                    if name.upper() in exact or name.upper().startswith(prefixes)})
+    if named:
+        return f"{', '.join(named[:4])} changes what code it loads or where it fetches from, so it cannot be set for it"
+    return None
+
+
 def uv_problem(scan, args: list, cwd) -> str | None:
     """``uv tool install|upgrade`` writes ~/.local/bin outside the sandbox, so it may only (re)install a local
     shapa checkout: no other package, index, URL or extra requirement."""

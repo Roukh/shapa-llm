@@ -25,6 +25,9 @@ KNOWN: dict[str, tuple[str, ...]] = {
     "web.refused": ("tool", "why"),
     "git.op": ("verb", "kind", "detail"),
     "shell.write": ("path", "raw", "via", "create", "recursive", "root_delete", "protected"),
+    "file.sensitive": ("path", "class", "via", "raw"),
+    "delete.target": ("path", "whole", "via"),
+    "delete.mass": ("count", "limit", "path", "via"),
     "shell.dynamic_write": ("raw", "via", "why"),
     "shell.dynamic_command": ("raw",),
     "shell.inline_code": ("interpreter", "flag"),
@@ -48,6 +51,7 @@ class Budget:
     def __init__(self, seconds: float, tables: dict | None = None):
         self.end = time.monotonic() + seconds
         self.tables = tables or {}  # the data tables of the loaded packs, for the analyzers
+        self.cache: dict = {}       # what one analyzer works out once for the rest of this call
 
     def check(self) -> None:
         if time.monotonic() > self.end:

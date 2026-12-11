@@ -126,9 +126,9 @@ class Git:
         self.token_directory(verb, flags, cwd)
         self.path_options(verb, flags, cwd)
         if verb in self.table["mutating"] and not self.read_only(verb, flags):
-            scan.write(str(cwd), cwd, f"git {verb}", create=False)
+            scan.write(str(cwd), cwd, f"git {verb} (the checkout)", create=False)
             for directory in git_dirs:
-                scan.write(str(directory), cwd, f"git {verb}", create=False)
+                scan.write(str(directory), cwd, f"git {verb} (the checkout)", create=False)
         if self.is_alias(verb, cwd, git_dir, work_tree):
             return self.op(verb, "alias", f"'{verb}' is an alias in a git configuration file, and an alias can stand for any command")
         getattr(self, "verb_" + verb.replace("-", "_"), self.verb_other)(verb, flags, cwd, git_dir, work_tree)
@@ -480,6 +480,10 @@ class Git:
             positional = _operands(flags, {"--separate-git-dir", "--template", "-b", "--initial-branch", "--shared", "--object-format"})
             if positional:
                 scan.write(positional[0], cwd, "git init", create=True)
+        if verb == "rm" and not has_long(flags, "cached") and not has_long(flags, "dry-run", 3) and not has_short(flags, "n"):
+            recursive = has_short(flags, "r", "") or has_long(flags, "recursive")
+            for target in _operands(flags):
+                scan.write(target, cwd, "git rm", create=False, recursive=recursive, removal=True)
         if verb == "mv":
             for target in _operands(flags, {"-k"}):
                 scan.write(target, cwd, "git mv", create=True)
