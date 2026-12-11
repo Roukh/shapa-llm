@@ -43,7 +43,7 @@ automatically instead of a human typing it.
 
 ## Invariants
 
-- `shapa maintain` only ever prunes, merges or resolves on an explicit operator invocation, or the Stop hook's own `--prune`; an agent session never runs a non-dry-run heartbeat or `maintain --prune` directly against a live wiki.
+- `shapa maintain` only ever prunes, merges or resolves on an explicit operator invocation only: no hook runs `--prune`, `install.sh` removes one it finds and `shapa doctor` flags one; an agent session never runs a non-dry-run heartbeat or `maintain --prune` directly against a live wiki.
 - `shapa validate --all-roots` checks file frontmatter (`arch/`, `research/`) and the lean caps (40 live root notes, 12 `arch/` files, 250 KB); ledger items and MRI rows are validated by the database layer, not this path.
 - `shapa upgrade [--all] [--check]` is idempotent; a wiki marked ahead of the installed shapa is never touched; exits 1 while any wiki in scope is behind.
 - `shapa mcp` is the vendor-neutral surface non-Claude-Code harnesses reach for `search`/`get`/`save`; it falls back to a stdlib JSON-RPC shim without the `mcp` SDK extra.
