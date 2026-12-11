@@ -108,6 +108,16 @@ def test_sed_and_awk_programs_too_long_to_read_are_refused_quickly(world):
     check(world, denied=["awk '" + "x" * 9000 + "' in.txt", "sed '" + "p;" * 5000 + "' in.txt"])
 
 
+@pytest.mark.parametrize("filler", ["\n", "\n ", " \n", "\t\n", ";\n", "\n\n;", "&\n", "|\n"])
+def test_a_long_run_of_blank_lines_costs_time_in_proportion_to_its_length(world, filler):
+    """A pattern that re-reads the rest of the run from every line break is quadratic: 9,000 newlines took 0.9 s,
+    and the deadline cannot interrupt a regular expression that is running."""
+    command = "awk '" + filler * 20000 + "' in.txt"
+    started = time.monotonic()
+    assert verdict(world, command).verdict in (ev.ALLOW, ev.DENY)
+    assert time.monotonic() - started < 1.0
+
+
 def test_expansions_that_grow_are_refused_not_enumerated(world):
     check(world, denied=["echo x > " + "{a,b}" * 30, "touch " + "{a,b,c}{d,e,f}{g,h,i}{j,k,l}", "echo > out/" + "x" * 5000])
     root, _ = world

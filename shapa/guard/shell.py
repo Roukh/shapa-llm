@@ -1784,7 +1784,10 @@ class _Scan:
             position += 1
 
 
-INDIRECT_RE = re.compile(r"(?:^|[;&|\n({`])\s*(?:(?:builtin|command|exec)\s+)?(?:alias|unalias|eval|source|function)\b|(?:^|[;&|\n({`])\s*\.\s+\S")
+# The gap after a separator excludes a newline: a newline is itself a separator, so the last one before the word starts
+# the same match, and `\s*` from every newline of a long blank run re-reads the rest of it (quadratic, and a running regex
+# cannot be stopped by the deadline).
+INDIRECT_RE = re.compile(r"(?:^|[;&|\n({`])[^\S\n]*(?:(?:builtin|command|exec)\s+)?(?:alias|unalias|eval|source|function)\b|(?:^|[;&|\n({`])[^\S\n]*\.\s+\S")
 ALIAS_SENSITIVE_RE = re.compile(r"\b(git|gh|hub|push|merge|rm|curl|wget|sudo|shapa|docker|kubectl|ssh|scp|rsync|npm|pip)\b", re.I)
 REMOVING_COMMANDS = {"rm", "unlink", "shred", "rmdir", "truncate"}
 MAX_FIND_MATCHES = 1000
