@@ -29,6 +29,33 @@ def feed_all(values, chunks):
     return "".join(redactor.feed(c) for c in chunks)
 
 
+def processes_marked(marker: str) -> list[int]:
+    """Live processes whose command line holds ``marker``, found from outside. A command run in a PID
+    namespace writes its own pid there, which is not a pid in this namespace: asking about that number
+    reaches an unrelated process (or none), so a test that must see the command die looks for it by name."""
+    listing = subprocess.run(["ps", "-ww", "-eo", "pid=,stat=,args="], capture_output=True, text=True, check=True).stdout
+    found = []
+    for line in listing.splitlines():
+        pid, stat, args = line.split(None, 2)
+        if marker in args and not stat.startswith("Z") and int(pid) != os.getpid():
+            found.append(int(pid))
+    return found
+
+
+def wait_until_gone(marker: str, seconds: float = 10) -> list[int]:
+    deadline = time.time() + seconds
+    alive = processes_marked(marker)
+    while alive and time.time() < deadline:
+        time.sleep(0.1)
+        alive = processes_marked(marker)
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return alive
+
+
 def longest_shared_run(output: str, secret: str) -> int:
     """Longest run of consecutive secret characters that the output shows contiguously."""
     best = 0
@@ -436,7 +463,6 @@ class TestLongRunning:
         # No flush: the child is made unbuffered.
         script.write_text(
             "import os, time\n"
-            "open('child.pid', 'w').write(str(os.getpid()))\n"
             "print('token=' + os.environ['FAKE_SECRET_123'])\n"
             "print('ready')\n"
             "time.sleep(60)\n")
@@ -476,35 +502,29 @@ class TestLongRunning:
         process, stop = self.start(repo, server)
         request.addfinalizer(stop)
         self.read_lines(process, 2)
-        child = int((repo / "child.pid").read_text())
+        assert processes_marked(str(server))
         process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=15) == 128 + signal.SIGTERM
-        with pytest.raises(ProcessLookupError):
-            os.kill(child, 0)
+        assert wait_until_gone(str(server)) == []
 
     def test_the_whole_process_group_is_stopped(self, repo, request):
         script = repo / "tree.py"
+        grand = f"grandchild-of-{repo}"
         script.write_text(
             "import subprocess, sys, time\n"
-            "grand = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "open('grand.pid', 'w').write(str(grand.pid))\n"
+            f"subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', {grand!r}])\n"
             "print('up', flush=True)\n"
             "time.sleep(60)\n")
         process, stop = self.start(repo, script)
         request.addfinalizer(stop)
         self.read_lines(process, 1)
-        grand = int((repo / "grand.pid").read_text())
+        deadline = time.time() + 10
+        while not processes_marked(grand) and time.time() < deadline:
+            time.sleep(0.05)
+        assert processes_marked(grand)
         process.send_signal(signal.SIGTERM)
         process.wait(timeout=15)
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            try:
-                os.kill(grand, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.1)
-        os.kill(grand, signal.SIGKILL)
-        pytest.fail("a grandchild outlived the stop signal")
+        assert wait_until_gone(grand) == [], "a grandchild outlived the stop signal"
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +600,26 @@ class TestBreakIt:
                                   stdout=out, stderr=subprocess.PIPE, text=True, check=False)
         assert done.returncode == 0
         text = capture.read_text()
-        assert SECRET not in text and "PROC:" not in text
+        # Without a PID namespace the open is refused (shapa is non-dumpable). In one, the parent the child
+        # sees is the launcher, whose stdout is the pipe the redactor owns: the write is allowed and filtered.
+        assert SECRET not in text
+        assert all(line == f"PROC:{REDACTED}" or not line.startswith("PROC:") for line in text.splitlines())
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc is Linux only")
+    def test_a_launcher_parent_stdout_is_the_filtered_pipe(self, repo, tmp_path, capfd):
+        """What a PID-namespace launcher (bubblewrap, unshare) looks like to CMD: a parent process that holds
+        the redactor's pipe as its stdout. A write CMD makes through that parent's /proc/<pid>/fd/1 is filtered."""
+        launcher = tmp_path / "launcher.py"
+        launcher.write_text("import subprocess, sys\nsys.exit(subprocess.run(sys.argv[1:]).returncode)\n")
+        script = repo / "proc.py"
+        script.write_text(
+            "import os\nv = os.environ['FAKE_SECRET_123']\n"
+            "open('/proc/%d/fd/1' % os.getppid(), 'w').write('PROC:' + v + '\\n')\n")
+        code = envrun.run_command([PYTHON, str(script)], repo, {"FAKE_SECRET_123": SECRET},
+                                  isolation=[PYTHON, str(launcher)])
+        out = capfd.readouterr().out
+        assert code == 0
+        assert out == f"PROC:{REDACTED}\n"
 
     def test_stdin_script_is_refused(self, repo):
         done = shapa_env("run", "--", "python3", "-", cwd=repo, input="import os; print(os.environ)\n")
