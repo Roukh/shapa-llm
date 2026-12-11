@@ -10,7 +10,7 @@ import sys
 
 #: The session gates (``shapa/gates``): stop-time hooks, which fail SOFT - the opposite of the guard - so
 #: that no failure of theirs can trap a session. ``tests/test_gate_subagent.py`` holds this equal to ``gates.EVENTS``.
-GATE_EVENTS = ("subagent-start", "subagent-stop", "stop")
+GATE_EVENTS = ("subagent-start", "subagent-stop", "stop", "subagent-load", "subagent-end", "orchestrator-load")
 
 
 def run(argv: list[str]) -> None:

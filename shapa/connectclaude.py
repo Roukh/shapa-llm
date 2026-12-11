@@ -19,7 +19,7 @@ from __future__ import annotations
 import shlex
 from pathlib import Path
 
-from shapa import connect, connecthooks, connectmcp, harness, policycompile
+from shapa import connect, connecthooks, connectmcp, harness, policycompile, segment
 from shapa.connect import ConnectError, Ctx, Report, Wirer
 from shapa.connecthooks import Spec, chain
 
@@ -34,6 +34,7 @@ LIFECYCLE = (("SessionStart", "prune", "--session-start"), ("SessionStart", "rea
              ("SessionStart", "sweep", "--session-start"), ("Stop", "prune", "--stop"), ("Stop", "reap", "--stop"),
              ("SessionEnd", "prune", "--session-end"), ("SessionEnd", "reap", "--session-end"))
 END_TIMEOUT = 30
+LOAD_TIMEOUT = 15
 
 
 def table(ctx: Ctx, guard: bool) -> list[Spec]:
@@ -47,14 +48,20 @@ def table(ctx: Ctx, guard: bool) -> list[Spec]:
     if commit:
         specs.append(Spec("SessionStart", "shapa commit --hook"))  # the catch-up of a session that crashed
     specs += [Spec(event, f"shapa lifecycle {sub} {flag}") for event, sub, flag in LIFECYCLE if event == "SessionStart"]
+    # The orchestrator's start: the service list and the repo's main set, several entries because Claude Code caps one hook's
+    # context at 10,000 characters and counts each entry alone (shapa/gates/subagentload.py).
+    specs += [Spec("SessionStart", f"shapa hook orchestrator-load --part {k} --harness claude", timeout=LOAD_TIMEOUT)
+              for k in range(1, segment.ORCHESTRATOR_PARTS + 1)]
     specs += [
         Spec("UserPromptSubmit", "shapa fetch"),
         Spec("UserPromptSubmit", "shapa correction"),
         Spec("UserPromptSubmit", "shapa serial --hook"),
         Spec("UserPromptSubmit", "shapa reload --hook"),
-        Spec("SubagentStart", "shapa reload --hook"),
+        *(Spec("SubagentStart", f"shapa hook subagent-load --part {k} --harness claude", timeout=LOAD_TIMEOUT)
+          for k in range(1, segment.SUBAGENT_PARTS + 1)),
         Spec("Stop", chain("shapa capture", SYNC_IF_CHANGED)),
         Spec("SubagentStop", "shapa capture"),
+        Spec("SubagentStop", "shapa hook subagent-end --harness claude", timeout=LOAD_TIMEOUT),
         Spec("PostToolUse", "shapa ledger hook-posttool", matcher="Bash"),
     ]
     if guard:  # the tab state and the redacted output of an MCP call

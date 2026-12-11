@@ -49,8 +49,10 @@ def test_a_fresh_install_wires_the_guard_the_sandbox_the_denies_and_the_memory_h
     for home in ("~/.ssh", "~/.aws", "~/.kube", "~/.netrc", "~/.npmrc"):  # the credential folders, from the pack
         assert f"Read({home})" in deny
     assert any(".env" in d for d in deny) and any("settings.json" in d for d in deny)
-    wanted = {"SessionStart": ["bootstrap", "ledger hook-start", "commit --hook"], "UserPromptSubmit": ["fetch", "correction", "serial --hook", "reload --hook", "scope --hook"],
-              "Stop": ["capture"], "SubagentStop": ["capture"], "SubagentStart": ["reload --hook"], "PostToolUse": ["ledger hook-posttool", "hook posttool"],
+    wanted = {"SessionStart": ["bootstrap", "ledger hook-start", "commit --hook", "hook orchestrator-load --part 1", "hook orchestrator-load --part 3"],
+              "UserPromptSubmit": ["fetch", "correction", "serial --hook", "reload --hook", "scope --hook"],
+              "Stop": ["capture"], "SubagentStop": ["capture", "hook subagent-end"],
+              "SubagentStart": ["hook subagent-load --part 1", "hook subagent-load --part 2", "hook subagent-load --part 3", "hook subagent-load --part 4"], "PostToolUse": ["ledger hook-posttool", "hook posttool"],
               "SessionEnd": ["commit --hook"]}
     for event, parts in wanted.items():
         text = "\n".join(hook_commands(s, event))
