@@ -230,6 +230,19 @@ def _mirror_skills(cwd) -> None:
         pass
 
 
+def _mirror_docs(cwd) -> str | None:
+    """The same catch-up for the repo wiki's document mirrors (``mirrors.toml``, :mod:`shapa.docmirror`): a
+    document edited elsewhere reaches its file, a file edited in the repo reaches its document. One line, only
+    when something changed, conflicted or was refused; nothing when all is in step. Never raises."""
+    try:
+        from shapa import docmirror
+
+        lines = [r.line() for r in docmirror.auto(cwd) if r.changed or r.error or r.action == "skipped"]
+        return "shapa: doc mirror " + "; ".join(lines[:3]) if lines else None
+    except Exception:
+        return None
+
+
 def _read_hook_stdin() -> dict:
     try:
         data = json.load(sys.stdin)
@@ -247,7 +260,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--cwd", default=None)
     parser.add_argument("--hook", action="store_true",
                         help="SessionEnd/SessionStart hook: read cwd/session_id from stdin "
-                             "JSON, never block, at most one line of output.")
+                             "JSON, never block, at most two lines of output (a document mirror that "
+                             "changed or conflicted, and the commit).")
     parser.add_argument("--dry-run", action="store_true", help="print the plan, stage nothing")
     parser.add_argument("--json", action="store_true", help="machine-readable report")
     parser.add_argument("--scrub", action="append", default=[], metavar="TERM",
@@ -261,6 +275,9 @@ def main(argv: list[str] | None = None) -> None:
             cwd = data.get("cwd") or args.cwd
             label = _label(data.get("session_id"))
             _mirror_skills(cwd)  # before the commit, so a mirrored skill rides in it
+            mirrored = _mirror_docs(cwd)  # likewise a mirrored document
+            if mirrored:
+                print(mirrored)
             from shapa import node
 
             node.sync_quietly(cwd)        # this repo's node reaches the global wiki before it is committed
