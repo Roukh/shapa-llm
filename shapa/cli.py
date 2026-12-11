@@ -28,7 +28,7 @@ from shapa import __version__, config, registry
 
 _SUBMODULES = (
     "bootstrap", "fetch", "capture", "save", "maintain", "heartbeat", "score",
-    "validate", "serve", "mcp", "upgrade", "get", "status", "commit",
+    "validate", "serve", "mcp", "upgrade", "get", "status", "commit", "update",
 )
 
 #: Docs shipped with the tool and installed into a wiki by ``shapa init``:
@@ -109,6 +109,15 @@ commands:
                  bring wikis to the current format: apply mechanical
                  migrations, report the judgment work list (exit 1 while
                  any wiki is behind; the shapa-upgrade skill finishes it)
+  update [--dry-run] [--local] [--yes] [--json] [--checkout DIR] [--trust WIKI]
+                 after a merge, in one command, here or on a server:
+                 reinstall the CLI (this checkout, else the package index)
+                 and re-execute into it, rewire hooks and harness prompts,
+                 upgrade every trusted registered wiki, deploy the Worker
+                 when Cloudflare credentials are present (missing secrets,
+                 the second-factor enrolment window, always closed), sync
+                 wikis that already sync, then doctor; exit 0 only if
+                 nothing failed
   ledger ...     the work ledger (format 4): features (a new capability:
                  branch + PR), jobs (one commit, subject `J<n>:`; fixes
                  stand alone on a batch branch), tasks; claim, close,

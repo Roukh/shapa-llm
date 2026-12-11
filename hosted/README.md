@@ -83,6 +83,29 @@ curl -s -X POST localhost:8787/admin/devices -H "authorization: Bearer <that val
    `/authorize`, and attach a custom domain. The Worker derives its OAuth issuer from the hostname
    a request arrives on.
 
+## Update (after the first deploy)
+
+`shapa update` runs the later steps of the deploy above for you: from a shapa-llm checkout, with Cloudflare
+credentials (`wrangler login`, or `CLOUDFLARE_API_TOKEN` in the environment, for instance through `envrun`),
+it installs `hosted/` dependencies when they are missing, creates a Worker secret that is missing (a
+generated `SHAPA_TOTP_KEY` goes to `wrangler secret put` on stdin; `SHAPA_OWNER_KEY` is never generated: set
+`$SHAPA_OWNER_KEY` or type it at the hidden prompt), runs `npx wrangler deploy -c wrangler.deploy.jsonc` (the
+untracked deploy config, else `wrangler.jsonc`), and, when `GET /admin/totp` reports no second factor, runs
+step 5 above at your terminal: deploy with `SHAPA_TOTP_ENROLL:open`, `shapa remote totp enroll`, deploy
+again without it. The closing deploy runs whatever happens in between, three tries, and the run fails
+loudly if it cannot close the window. Without a terminal it refuses the enrolment. `shapa update
+--dry-run` prints the plan and calls nothing; `--local` skips this step.
+
+On a VPS or another machine, run the same command there: without Cloudflare credentials the Worker step
+is skipped with that reason, the rest (CLI, wikis, sync, doctor) still runs, and with no terminal pass
+`--yes`.
+
+CI alternative: `.github/workflows/deploy-worker.yml` deploys `hosted/` on a merge to `main` after
+`npm run typecheck` and `npm test`, and only when the repository has the `CLOUDFLARE_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID` secrets. Add `SHAPA_DEPLOY_CONFIG` (the base64 of your `wrangler.deploy.jsonc`,
+which holds the KV namespace id) so it deploys to the same namespace. It never sets a secret and never
+touches the second factor; every deploy it makes also closes an enrolment window left open.
+
 ## Operate
 
 - Mint a token: `POST /admin/devices {name, scopes, wikis?}` with `Authorization: Bearer <owner key>`
