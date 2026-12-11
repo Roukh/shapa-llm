@@ -81,19 +81,22 @@ def harness_prompt(sb: Sandbox) -> Path:
 
 def build_command(sb: Sandbox, *, prompt: str | None, model: str, max_turns: int, max_budget: float,
                   hooks: bool, harness_prompt_file: Path | None, stream_input: bool,
-                  slash_commands: bool = False) -> list[str]:
+                  slash_commands: bool = False, allowed: list[str] | None = None,
+                  disallowed: list[str] | None = None) -> list[str]:
     root = sb.root
     (root / "settings.json").write_text(json.dumps(hook_settings(sb, hooks)), encoding="utf-8")
     (root / "mcp.json").write_text(json.dumps(mcp_settings(sb)), encoding="utf-8")
-    allowed = ["Read", "Write", "Edit", "Glob", "Grep", "mcp__shapa",
-               "Bash(shapa:*)", "Bash(git:*)", "Bash(python3:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(mkdir:*)",
-               "Bash(mv:*)", "Bash(pytest:*)", "Bash(python3 -m pytest:*)"]
+    allowed = allowed if allowed is not None else [
+        "Read", "Write", "Edit", "Glob", "Grep", "mcp__shapa",
+        "Bash(shapa:*)", "Bash(git:*)", "Bash(python3:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(mkdir:*)",
+        "Bash(mv:*)", "Bash(pytest:*)", "Bash(python3 -m pytest:*)"]
     cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-hook-events",
            "--setting-sources", "project", *([] if slash_commands else ["--disable-slash-commands"]),
            "--settings", str(root / "settings.json"),
            "--mcp-config", str(root / "mcp.json"), "--strict-mcp-config",
            "--model", model, "--max-turns", str(max_turns), "--max-budget-usd", str(max_budget),
            "--permission-mode", "acceptEdits", "--allowedTools", ",".join(allowed),
+           *(["--disallowedTools", ",".join(disallowed)] if disallowed else []),
            "--no-session-persistence"]
     if harness_prompt_file is not None:
         cmd += ["--append-system-prompt-file", str(harness_prompt_file)]
@@ -128,7 +131,8 @@ def _user_line(text: str) -> str:
 def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, out_dir: Path,
                 hooks: bool = True, harness: bool = True, model: str = DEFAULT_MODEL, max_turns: int = 30,
                 max_budget: float = 1.5, timeout: int = 900, init_only: bool = False,
-                slash_commands: bool = False) -> Run:
+                slash_commands: bool = False, allowed: list[str] | None = None,
+                disallowed: list[str] | None = None) -> Run:
     """Run one session: the first prompt, then each further prompt after the previous turn's result."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if init_only:
@@ -139,7 +143,7 @@ def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, ou
     multi = len(prompts) > 1
     cmd = build_command(sb, prompt=prompts[0] if prompts else None, model=model, max_turns=max_turns,
                         max_budget=max_budget, hooks=hooks, harness_prompt_file=hp, stream_input=multi,
-                        slash_commands=slash_commands)
+                        slash_commands=slash_commands, allowed=allowed, disallowed=disallowed)
     started = time.time()
     with open(err_path, "w", encoding="utf-8") as err:
         proc = subprocess.Popen(cmd, cwd=str(sb.project_dir(project)), env=session_env(sb), stdin=subprocess.PIPE,
