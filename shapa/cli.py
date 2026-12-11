@@ -216,8 +216,9 @@ commands:
                  the standing rules come back at a task start and after a
                  context compaction (hooks of Claude Code and Cursor, MCP
                  tool `reload`); `log` lists each reload with its rule revs
-  lifecycle prune|reap|sweep
-                 hook-driven housekeeping: prune moves session scratch and
+  lifecycle prune|reap|sweep|worktree-create
+                 hook-driven housekeeping (worktree-create is the
+                 WorktreeCreate hook: <repo>/.worktrees/<name>): prune moves session scratch and
                  orphan dirs to a trash, reap stops this user's orphaned
                  agent-started processes, sweep clears transcripts, caches
                  and rebuildable output daily (first run only reports); none
