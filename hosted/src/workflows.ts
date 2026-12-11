@@ -9,10 +9,12 @@
 import { type Device, needScope, needWiki, randomHex } from "./devices.js";
 import { fail } from "./errors.js";
 import { piiGate } from "./piigate.js";
-import { buildData, normTags, nowIso, WORKFLOW_PREFIX, WORKFLOW_TAG, type Normalized } from "./records.js";
-import type { Repo } from "./repo.js";
+import { buildData, normTags, nowIso, AGENT_PREFIX, ROLES, ROLE_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, type Normalized } from "./records.js";
+import type { Repo, Stored } from "./repo.js";
 import { isAgent } from "./reach.js";
 import { scopesOf } from "./tags.js";
+import { SERVICE_RE } from "./gates.js";
+import { fileLessons, type LessonKind } from "./skills.js";
 
 /** The local engine's `workflow.NAME_RE` and `workflow.ITEM_RE`, `BODY_MAX` and `MAX_PENDING` (tests/test_parity.py holds them equal). */
 export const WORKFLOW_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -30,8 +32,45 @@ export interface WorkflowVersion {
   body: string;
   id: string;
   scopes: { action: string[]; service: string[]; folder: string[] };
+  roles: string[];
+  agents: string[];
 }
-export interface WorkflowSummary { name: string; active: number | null; pending: number[]; versions: number; steps: number; scopes: WorkflowVersion["scopes"] }
+export interface WorkflowSummary { name: string; active: number | null; pending: number[]; versions: number; steps: number; scopes: WorkflowVersion["scopes"]; roles: string[]; agents: string[] }
+
+/** The roles and agent names a tag list carries (well-formed values only, sorted): `workflow._who_of`. */
+export function whoOf(tags: readonly string[]): { roles: string[]; agents: string[] } {
+  const roles = tags.filter((t) => t.startsWith(ROLE_PREFIX) && ROLES.includes(t.slice(ROLE_PREFIX.length))).map((t) => t.slice(ROLE_PREFIX.length)).sort();
+  const agents = tags.filter((t) => t.startsWith(AGENT_PREFIX) && SERVICE_RE.test(t.slice(AGENT_PREFIX.length))).map((t) => t.slice(AGENT_PREFIX.length)).sort();
+  return { roles, agents };
+}
+
+export interface WorkflowFit { role?: string; agent?: string; actions?: readonly string[]; services?: readonly string[]; folders?: readonly string[] }
+
+/** `workflow.applies`: does a workflow carrying `tags` fit this role, agent and scope? A role tag limits it to that role (a caller that
+ *  names none gets no role-bound workflow), an `agent:` tag to that agent, and in each of the families action, service and folder in
+ *  which it carries a tag the caller's active values must hold one of them; a family it carries no tag in does not limit it.
+ *  `hosted/test/workflow-segment-cases.json` holds this and the local engine's equal. */
+export function workflowApplies(tags: readonly string[], fit: WorkflowFit = {}): boolean {
+  const { roles, agents } = whoOf(tags);
+  if (roles.length && !(fit.role !== undefined && roles.includes(fit.role))) return false;
+  if (agents.length && !(fit.agent !== undefined && agents.includes(fit.agent))) return false;
+  const s = scopesOf(tags);
+  const fits = (wanted: readonly string[], have: readonly string[] = []) => !wanted.length || wanted.some((w) => have.includes(w));
+  return fits(s.action, fit.actions) && fits(s.service, fit.services) && fits(s.folder, fit.folders);
+}
+
+/** The `list` filters (`workflow._listed`): a role or agent filter keeps the workflows bound to it and those bound to none; a segment is
+ *  `global`, `repo` (the wiki, for a workflow with no service or folder tag), `service:NAME` or `folder:PATH`. */
+export interface WorkflowFilter { role?: string; agent?: string; segment?: string }
+export function listed(s: WorkflowSummary, label: string, f: WorkflowFilter): boolean {
+  if (f.role && s.roles.length && !s.roles.includes(f.role)) return false;
+  if (f.agent && s.agents.length && !s.agents.includes(f.agent)) return false;
+  if (f.segment) {
+    const named = [...s.scopes.service.map((x) => SERVICE_PREFIX + x), ...s.scopes.folder.map((x) => FOLDER_PREFIX + x)];
+    return (named.length ? named : [label]).includes(f.segment);
+  }
+  return true;
+}
 
 const stepCount = (body: string): number => body.split(/\r?\n/).filter((l) => WORKFLOW_ITEM_RE.test(l)).length;
 
@@ -57,7 +96,7 @@ function versionsOf(repo: Repo, wiki: string, name?: string): WorkflowVersion[] 
     if (!s || s.deleted || s.kind !== "D") continue;
     const h = workflowHead(s.tags);
     if (!h || (name !== undefined && h.name !== name)) continue;
-    out.push({ ...h, body: String(s.data["body"] ?? ""), id: s.id, scopes: scopesOf(s.tags) });
+    out.push({ ...h, body: String(s.data["body"] ?? ""), id: s.id, scopes: scopesOf(s.tags), ...whoOf(s.tags) });
   }
   return out.sort((a, b) => a.version - b.version);
 }
@@ -72,16 +111,17 @@ export function summaries(repo: Repo, wiki: string): WorkflowSummary[] {
     const cur = served(vs) ?? vs[vs.length - 1]!;
     return {
       name, active: served(vs)?.version ?? null, pending: vs.filter((v) => v.status === "pending").map((v) => v.version),
-      versions: vs.length, steps: stepCount(cur.body), scopes: cur.scopes,
+      versions: vs.length, steps: stepCount(cur.body), scopes: cur.scopes, roles: cur.roles, agents: cur.agents,
     };
   });
 }
 
-export function listWorkflows(repo: Repo, d: Device, wiki: string): WorkflowSummary[] {
+export function listWorkflows(repo: Repo, d: Device, wiki: string, filter: WorkflowFilter = {}): WorkflowSummary[] {
   needScope(d, "read");
   needWiki(d, wiki);
   if (!repo.wiki(wiki)) fail("not_found", `no wiki ${wiki}`);
-  return summaries(repo, wiki);
+  const label = wiki === "global" ? "global" : "repo";
+  return summaries(repo, wiki).filter((s) => listed(s, label, filter));
 }
 
 export function getWorkflow(repo: Repo, d: Device, wiki: string, name: string, version?: number): WorkflowVersion {
@@ -128,5 +168,27 @@ export function createWorkflow(repo: Repo, d: Device, wiki: string, input: { nam
   const ts = nowIso();
   const n: Normalized = { id, uid: randomHex(16), kind: "D", created: ts, updated: ts, deleted: false, alias: built.alias, data: built.data, tags, links: [] };
   repo.save(wiki, n, d.name, null);
-  return { name, version: 1, status: "pending", body, id, scopes: scopesOf(tags) };
+  return { name, version: 1, status: "pending", body, id, scopes: scopesOf(tags), roles: [], agents: [] };
+}
+
+// --- feedback: a lesson from a row --------------------------------------------------------------------
+
+const WORKFLOW_LESSONS: LessonKind = {
+  prefix: WORKFLOW_PREFIX,
+  nameRe: WORKFLOW_NAME_RE,
+  head: workflowHead,
+  maxPending: WORKFLOW_MAX_PENDING,
+  build(name, number, last, stored, lesson) {
+    const body = String(stored.data["body"] ?? "") + lesson;
+    if (Array.from(body).length > WORKFLOW_BODY_MAX) return null;
+    // the new version keeps the segment of the one it builds on (its stage-0 and proposed marks stay the operator's)
+    const segment = last.tags.filter((t) => /^(action|service|folder|role|agent|stage):/.test(t) && t !== "stage:0" && !t.startsWith("stage-proposed:"));
+    return { title: name, body, tags: [WORKFLOW_TAG, `${WORKFLOW_PREFIX}${name}`, `v:${number}`, "status:pending", ...segment] };
+  },
+};
+
+/** `workflow.lesson_from_row`: a PENDING version for each workflow the row names with a `workflow:NAME` tag (once per row): the workflow's
+ *  latest version plus the lesson, every line quoted so it can open no step of its own. Never activates; `shapa workflow activate` does. */
+export function workflowLessonFromRow(repo: Repo, wiki: string, row: Stored, device: string): number {
+  return fileLessons(repo, wiki, row, device, WORKFLOW_LESSONS);
 }

@@ -154,7 +154,9 @@ def test_an_agent_writer_may_scope_a_rule_but_not_write_a_workflow(g):
     with pytest.raises(db.LedgerError, match="engine"):
         db.tag(g, workflow_doc(g), ["workflow:other"])
     with pytest.raises(db.LedgerError, match="workflow document"):
-        db.add_row(g, "R", "Impersonator", "", tags=["workflow:release"])
+        db.add_row(g, "R", "Impersonator", "", tags=["role:subagent"])
+    with pytest.raises(db.LedgerError, match="workflow:NAME"):
+        db.add_doc(g, "Notes", "text", tags=["workflow:release"])
 
 
 def test_a_second_workflow_name_or_a_bad_name_is_refused(g):
