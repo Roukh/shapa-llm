@@ -440,6 +440,13 @@ def test_the_second_factor_constants_match_the_cli():
     assert _number("REVERIFY_DAYS_DEFAULT") == remote.REVERIFY_DAYS == 14
 
 
+def test_the_batch_wiki_removal_cap_is_the_same_on_both_sides():
+    """One removal names at most as many wikis in the CLI as the Worker accepts."""
+    from shapa import remote
+
+    assert _number("MAX_WIKI_BATCH") == remote.MAX_WIKI_BATCH == 50
+
+
 def test_the_lifetimes_of_the_worker_are_what_the_docs_say():
     """Access token 1 hour, a grant 14 days, re-verification 14 days (1 to 90), purge and log 90 days (the defaults of the research note)."""
     assert _number("ACCESS_TOKEN_TTL_S") == 3600

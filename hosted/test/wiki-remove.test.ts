@@ -3,7 +3,7 @@
 
 import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { OWNER, TS, env, freshKey, get, mintAll, put, rec, send, sync, uidOf, wiki } from "./helpers.js";
+import { OWNER, TS, env, freshKey, freshTotp, get, mintAll, put, rec, send, sync, uidOf, wiki } from "./helpers.js";
 import { tool } from "./mcp-helpers.js";
 import { oauthLogin } from "./oauth-helpers.js";
 
@@ -128,5 +128,123 @@ describe("DELETE /admin/wikis/{key}", () => {
     }
     expect((await tool(d.token, "delete", { id: k, wiki: k })).isError).toBe(true);
     expect(await n("wikis", "key = ?", k)).toBe(1);
+  });
+});
+
+// One owner key and ONE code remove several wikis (J310): `POST /admin/wikis/remove {keys, force?}`.
+describe("POST /admin/wikis/remove", () => {
+  const batch = (keys: unknown, opts: { token?: string; force?: boolean; noTotp?: boolean; headers?: Record<string, string> } = {}) =>
+    send("POST", "/admin/wikis/remove", {
+      token: opts.token ?? OWNER, body: { keys, ...(opts.force ? { force: true } : {}) },
+      ...(opts.noTotp ? { noTotp: true } : {}), ...(opts.headers ? { headers: opts.headers } : {}),
+    });
+
+  it("removes several wikis with one code and answers each key's result", async () => {
+    const a = await stray();
+    const b = freshKey();
+    await wiki(a.d.token, b);
+    await send("POST", rec(b), { token: a.d.token, body: { type: "memory", summary: "A memory of the second stray wiki." } });
+    const kept = freshKey();
+    await wiki(a.d.token, kept);
+    const r = await batch([a.k, b, "never-registered-9"]);
+    expect(r.status).toBe(200);
+    expect(r.body.results).toEqual([
+      { key: a.k, status: "removed", records: 2, node: false },
+      { key: b, status: "removed", records: 1, node: false },
+      { key: "never-registered-9", status: "not_found", records: 0, node: false, message: expect.stringContaining("no wiki") },
+    ]);
+    for (const k of [a.k, b]) {
+      expect(await n("wikis", "key = ?", k)).toBe(0);
+      expect(await n("records", "wiki = ?", k)).toBe(0);
+    }
+    expect(await n("wikis", "key = ?", kept)).toBe(1);
+  });
+
+  it("checks the code once: a second batch with the same code is refused and removes nothing", async () => {
+    const a = await stray();
+    const b = await stray();
+    const hdr = { "x-shapa-totp": await freshTotp() };
+    expect((await batch([a.k], { headers: hdr })).status).toBe(200);
+    const replay = await batch([b.k], { headers: hdr });
+    expect(replay.status).toBe(401);
+    expect(await n("wikis", "key = ?", b.k)).toBe(1);
+    expect(await n("records", "wiki = ?", b.k)).toBe(2);
+  });
+
+  it("uses one code for a batch of many wikis, with one device event for each wiki removed", async () => {
+    const keys: string[] = [];
+    const d = await mintAll("batch-device");
+    for (let i = 0; i < 3; i++) {
+      const k = freshKey();
+      await wiki(d.token, k);
+      keys.push(k);
+    }
+    const before = await n("device_events", "event = 'delete'");
+    const r = await batch(keys);
+    expect(r.body.results.map((x: { status: string }) => x.status)).toEqual(["removed", "removed", "removed"]);
+    expect(await n("device_events", "event = 'delete'")).toBe(before + 3);
+  });
+
+  it("refuses the global wiki inside a batch and still removes the others; a tree-named wiki needs force", async () => {
+    const op = await mintAll("operator-cli");
+    await wiki(op.token, "global", "global");
+    const { k } = await stray();
+    const named = await stray();
+    expect((await sync(op.token, "global", { ops: [put(nodeDoc("D42", named.k))] })).body.results[0].status).toBe("accepted");
+    const r = await batch(["global", k, named.k]);
+    expect(r.status).toBe(200);
+    const by = Object.fromEntries(r.body.results.map((x: { key: string; status: string }) => [x.key, x]));
+    expect(by["global"].status).toBe("refused");
+    expect(by["global"].message).toMatch(/global/);
+    expect(by[k].status).toBe("removed");
+    expect(by[named.k].status).toBe("refused");
+    expect(by[named.k].message).toMatch(/force/);
+    expect(await n("wikis", "key = 'global'")).toBe(1);
+    expect(await n("wikis", "key = ?", named.k)).toBe(1);
+    const forced = await batch([named.k], { force: true });
+    expect(forced.body.results[0]).toMatchObject({ key: named.k, status: "removed", node: true });
+  });
+
+  it("an empty list, a list over 50, a duplicate and a bad key are 400s that use no code", async () => {
+    for (const keys of [[], Array.from({ length: 51 }, (_, i) => `w${i}`), ["dup-a", "dup-a"], ["Bad Key"], "f1", [1]]) {
+      const hdr = { "x-shapa-totp": await freshTotp() };
+      const r = await batch(keys, { headers: hdr });
+      expect(r.status, JSON.stringify(keys).slice(0, 40)).toBe(400);
+      expect((await batch(["never-registered-8"], { headers: hdr })).status).toBe(200); // the code was never consumed
+    }
+  });
+
+  it("accepts exactly 50 keys", async () => {
+    const r = await batch(Array.from({ length: 50 }, (_, i) => `absent-${i}`));
+    expect(r.status).toBe(200);
+    expect(r.body.results).toHaveLength(50);
+  });
+
+  it("needs the owner key AND a code: a device token, an OAuth grant, no code and a wrong code remove nothing", async () => {
+    const { d, k } = await stray();
+    const grant = await oauthLogin({ name: "Grok Bot" });
+    expect((await send("POST", "/admin/wikis/remove", { body: { keys: [k] } })).status).toBe(401);
+    for (const token of [d.token, grant.access, "wrong-key"]) expect([401, 403], token.slice(0, 6)).toContain((await batch([k], { token })).status);
+    const noCode = await batch([k], { noTotp: true });
+    expect(noCode.status).toBe(401);
+    expect(noCode.text).toMatch(/one-time code/);
+    expect((await batch([k], { headers: { "x-shapa-totp": "000000" } })).status).toBe(401);
+    expect(await n("wikis", "key = ?", k)).toBe(1);
+  });
+
+  it("one wiki failing part-way is rolled back alone; the others are still removed", async () => {
+    const bad = await stray();
+    const good = await stray();
+    await sql((s) => s.exec(`CREATE TRIGGER block_one BEFORE DELETE ON wikis WHEN OLD.key = '${bad.k}' BEGIN SELECT RAISE(ABORT, 'blocked'); END`));
+    try {
+      const r = await batch([bad.k, good.k]);
+      expect(r.status).toBe(200);
+      expect(r.body.results[0]).toMatchObject({ key: bad.k, status: "error" });
+      expect(r.body.results[1]).toMatchObject({ key: good.k, status: "removed" });
+      expect(await n("records", "wiki = ?", bad.k)).toBe(2);
+      expect(await n("wikis", "key = ?", good.k)).toBe(0);
+    } finally {
+      await sql((s) => s.exec(`DROP TRIGGER block_one`));
+    }
   });
 });

@@ -81,6 +81,9 @@ class HostedDouble:
         self.call_queries = []  # the query of every /admin/calls request
         self.last_query = {}
         self.node_keys = set()  # wikis a repo node of the hierarchy names: removed only with force=1
+        self.single_use_codes = False  # when set, a one-time code is accepted once, as the Worker does
+        self.used_codes = set()
+        self.batch_bodies = []  # the bodies the batch wiki removal was sent
 
     # -- transport ---------------------------------------------------------------------
     def transport(self, method, url, headers, body, timeout):
@@ -142,18 +145,38 @@ class HostedDouble:
         self.codes_seen.append(code)
         if not code:
             return 401, self.err("unauthorized", "a one-time code is required (header x-shapa-totp)")
-        if code != TOTP_CODE:
+        if code != TOTP_CODE or (self.single_use_codes and code in self.used_codes):
             return 401, self.err("unauthorized", "wrong or already used code")
+        self.used_codes.add(code)
         return None
 
     def admin(self, method, path, body, headers=None):
         headers = headers or {}
         if (path == "/admin/devices" and method == "POST") or path == "/admin/revoke-all" \
                 or re.fullmatch(r"/admin/devices/[^/]+/(reverify|profile)", path) \
-                or (method == "DELETE" and path.startswith("/admin/wikis/")):
+                or (method == "DELETE" and path.startswith("/admin/wikis/")) \
+                or (method == "POST" and path == "/admin/wikis/remove"):
             refused = self.step_up(headers)
             if refused:
                 return refused
+        if path == "/admin/wikis/remove" and method == "POST":
+            sent = json.loads(body or b"{}")
+            self.batch_bodies.append(sent)
+            results = []
+            for key in sent.get("keys", []):
+                if key == "global":
+                    results.append({"key": key, "status": "refused", "records": 0, "node": False,
+                                    "message": "the global wiki is never removed"})
+                elif key not in self.wikis:
+                    results.append({"key": key, "status": "not_found", "records": 0, "node": False, "message": f"no wiki {key}"})
+                elif key in self.node_keys and not sent.get("force"):
+                    results.append({"key": key, "status": "refused", "records": 0, "node": False,
+                                    "message": f"wiki {key} is named by a repo node of the hierarchy: removing it takes force=1"})
+                else:
+                    gone = self.wikis.pop(key)
+                    results.append({"key": key, "status": "removed", "node": key in self.node_keys,
+                                    "records": sum(1 for r in gone.records.values() if not r.get("deleted"))})
+            return 200, {"results": results}
         m = re.fullmatch(r"/admin/wikis/([^/]+)", path)
         if m and method == "DELETE":
             key = m.group(1)

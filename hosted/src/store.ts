@@ -36,7 +36,7 @@ import { migrate } from "./schema.js";
 import { search, getAcross } from "./search.js";
 import { serialBundle } from "./serial.js";
 import { sync } from "./sync.js";
-import { listWikis, putWiki, removeWiki, type WikiInfo, type WikiRemoved } from "./wikis.js";
+import { listWikis, putWiki, removeWiki, type WikiBatchResult, type WikiInfo, type WikiRemoved } from "./wikis.js";
 
 /** What the Worker knows about a caller: a device id, the hashed token secret for device tokens, and where the request
  *  came from (the audit log, and the new-place check). */
@@ -322,6 +322,24 @@ export class ShapaStore extends DurableObject<Env> {
       this.events.add("delete", "", meta, `wiki ${key} removed (${r.records} records${r.node ? ", and its node document" : ""})`);
       return r;
     });
+  }
+
+  /** Remove several wikis after ONE owner check: each key is its own transaction and its own `delete` event, exactly as `removeWiki`, so
+   *  one key failing (the global wiki, a tree-named wiki, an unknown key, a failure rolled back) never touches the others. */
+  removeWikis(keys: string[], force: boolean, meta: ReqMeta = NO_META): Out<WikiBatchResult[]> {
+    const results: WikiBatchResult[] = [];
+    for (const key of keys) {
+      let r: Out<WikiRemoved>;
+      try {
+        r = this.removeWiki(key, force, meta);
+      } catch {
+        results.push({ key, status: "error", records: 0, node: false, message: "the removal failed and was rolled back" });
+        continue;
+      }
+      if (r.ok) results.push({ key, status: "removed", records: r.value.records, node: r.value.node });
+      else results.push({ key, status: r.code === "not_found" ? "not_found" : r.code === "conflict" ? "refused" : "error", records: 0, node: false, message: r.message });
+    }
+    return { ok: true, value: results };
   }
 
   /** Revoke every live device (the owner's panic button). Returns the ids, so the Worker can drop their OAuth grants too. */

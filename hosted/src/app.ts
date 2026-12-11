@@ -13,6 +13,7 @@ import { currentMeta } from "./meta.js";
 import { dropGrants, resolveBearer } from "./oauth.js";
 import { CallOut, DeviceOut, ErrorBody, EventOut, LIMITS, ProfileSpec, SCOPES, WIKI_KEY_RE } from "./records.js";
 import { TOTP_HEADER, otpauthUri } from "./totp.js";
+import { MAX_WIKI_BATCH } from "./wikis.js";
 
 function tooBig(c: { json: (b: unknown, s: 413) => Response }): Response {
   return c.json({ error: { code: "too_large", message: "request body is too large" } }, 413);
@@ -48,6 +49,15 @@ const DeviceCreate = z.object({
 }).openapi("DeviceCreate");
 
 const ProfilePut = z.object({ profile: ProfileSpec.nullable() }).strict().openapi("DeviceProfile");
+
+/** A batch removal: one to MAX_WIKI_BATCH distinct wiki keys. A malformed list is refused before the one-time code is checked. */
+const WikiBatch = z.object({
+  keys: z.array(z.string().regex(WIKI_KEY_RE)).min(1).max(MAX_WIKI_BATCH).refine((k) => new Set(k).size === k.length, "keys must be distinct"),
+  force: z.boolean().default(false),
+}).strict().openapi("WikiBatch");
+const WikiBatchOut = z.object({
+  key: z.string(), status: z.enum(["removed", "not_found", "refused", "error"]), records: z.number().int(), node: z.boolean(), message: z.string().optional(),
+});
 
 /** The place the owner confirmed, as the device list shows it (`country|network`): a device that waits for a new place to be
  *  approved is verified again only when the request names exactly that place. */
@@ -164,6 +174,20 @@ function registerAdmin(app: App): void {
       const { force } = c.req.valid("query");
       await stepUp(c);
       return c.json(await unwrap(store(c.env).removeWiki(key, force === "1", currentMeta())), 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post", path: "/admin/wikis/remove", tags, security,
+      summary: `Remove up to ${MAX_WIKI_BATCH} hosted wikis with ONE owner key and ONE one-time code (header X-Shapa-Totp). Each key is handled as DELETE /admin/wikis/{key} is; the answer lists each key's result`,
+      request: { body: { content: { "application/json": { schema: WikiBatch } }, required: true } },
+      responses: { 200: j(z.object({ results: z.array(WikiBatchOut) }), "One result per key, in the order sent"), ...errs },
+    }),
+    async (c) => {
+      const { keys, force } = c.req.valid("json");
+      await stepUp(c);
+      return c.json({ results: await unwrap(store(c.env).removeWikis(keys, force, currentMeta())) }, 200);
     },
   );
 
