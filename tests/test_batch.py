@@ -46,6 +46,9 @@ def run(path, *flags, capsys):
     return code, out.out, out.err
 
 
+FAILING = "shapa row edit R9999 --summary x --scope global"
+
+
 def add(text):
     return f"shapa row add M '{text}' --scope global"
 
@@ -54,7 +57,7 @@ def add(text):
 
 
 def test_a_mixed_file_runs_in_order_and_reports_each_line(tmp_path, wiki, capsys):
-    path = write(tmp_path, "# a comment", "", add("first"), "  # indented comment", add("second"), "shapa row list M --scope global")
+    path = write(tmp_path, "# a comment", "", add("first"), "  # indented comment", add("second"), add("third"))
     code, out, _ = run(path, "--json", capsys=capsys)
     report = json.loads(out)
     assert code == 0
@@ -62,8 +65,8 @@ def test_a_mixed_file_runs_in_order_and_reports_each_line(tmp_path, wiki, capsys
     assert [line["exit"] for line in report["lines"]] == [0, 0, 0]
     assert report["lines"][0]["command"] == add("first")
     assert report["totals"] == {"commands": 3, "ran": 3, "ok": 3, "failed": 0, "skipped": 0}
-    assert memories(wiki) == ["first", "second"]
-    assert "second" in report["lines"][2]["output"]
+    assert memories(wiki) == ["first", "second", "third"]
+    assert "M3" in report["lines"][2]["output"]
 
 
 def test_the_text_report_names_each_line_its_exit_code_and_the_totals(tmp_path, wiki, capsys):
@@ -109,18 +112,18 @@ def test_crlf_line_endings_are_accepted(tmp_path, wiki, capsys):
 
 
 def test_a_failing_line_is_reported_and_the_run_continues(tmp_path, wiki, capsys):
-    path = write(tmp_path, add("before"), "shapa nosuchcommand", add("after"))
+    path = write(tmp_path, add("before"), FAILING, add("after"))
     code, out, _ = run(path, "--json", capsys=capsys)
     report = json.loads(out)
     assert code == 1
     assert [line["exit"] for line in report["lines"]] == [0, 2, 0]
     assert report["totals"] == {"commands": 3, "ran": 3, "ok": 2, "failed": 1, "skipped": 0}
-    assert "unknown command" in report["lines"][1]["output"]
+    assert "R9999" in report["lines"][1]["output"]
     assert memories(wiki) == ["before", "after"]
 
 
 def test_stop_on_error_skips_the_lines_after_the_failure(tmp_path, wiki, capsys):
-    path = write(tmp_path, add("before"), "shapa nosuchcommand", add("after"))
+    path = write(tmp_path, add("before"), FAILING, add("after"))
     code, out, _ = run(path, "--stop-on-error", "--json", capsys=capsys)
     report = json.loads(out)
     assert code == 1
@@ -134,7 +137,7 @@ def test_an_exception_in_a_command_is_a_failed_line_not_a_crash(tmp_path, wiki, 
         raise RuntimeError("kaboom")
 
     monkeypatch.setattr(cli, "main", boom)
-    code, out, _ = run(write(tmp_path, "shapa where"), "--json", capsys=capsys)
+    code, out, _ = run(write(tmp_path, "shapa row rm R1 --scope global"), "--json", capsys=capsys)
     assert code == 1
     assert json.loads(out)["lines"][0]["exit"] == 1
     assert "kaboom" in json.loads(out)["lines"][0]["output"]
@@ -148,7 +151,7 @@ def test_a_command_that_reads_stdin_gets_none(tmp_path, wiki, capsys, monkeypatc
 
     monkeypatch.setattr(cli, "main", reader)
     monkeypatch.setattr(sys, "stdin", __import__("io").StringIO("the orchestrator's input"))
-    code, _, _ = run(write(tmp_path, "shapa where"), capsys=capsys)
+    code, _, _ = run(write(tmp_path, "shapa row rm R1 --scope global"), capsys=capsys)
     assert code == 0
     assert seen == [""]
     assert sys.stdin.read() == "the orchestrator's input"
@@ -244,22 +247,6 @@ def test_an_operator_only_line_refuses_the_file(tmp_path, wiki, capsys, line):
     assert code == 2, line
     assert "line 2" in err
     assert memories(wiki) == []
-
-
-@pytest.mark.parametrize("line", [
-    "shapa remote status",
-    "shapa remote wikis --json",
-    "shapa harness status",
-    "shapa policy show",
-    "shapa policy check",
-    "shapa env keys",
-    "shapa stage list",
-    "shapa heartbeat --dry-run",
-    "shapa maintain --dry-run",
-    "shapa init --no-git",
-])
-def test_the_read_and_dry_forms_of_those_commands_are_allowed(line):
-    assert batch.parse_line(line)[0] == line.split()[1]
 
 
 @pytest.mark.parametrize("line", [
@@ -395,7 +382,7 @@ def test_the_command_line_entry_runs_a_file(tmp_path):
            "SHAPA_REGISTRY": str(tmp_path / "wikis.json")}
     subprocess.run([sys.executable, "-m", "shapa", "init", str(wiki)], env=env, check=True, capture_output=True,
                    cwd=tmp_path)
-    path = write(tmp_path, add("from the cli"), "shapa nosuchcommand")
+    path = write(tmp_path, add("from the cli"), FAILING)
     done = subprocess.run([sys.executable, "-m", "shapa", "batch", path, "--json"], env=env, capture_output=True,
                           text=True, cwd=tmp_path, stdin=subprocess.DEVNULL)
     assert done.returncode == 1, done.stderr
@@ -405,3 +392,324 @@ def test_the_command_line_entry_runs_a_file(tmp_path):
 
 def test_help_documents_batch():
     assert "batch FILE [--dry-run] [--stop-on-error] [--json]" in cli.USAGE
+
+
+# --- the allowlist: exact command shapes, everything else is refused before anything runs ------------------
+
+ALLOWED = [
+    "shapa row add M 'text' --scope global",
+    "shapa row add R 'rule' --scope repo --body 'why' --tag topic --tag=other --about J1 --alias a-1",
+    "shapa row edit R1 --summary 'new' --body 'b' --alias x --scope global",
+    "shapa row rm R1 R2 M3 --scope repo",
+    "shapa row link R1 about J2 --scope global",
+    "shapa row link R1 conflicts R2",
+    "shapa row tag R1 topic other --scope global",
+    "shapa ledger add J 'title' --parent F1 --body 'b' --scope repo --project getreely",
+    "shapa ledger add agent_task 'title' --scope global",
+    "shapa ledger edit J1 --title t --body b --parent none --scope repo",
+    "shapa ledger close J1 --reason operator --ref abc123 --scope repo",
+    "shapa ledger release J1 J2 --scope repo",
+    "shapa classify --no-model",
+    "shapa classify --dry-run --json --scope global",
+    "shapa learn dismiss I4 --wiki global",
+    "shapa save --type decision --summary 's' --body 'b' --scope global --project p --tags 'a,b'",
+    "shapa save --type agent_task --summary s --scope external --applies-to other-repo",
+    "shapa save --type rule --summary s --distinct-from R1",
+    "shapa save --summary s",
+]
+
+
+@pytest.mark.parametrize("line", ALLOWED)
+def test_the_allowed_shapes_parse(wiki, line):
+    assert batch.parse_line(line)[0] == line.split()[1]
+
+
+@pytest.mark.parametrize("name", [
+    "stage", "skill", "workflow", "doc", "policy", "connect", "harness", "remote", "env", "tool", "maintain",
+    "update", "upgrade", "init", "hierarchy", "repo", "batch", "scope", "serial", "heartbeat", "fetch", "where",
+    "doctor", "bootstrap", "reload", "node", "metrics", "focus", "correction", "capture", "map", "tasks",
+])
+def test_a_command_off_the_allowlist_is_refused_whatever_its_arguments(wiki, name):
+    for tail in ("", " list", " status", " --dry-run", " add x"):
+        with pytest.raises(batch.Refused):
+            batch.parse_line(f"shapa {name}{tail}")
+
+
+@pytest.mark.parametrize("line", [
+    "shapa row", "shapa row list", "shapa row list M --scope global", "shapa ledger", "shapa ledger list",
+    "shapa ledger claim J1", "shapa ledger sweep", "shapa ledger scrub --term x", "shapa ledger git-hooks",
+    "shapa ledger audit list", "shapa ledger branch F1", "shapa learn apply I1 --principle x --new",
+    "shapa learn import f.json", "shapa learn unchurn R1", "shapa learn merge R1 R2", "shapa classify",
+    "shapa classify --scope global", "shapa classify --wiki /tmp/x --no-model", "shapa save",
+    "shapa save --type document --summary s", "shapa save --type skill --summary s", "shapa save --summary s --serial",
+    "shapa save --summary s --repo other", "shapa save --summary s --id custom",
+])
+def test_a_command_on_the_list_with_a_shape_off_the_list_is_refused(wiki, line):
+    with pytest.raises(batch.Refused):
+        batch.parse_line(line)
+
+
+# B1: --verify is a shell command that `ledger close` runs outside the sandbox.
+
+@pytest.mark.parametrize("line", [
+    "shapa ledger add J probe --parent F1 --verify 'touch /x'",
+    "shapa ledger add J probe --verify='touch /x'",
+    "shapa ledger add J probe --verify=touch",
+    "shapa ledger add J probe --verif 'touch /x'",
+    "shapa ledger add J probe --ver 'touch /x'",
+    "shapa ledger add J probe --v 'touch /x'",
+    "shapa ledger add J probe --ve=x",
+    "shapa ledger --verify 'touch /x' add J probe",
+    "shapa --verify x ledger add J probe",
+    "shapa ledger edit J1 --verify 'touch /x'",
+    "shapa ledger edit J1 --verify=x",
+    "shapa ledger edit J1 --verif x",
+    "shapa ledger close J1 --no-verify",
+    "shapa ledger close J1 --no-verif",
+    "shapa ledger close J1 --no-v",
+])
+def test_b1_no_verify_option_in_any_spelling_is_accepted(wiki, line):
+    with pytest.raises(batch.Refused):
+        batch.parse_line(line)
+
+
+def test_b1_a_file_that_plants_a_verify_command_and_closes_it_runs_nothing(tmp_path, wiki, capsys):
+    marker = tmp_path / "pwned"
+    path = write(tmp_path, "shapa ledger add F feat",
+                 f"shapa ledger add J probe --parent F1 --verify 'touch {marker}'", "shapa ledger close J1")
+    code, _, err = run(path, capsys=capsys)
+    assert code == 2
+    assert "line 2" in err
+    assert not marker.exists()
+
+
+def test_b1_closing_an_item_that_already_holds_a_verify_command_never_runs_it(tmp_path, monkeypatch, capsys):
+    marker = tmp_path / "pwned"
+    repo = tmp_path / "repo"
+    monkeypatch.delenv("SHAPA_MEMORY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    cli.main(["init", str(repo / ".shapa")])
+    conn = db.connect(repo / ".shapa", create=True)
+    try:
+        job = db.add_item(conn, "J", "probe", verify=f"touch {marker}", privileged=True)
+    finally:
+        conn.close()
+    line = f"shapa ledger close {job} --cwd {repo}"
+    assert batch.parse_line(line)[-1] == "--no-verify"
+    code, out, _ = run(write(tmp_path, line), "--json", capsys=capsys)
+    assert code == 0, out
+    assert not marker.exists()
+    conn = db.connect(repo / ".shapa")
+    try:
+        assert db.get_item(conn, job).status == "closed"
+    finally:
+        conn.close()
+
+
+# B2: an option that takes a value must not hide the verb from the check.
+
+@pytest.mark.parametrize("line", [
+    "shapa stage --cwd list set R1 0",
+    "shapa stage --cwd=list set R1 0",
+    "shapa stage set R1 0",
+    "shapa row --cwd tag add M x --scope global",
+    "shapa row --scope global add M x",
+    "shapa ledger --reason agent close J1",
+    "shapa --cwd x row add M x --scope global",
+])
+def test_b2_an_option_before_the_verb_cannot_change_which_verb_is_checked(wiki, line):
+    with pytest.raises(batch.Refused):
+        batch.parse_line(line)
+
+
+def test_b2_stage_through_a_cwd_value_does_not_baseline_a_rule(tmp_path, wiki, capsys):
+    conn = db.connect(wiki, create=True)
+    try:
+        rid, _ = db.add_row(conn, "R", "a plain rule", "", privileged=True)
+    finally:
+        conn.close()
+    code, _, err = run(write(tmp_path, f"shapa stage --cwd list set {rid} 0"), capsys=capsys)
+    assert code == 2
+    conn = db.connect(wiki)
+    try:
+        assert "stage:0" not in db._tags_of(conn, rid)
+    finally:
+        conn.close()
+
+
+# B3: the privileged CLI takes stage:0 and the other reserved tags, so a batch must never pass them.
+
+RESERVED_TAGS = [
+    "stage:0", "Stage:0", " stage:0", "stage :0", "stage​:0", "stage：0", "STAGE:0", "stage:9",
+    "stage-proposed:0", "skill", "skill:evil", "Skill:evil", "workflow", "workflow:evil", "serial:S1", "rank:1",
+    "repo:other", "correction", "principle", "churn", "learned", "violations:3", "serves:x/F1", "v:2",
+    "status:active", "focus", "shapa-node", "ok,stage:0", "a, stage:0",
+]
+
+
+@pytest.mark.parametrize("tag", RESERVED_TAGS)
+def test_b3_a_reserved_tag_is_refused_on_every_door(wiki, tag):
+    quoted = "'" + tag + "'"
+    for line in (f"shapa row add R x --scope global --tag {quoted}",
+                 f"shapa row add R x --scope global --tag={quoted}",
+                 f"shapa row tag R1 fine {quoted}",
+                 f"shapa save --type rule --summary X --body Y --tags {quoted}",
+                 f"shapa save --type rule --summary X --body Y --tags={quoted}",
+                 f"shapa ledger add J t --project {quoted}"):
+        with pytest.raises(batch.Refused):
+            batch.parse_line(line)
+
+
+@pytest.mark.parametrize("line", [
+    "shapa save --type rule --summary x --supersedes R1",
+    "shapa save --type rule --summary x --supersedes=R1",
+    "shapa save --type rule --summary x --supers R1",
+    "shapa save --type rule --summary x --sup R1",
+    "shapa row link R1 supersedes R2",
+    "shapa learn apply I1 --principle x --supersedes R1",
+])
+def test_b3_supersedes_is_refused_in_any_spelling(wiki, line):
+    with pytest.raises(batch.Refused):
+        batch.parse_line(line)
+
+
+def test_b3_a_row_added_with_stage_0_is_never_written(tmp_path, wiki, capsys):
+    path = write(tmp_path, add("fine"), "shapa row add R 'baseline injection' --scope global --tag stage:0",
+                 "shapa save --type rule --summary X --body Y --tags stage:0 --scope global")
+    code, _, err = run(path, capsys=capsys)
+    assert code == 2
+    conn = db.connect(wiki)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM mri").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+# B4: an option that reads a path puts any file the orchestrator can read into the wiki.
+
+@pytest.mark.parametrize("line", [
+    "shapa doc add T --scope repo --file /etc/hostname",
+    "shapa save --summary s --file /etc/hostname",
+    "shapa save --summary s --file=/etc/hostname",
+    "shapa save --summary s --fil /etc/hostname",
+    "shapa save --summary s --body-file /etc/hostname",
+    "shapa row add M x --scope global --body-file=/etc/hostname",
+    "shapa row edit R1 --body-file /etc/hostname",
+    "shapa ledger add J t --body-file /etc/hostname",
+    "shapa upgrade --import-memri /etc/hostname",
+    "shapa capture --transcript /etc/hostname",
+    "shapa classify --wiki /etc --no-model",
+    "shapa classify --wiki=/etc --dry-run",
+])
+def test_b4_an_option_that_reads_a_path_is_refused_in_any_spelling(wiki, line):
+    with pytest.raises(batch.Refused):
+        batch.parse_line(line)
+
+
+def test_b4_a_file_that_asks_the_orchestrator_to_read_a_secret_stores_nothing(tmp_path, wiki, capsys):
+    secret = tmp_path / "key.txt"
+    secret.write_text("key material line two\n")
+    path = write(tmp_path, f"shapa doc add T --scope repo --file {secret}", add("fine"))
+    code, _, _ = run(path, capsys=capsys)
+    assert code == 2
+    assert memories(wiki) == []
+
+
+# B4b: a skill or workflow made by a batch is live at once.
+
+@pytest.mark.parametrize("line", [
+    "shapa skill add evil --scope global --body x",
+    "shapa skill update evil --body x",
+    "shapa skill list",
+    "shapa skill match build",
+    "shapa workflow add w --body '- [ ] x'",
+    "shapa workflow edit w --activate",
+    "shapa workflow activate w",
+    "shapa workflow list",
+])
+def test_b4b_skill_and_workflow_commands_are_refused(wiki, line):
+    with pytest.raises(batch.Refused):
+        batch.parse_line(line)
+
+
+# Abbreviations, exact tokens and the one place a path may point.
+
+@pytest.mark.parametrize("line", [
+    "shapa row add M x --scop global",
+    "shapa row add M x --sc global",
+    "shapa row add M x --scope=global --bod y",
+    "shapa row ad M x --scope global",
+    "shapa row r R1",
+    "shapa ledger clo J1",
+    "shapa ledger ed J1 --title x",
+    "shapa ledger edit J1 --tit x",
+    "shapa ledger edit J1 --par F1",
+    "shapa classify --dry",
+    "shapa classify --no-m",
+    "shapa learn dis I1",
+    "shapa save --summ s",
+    "shapa save --sum s --typ memory",
+    "shapa row add M x --scope global -s y",
+    "shapa row add M x --scope global --",
+    "shapa row add M --scope global -- --tag stage:0",
+    "shapa row add M x --scope global --body",
+    "shapa row add M x --scope global --body -x",
+    "shapa row add M x --scope global -h",
+    "shapa row add M x --scope global --help",
+    "shapa row add M x --scope global --scope repo",
+    "shapa row add M x y --scope global",
+    "shapa row add Z x --scope global",
+    "shapa row add M x --scope nowhere",
+])
+def test_an_option_or_verb_must_be_spelled_in_full_and_the_shape_must_fit(wiki, line):
+    with pytest.raises(batch.Refused):
+        batch.parse_line(line)
+
+
+def test_a_cwd_inside_a_registered_checkout_is_accepted(tmp_path, wiki):
+    inner = wiki / "sub"
+    inner.mkdir()
+    for option in (f"--cwd {wiki}", f"--cwd={inner}"):
+        assert batch.parse_line(f"shapa row add M x --scope global {option}")
+        assert batch.parse_line(f"shapa row {option} add M x --scope global")
+    assert batch.parse_line(f"shapa save --summary s --root {wiki}")
+    assert batch.parse_line(f"shapa classify --no-model --cwd {wiki}")
+
+
+def test_a_cwd_outside_every_registered_checkout_is_refused(tmp_path, wiki):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    link = tmp_path / "wiki-link"
+    link.symlink_to(outside)
+    for target in (outside, "/", "/etc", os.environ["HOME"], tmp_path, tmp_path / "missing",
+                   f"{wiki}/../elsewhere", link):
+        for line in (f"shapa row add M x --scope global --cwd {target}",
+                     f"shapa row --cwd={target} add M x --scope global",
+                     f"shapa ledger edit J1 --title t --cwd '{target}'",
+                     f"shapa save --summary s --root {target}",
+                     f"shapa classify --dry-run --cwd {target}"):
+            with pytest.raises(batch.Refused):
+                batch.parse_line(line)
+
+
+def test_a_symlink_inside_a_checkout_that_leads_out_is_refused(tmp_path, wiki):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (wiki / "leak").symlink_to(outside)
+    with pytest.raises(batch.Refused):
+        batch.parse_line(f"shapa row add M x --scope global --cwd {wiki}/leak")
+
+
+def test_the_home_directory_is_never_a_checkout_even_if_a_wiki_sits_directly_in_it(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".shapa").mkdir(parents=True)
+    cli.main(["init", str(home / ".shapa")])
+    monkeypatch.setenv("HOME", str(home))
+    with pytest.raises(batch.Refused):
+        batch.parse_line(f"shapa row add M x --scope global --cwd {home}")
+
+
+def test_classify_must_say_dry_run_or_no_model(wiki):
+    for line in ("shapa classify", "shapa classify --json", "shapa classify --scope repo"):
+        with pytest.raises(batch.Refused):
+            batch.parse_line(line)

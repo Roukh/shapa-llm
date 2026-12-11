@@ -130,10 +130,14 @@ commands:
                  helper hands its wiki changes to the orchestrator. The whole
                  file is checked before any line runs and refused if a line is
                  not a plain `shapa ...` command, has a shell operator, a `$`
-                 or backtick outside single quotes, runs `batch`, or is the
-                 operator's (connect, update, policy set, harness install,
-                 remote devices|totp|wikis --delete, stage set, skill
-                 activate, --prune ...). A failing line is reported and the
+                 or backtick outside single quotes, or is not on the allowlist:
+                 row add|edit|rm|link|tag, ledger add|edit|close|release,
+                 classify (with --no-model or --dry-run), learn dismiss and
+                 save of a note type, with the options spelled in full, no
+                 --verify, --supersedes or path-reading option, no stage,
+                 skill, workflow, serial, rank, repo or learning tag, and
+                 --cwd inside a registered wiki's checkout (ledger close
+                 never runs a stored verify command). A failing line is reported and the
                  run goes on unless --stop-on-error. Exit 0 clean, 1 a line
                  failed, 2 file refused; --dry-run only checks
   ledger ...     the work ledger (format 4): features (a new capability:

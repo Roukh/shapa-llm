@@ -2,16 +2,21 @@
 
 A sandboxed helper cannot write to another repo's wiki, so it writes the changes it wants as a file of shapa
 commands and the orchestrator, whose sandbox lets a command that starts with ``shapa`` through, runs the file. That
-makes this command the one door from an untrusted file to the operator's tools, so it is a whitelist of shape, not a
-filter of bad input:
+makes this command the one door from an untrusted file to the operator's tools, so the file is untrusted input and
+the policy is an ALLOWLIST of exact command shapes, not a filter of bad input:
 
 - a line is ``shapa`` followed by arguments, parsed by ``shlex`` and run through ``cli.main`` in this process: no
   shell, no expansion and no other program;
 - the file must mean the same to a shell as to this parser, so an operator (``; & | < > ( )``), a command
   substitution or variable (``$``, a backtick) outside single quotes, a ``#`` that starts a word, or a control
   character is refused;
-- the commands the operator keeps to themselves are refused (``OPERATOR_ONLY``, ``ALLOW_ONLY``, ``DENY_ANYWHERE``),
-  and ``batch`` itself, so a file cannot nest;
+- a line must be one of the shapes in ``ALLOWED`` (``row add|edit|rm|link|tag``, ``ledger add|edit|close|release``,
+  ``classify`` with ``--no-model`` or ``--dry-run``, ``learn dismiss``, ``save`` of a note type): the options of each
+  are listed in full and compared as exact tokens, so no abbreviation, ``--opt=value`` spelling or option placed
+  before the verb reaches a command the table did not name; ``--cwd`` and ``--root`` must lie inside a registered
+  wiki's checkout; a reserved tag (stage, skill, workflow, serial, rank, repo, the learning loop's) is refused
+  wherever it sits; ``--verify``, ``--supersedes`` and every option that reads a path are in no shape; a
+  ``ledger close`` runs with ``--no-verify`` added, so a stored verify command (a shell) never runs;
 - the whole file is read and checked before any line runs, and one refused line refuses the file.
 
 A failing line is reported and the run goes on unless ``--stop-on-error``. Exit 0 when every line ran clean, 1 when a
@@ -28,68 +33,21 @@ import os
 import shlex
 import stat
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 
-from shapa import redact
+from shapa import db, redact, registry
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 COMMAND_SHOWN = 120
 OUTPUT_SHOWN = 2000
 PUNCTUATION = set("();<>|&")
 
-#: Commands refused whole: they change the install, the harnesses, the machine or a repo's git history, or serve
-#: forever (the operator's own `shapa connect`, `shapa update`, a hook, a daemon).
-OPERATOR_ONLY = {
-    "batch": "a batch file cannot run another batch",
-    "connect": "wires the hooks, sandbox and guard of every harness, which only the operator does",
-    "update": "reinstalls shapa and deploys the Worker, which only the operator does",
-    "hook": "is a harness hook, not a command to run from a file",
-    "lifecycle": "moves and stops things outside the wiki, which only the operator does",
-    "tool": "installs pinned third-party tools, which only the operator does",
-    "commit": "commits to git, which only the operator asks for",
-    "serve": "runs a daemon",
-    "mcp": "runs a server",
-}
-
-#: Commands that may run only the listed first word: everything else under them is the operator's (`harness install`,
-#: `remote devices`, `remote totp`, `remote wikis --delete`, `policy set`, `env run`, `stage set`).
-ALLOW_ONLY = {
-    "harness": {"status"},
-    "remote": {"status", "wikis"},
-    "policy": {"show", "check"},
-    "env": {"keys"},
-    "stage": {"list", "pending"},
-}
-
-#: Words that make a command the operator's, wherever they sit among the arguments (a global option before the verb
-#: must not hide it, as in the guard's own `shapa_policy` pack).
-DENY_WORDS = {
-    "skill": {"activate": "activates a skill version, which only the operator does",
-              "mirror": "mirrors skill files and activates them, which only the operator does",
-              "uproot": "moves a skill to the global wiki, which only the operator does"},
-    "learn": {"import": "imports a curated file into a wiki, which only the operator does",
-              "unchurn": "clears a churn mark, which only the operator does"},
-    "hierarchy": {"store": "sets where the global wiki lives, which only the operator does"},
-    "repo": {"stage": "sets what a repo may read, which only the operator does",
-             "access": "sets what a repo may read, which only the operator does"},
-}
-
-#: Options that are the operator's on any command. argparse accepts an unambiguous prefix of a long option, so a
-#: prefix of three or more characters counts (`--pru` is `--prune`).
-DENY_ANYWHERE = {
-    "--prune": "prunes a wiki, which only the operator runs",
-    "--resolve": "calls a model to resolve notes, which only the operator runs",
-}
-#: Options refused on one command.
-DENY_OPTION_ON = {
-    "init": {"--global": "records the global wiki pointer, which only the operator does"},
-    "remote": {"--delete": "removes a hosted wiki, which only the operator does"},
-    "wikis": {"--delete": "removes a hosted wiki, which only the operator does"},
-}
-#: A word that is the operator's on any command.
-DENY_TOKEN = {"totp": "is the second factor, which only the operator handles"}
-#: Commands that change a live wiki and must be told `--dry-run`.
-DRY_RUN_ONLY = {"heartbeat": "prunes notes, so a batch may only dry-run it"}
+#: Commands the operator keeps to themselves. The allowlist below already refuses them (and every other command
+#: it does not name); this set only gives the refusal its clearer message.
+OPERATOR_NAMES = frozenset((
+    "stage skill workflow doc policy connect harness remote env tool maintain update upgrade init hierarchy repo "
+    "batch hook lifecycle commit serve mcp scope serial heartbeat").split())
 
 
 class Refused(Exception):
@@ -187,40 +145,247 @@ def _scan(line: str) -> None:
         raise Refused("an unterminated quote")
 
 
-def _is_prefix_of(token: str, option: str) -> bool:
-    name = token.split("=", 1)[0]
-    return name.startswith("--") and len(name) >= 3 and option.startswith(name)
+@dataclass(frozen=True)
+class Shape:
+    """One command shape the batch allows: its positionals and the exact options it takes.
+
+    An option is accepted only when its whole name is listed, so argparse's habit of completing a prefix never
+    sees a token this table did not name, and an option before the verb cannot change which verb is checked.
+    """
+
+    positionals: tuple[int, int | None] = (0, 0)
+    choices: dict = field(default_factory=dict)  # positional index -> allowed words
+    values: dict = field(default_factory=dict)  # option -> allowed words, or None for any text
+    repeat: frozenset = frozenset()  # options that may be given more than once
+    flags: frozenset = frozenset()
+    tags: frozenset = frozenset()  # options whose value is a tag (or a comma list of them)
+    tag_positionals_from: int | None = None
+    path_option: str = "--cwd"  # the option that names the directory the command works from
+    required: frozenset = frozenset()  # options the command cannot run without (argparse says so too)
+    one_of: frozenset = frozenset()  # at least one of these flags must be given
+    append: tuple = ()  # arguments the batch adds after the file's own
 
 
-def policy(argv: list[str]) -> None:
-    """Raise Refused when *argv* (after the leading ``shapa``) is the operator's or not a plain command."""
+SCOPES = ("repo", "global")
+ROW_KINDS = ("M", "R", "I", "m", "r", "i")
+LEDGER_KINDS = ("F", "J", "T", "f", "j", "t", "human_task", "agent_task")
+LINK_RELATIONS = tuple(rel for rel in db.LINK_RELS if rel != "supersedes")
+SAVE_TYPES = ("memory", "rule", "issue", "decision", "idea", "human_task", "agent_task")
+
+#: The command shapes wiki cleanup needs, and nothing else: a (command, verb) pair, or (command, None) for a
+#: command with no verb. Everything not here is refused.
+ALLOWED: dict[tuple[str, str | None], Shape] = {
+    ("row", "add"): Shape(
+        (2, 2), {0: ROW_KINDS},
+        {"--body": None, "--scope": SCOPES, "--tag": None, "--about": None, "--alias": None},
+        repeat=frozenset({"--tag", "--about"}), tags=frozenset({"--tag"}), required=frozenset({"--scope"})),
+    ("row", "edit"): Shape(
+        (1, 1), values={"--summary": None, "--body": None, "--alias": None, "--scope": SCOPES}),
+    ("row", "rm"): Shape((1, None), values={"--scope": SCOPES}),
+    ("row", "link"): Shape((3, 3), {1: LINK_RELATIONS}, {"--scope": SCOPES}),
+    ("row", "tag"): Shape((2, None), values={"--scope": SCOPES}, tag_positionals_from=1),
+    ("ledger", "add"): Shape(
+        (2, 2), {0: LEDGER_KINDS},
+        {"--parent": None, "--body": None, "--scope": SCOPES, "--project": None}, tags=frozenset({"--project"})),
+    ("ledger", "edit"): Shape(
+        (1, 1), values={"--title": None, "--body": None, "--parent": None, "--scope": SCOPES}),
+    # `ledger close` runs the item's stored verify command (a shell) unless told not to. A batch never runs one.
+    ("ledger", "close"): Shape(
+        (1, 1), values={"--reason": db.CLOSE_REASONS, "--ref": None, "--scope": SCOPES}, append=("--no-verify",)),
+    ("ledger", "release"): Shape((1, None), values={"--scope": SCOPES}),
+    ("learn", "dismiss"): Shape((1, 1), values={"--wiki": SCOPES}),
+    ("classify", None): Shape(
+        values={"--scope": ("global", "repo", "all")}, flags=frozenset({"--dry-run", "--no-model", "--json"}),
+        one_of=frozenset({"--dry-run", "--no-model"})),
+    ("save", None): Shape(
+        values={"--summary": None, "--body": None, "--type": SAVE_TYPES, "--scope": ("global", "repo", "external"),
+                "--applies-to": None, "--project": None, "--tags": None, "--root": None, "--distinct-from": None},
+        repeat=frozenset({"--distinct-from"}), tags=frozenset({"--project", "--tags"}), path_option="--root",
+        required=frozenset({"--summary"})),
+}
+VERBS: dict[str, tuple[str, ...]] = {}
+for _command, _verb in ALLOWED:
+    if _verb:
+        VERBS[_command] = (*VERBS.get(_command, ()), _verb)
+
+#: Why a refused option is refused, matched by its whole name or a prefix of it, so the message is as clear for
+#: `--verif` as for `--verify`. The refusal itself never depends on this table: an option is allowed only when a
+#: shape names it.
+OPTION_REASONS = {
+    "--verify": "is a shell command that runs when the item closes",
+    "--no-verify": "skips a check the batch has already taken out",
+    "--supersedes": "deletes the rules it names",
+    "--file": "reads a path the orchestrator can read",
+    "--body-file": "reads a path the orchestrator can read",
+    "--import-memri": "reads a path the orchestrator can read",
+    "--transcript": "reads a path the orchestrator can read",
+    "--wiki": "names a directory to work on",
+    "--global": "records the global wiki pointer",
+    "--prune": "prunes a wiki",
+    "--resolve": "calls a model to resolve notes",
+    "--delete": "removes a hosted wiki",
+    "--repo": "addresses a task to a repo's session start",
+    "--serial": "allocates the code that starts a session",
+    "--id": "chooses a record's id",
+}
+
+#: A tag a batch may not set: the privileged CLI accepts every one of these, so the file must not carry them.
+#: Compared after NFKC, with spaces and invisible characters dropped and case folded, as `db.check_row_tags` does.
+FORBIDDEN_TAGS = frozenset({*db.LEARNING_TAGS, *db.RESERVED_DOC_TAGS, "skill", "workflow"})
+FORBIDDEN_TAG_PREFIXES = ("stage:", "stage-proposed:", "skill:", "workflow:", "serial:", "rank:", "repo:", "v:",
+                          "status:", *db.LEARNING_TAG_PREFIXES)
+
+
+def _canonical(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text)
+    return "".join(char for char in text if not char.isspace()
+                   and unicodedata.category(char) not in ("Cf", "Cc")).casefold()
+
+
+def _check_tag(value: str, where: str) -> None:
+    """Refuse a reserved tag, whole or as one piece of a comma list."""
+    for piece in (value, *value.split(",")):
+        canonical = _canonical(piece)
+        if canonical in FORBIDDEN_TAGS or canonical.startswith(FORBIDDEN_TAG_PREFIXES):
+            raise Refused(f"the tag `{piece.strip()}` (on {where}) is the operator's: stage, skill, workflow, "
+                          "serial, rank, repo and the learning loop's tags are never set from a batch")
+
+
+def _checkouts() -> list[str]:
+    """The real paths of the registered wikis and of the checkouts holding them (never the home directory)."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    roots = []
+    for key in registry.load():
+        path = os.path.realpath(key)
+        candidates = [path]
+        if os.path.basename(path) in (".shapa", "shapa"):
+            candidates.append(os.path.dirname(path))
+        for root in candidates:
+            if root == os.sep or home == root or home.startswith(root.rstrip(os.sep) + os.sep):
+                continue  # a wiki sitting in the home folder makes no checkout of the whole home
+            roots.append(root)
+    return roots
+
+
+def _check_cwd(value: str, option: str) -> None:
+    path = os.path.realpath(value)
+    for root in _checkouts():
+        if path == root or path.startswith(root.rstrip(os.sep) + os.sep):
+            return
+    raise Refused(f"`{option} {value}` is not inside a registered wiki's checkout")
+
+
+def _why_option(name: str) -> str:
+    for option, why in OPTION_REASONS.items():
+        if name == option or (len(name) >= 3 and option.startswith(name)):
+            return f"`{name}` ({option}) {why}; it is not allowed in a batch"
+    return f"`{name}` is not an option this command takes in a batch (spell it in full: no abbreviations)"
+
+
+def _split(token: str) -> tuple[str, bool, str]:
+    name, eq, inline = token.partition("=")
+    return name, bool(eq), inline
+
+
+def _read_option(tokens: list[str], index: int, name: str, has_value: bool, inline: str) -> tuple[str, int]:
+    """The value of option *name* (``--opt=value`` or the next word) and the index after it."""
+    if has_value:
+        return inline, index
+    if index >= len(tokens):
+        raise Refused(f"`{name}` needs a value")
+    value = tokens[index]
+    if value.startswith("-"):
+        raise Refused(f"the value of `{name}` starts with `-` (write {name}=VALUE)")
+    return value, index + 1
+
+
+def _check_shape(command: str, verb: str | None, tokens: list[str], shape: Shape, early_cwd: list[str]) -> None:
+    given: set[str] = set()
+    positionals: list[str] = []
+    cwds = list(early_cwd)
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token.startswith("-"):
+            positionals.append(token)
+            continue
+        name, has_value, inline = _split(token)
+        if name in shape.flags:
+            if has_value:
+                raise Refused(f"`{name}` takes no value")
+            continue
+        if name not in shape.values and name != shape.path_option:
+            raise Refused(_why_option(name))
+        if name in given and name not in shape.repeat:
+            raise Refused(f"`{name}` is given twice")
+        given.add(name)
+        value, index = _read_option(tokens, index, name, has_value, inline)
+        if name == shape.path_option:
+            cwds.append(value)
+            continue
+        allowed = shape.values[name]
+        if allowed is not None and value not in allowed:
+            raise Refused(f"`{name} {value}` is not one of {', '.join(allowed)}")
+        if name in shape.tags:
+            _check_tag(value, name)
+    low, high = shape.positionals
+    if len(positionals) < low or (high is not None and len(positionals) > high):
+        raise Refused(f"`shapa {command}{' ' + verb if verb else ''}` takes {low}"
+                      f"{'' if high == low else ' or more' if high is None else f' to {high}'} argument(s), "
+                      f"not {len(positionals)}")
+    for position, allowed in shape.choices.items():
+        if positionals[position] not in allowed:
+            word = positionals[position]
+            if word == "supersedes":
+                raise Refused("`supersedes` deletes the rule it points at; it is not allowed in a batch")
+            raise Refused(f"`{word}` is not one of {', '.join(allowed)}")
+    if shape.tag_positionals_from is not None:
+        for word in positionals[shape.tag_positionals_from:]:
+            _check_tag(word, "a tag argument")
+    for name in sorted(shape.required - given):
+        raise Refused(f"`shapa {command}{' ' + verb if verb else ''}` needs {name}")
+    if shape.one_of and not shape.one_of & {_split(token)[0] for token in tokens}:
+        raise Refused(f"`shapa {command}` in a batch needs {' or '.join(sorted(shape.one_of))}")
+    for path in cwds:
+        _check_cwd(path, shape.path_option)
+
+
+def policy(argv: list[str]) -> list[str]:
+    """Check *argv* (after the leading ``shapa``) against the allowlist; the arguments to run, or Refused."""
     if not argv:
-        return
+        raise Refused("no command (a batch runs only the commands on its allowlist)")
     command, rest = argv[0], argv[1:]
-    if command in OPERATOR_ONLY:
-        raise Refused(f"`shapa {command}` {OPERATOR_ONLY[command]}")
-    positionals = [token for token in rest if not token.startswith("-")]
-    if command in ALLOW_ONLY:
-        first = positionals[0] if positionals else None
-        if first not in ALLOW_ONLY[command]:
-            allowed = ", ".join(sorted(ALLOW_ONLY[command]))
-            raise Refused(f"`shapa {command}` is the operator's except `{command} {allowed}` "
-                          f"(`{first or ''}` is not one of them)")
-    for word, why in DENY_WORDS.get(command, {}).items():
-        if word in rest:
-            raise Refused(f"`shapa {command} {word}` {why}")
-    for token in rest:
-        if token in DENY_TOKEN:
-            raise Refused(f"`{token}` {DENY_TOKEN[token]}")
-        for option, why in DENY_ANYWHERE.items():
-            if _is_prefix_of(token, option):
-                raise Refused(f"`{option}` {why}")
-        for scope in (command, *positionals[:1]):
-            for option, why in DENY_OPTION_ON.get(scope, {}).items():
-                if _is_prefix_of(token, option):
-                    raise Refused(f"`{option}` {why}")
-    if command in DRY_RUN_ONLY and "--dry-run" not in rest:
-        raise Refused(f"`shapa {command}` {DRY_RUN_ONLY[command]}: add --dry-run")
+    if command in OPERATOR_NAMES:
+        raise Refused(f"`shapa {command}` is the operator's; a batch runs only {allowlist_text()}")
+    verbs = VERBS.get(command)
+    if verbs is None and (command, None) not in ALLOWED:
+        raise Refused(f"`shapa {command}` is not on the batch allowlist ({allowlist_text()})")
+    early_cwd: list[str] = []
+    verb = None
+    if verbs is not None:
+        # Only --cwd may come before the verb, and the verb is the first word after it, so no option value can
+        # be read as the verb.
+        index = 0
+        while index < len(rest) and rest[index].startswith("-"):
+            name, has_value, inline = _split(rest[index])
+            if name != "--cwd":
+                raise Refused(f"`{name}` before the subcommand is not allowed in a batch (only --cwd)")
+            value, index = _read_option(rest, index + 1, name, has_value, inline)
+            early_cwd.append(value)
+        if index >= len(rest) or rest[index] not in verbs:
+            word = rest[index] if index < len(rest) else ""
+            raise Refused(f"`shapa {command} {word}` is not on the batch allowlist ({allowlist_text()})")
+        verb, rest = rest[index], rest[index + 1:]
+    shape = ALLOWED[(command, verb)]
+    _check_shape(command, verb, rest, shape, early_cwd)
+    return [*argv, *shape.append]
+
+
+def allowlist_text() -> str:
+    parts = [f"{command} {'|'.join(VERBS[command])}" for command in VERBS]
+    parts += [command for command, verb in ALLOWED if verb is None]
+    return ", ".join(parts)
 
 
 def parse_line(line: str) -> list[str]:
@@ -240,8 +405,7 @@ def parse_line(line: str) -> list[str]:
     if not tokens or tokens[0] != "shapa":
         raise Refused("not a shapa command (the first word must be exactly `shapa`)")
     argv = tokens[1:]
-    policy(argv)
-    return argv
+    return policy(argv)
 
 
 def shown(text: str) -> str:
