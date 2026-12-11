@@ -370,3 +370,47 @@ def test_connect_wires_each_stop_hook_to_the_event_it_answers_and_none_of_them_t
     first = on.snapshot()
     go()
     assert on.snapshot() == first
+
+
+# --- gh keeps working inside the sandbox (J307) ------------------------------------------------------------------
+
+GH = "~/.config/gh"
+
+
+def test_gh_stays_usable_in_the_sandbox_while_the_tools_still_cannot_open_its_token_file(on):
+    """The gh config folder holds the token file the CLI itself reads and rewrites (`auth switch`, `pr create`): a sandbox
+    that hides it breaks every gh call. It is read and written by sandboxed commands (the guard still refuses a shell
+    that names hosts.yml), and denied to the Read tool; gh is not an excluded command, so it keeps the sandbox's network
+    and write limits."""
+    go()
+    s = on.settings()
+    fs = s["sandbox"]["filesystem"]
+    assert f"Read({GH})" in s["permissions"]["deny"] and f"Read({GH}/**)" in s["permissions"]["deny"]
+    assert GH not in fs["denyRead"] and GH in fs["allowRead"] and GH in fs["allowWrite"]
+    assert "~/.ssh" in fs["denyRead"] and "~/.ssh" not in fs.get("allowRead", [])  # the other credential folders stay hidden
+    assert not [e for e in s["sandbox"].get("excludedCommands", []) if e == "gh" or e.startswith("gh ")]
+
+
+def test_an_operators_own_gh_write_allow_survives_and_a_stale_gh_read_deny_of_an_earlier_compile_is_lifted(on):
+    seed(on, {"sandbox": {"filesystem": {"allowWrite": [GH, "~/work"], "denyRead": [GH, "~/.ssh", "~/mine"]}}})
+    reports, _ = go()
+    fs = on.settings()["sandbox"]["filesystem"]
+    assert GH in fs["allowWrite"] and "~/work" in fs["allowWrite"]
+    assert GH not in fs["denyRead"] and "~/mine" in fs["denyRead"] and "~/.ssh" in fs["denyRead"]
+    assert any("gh" in n and "denyRead" in n for n in reports[0].notes)
+    first = on.snapshot()
+    go()
+    assert on.snapshot() == first  # a second run changes nothing
+
+
+def test_a_write_allow_for_a_folder_above_the_gh_config_is_not_taken_for_a_credential_reach(on):
+    seed(on, {"sandbox": {"filesystem": {"allowWrite": ["~/.config"]}}})
+    go()
+    assert "~/.config" in on.settings()["sandbox"]["filesystem"]["allowWrite"]
+
+
+def test_a_write_allow_for_another_credential_folder_is_still_dropped(on):
+    seed(on, {"sandbox": {"filesystem": {"allowWrite": ["~/.ssh", "~/.aws"]}}})
+    reports, _ = go()
+    fs = on.settings()["sandbox"]["filesystem"]
+    assert "~/.ssh" not in fs.get("allowWrite", []) and "~/.aws" not in fs.get("allowWrite", [])

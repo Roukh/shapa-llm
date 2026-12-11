@@ -77,14 +77,14 @@ def test_an_ordinary_folder_root_is_still_a_narrowing_and_is_emitted_as_the_reso
     p = policy.load(tree.repo)
     assert not p.problems
     settings, _ = policycompile.claude(p)
-    assert settings["sandbox"]["filesystem"]["allowWrite"] == [str((tree.repo / "build").resolve())]
+    assert settings["sandbox"]["filesystem"]["allowWrite"] == [str((tree.repo / "build").resolve()), "~/.config/gh"]
 
 
 def test_a_relative_allow_already_in_the_settings_is_resolved_before_it_is_judged(tree):
     (tree.repo / "cache").symlink_to(tree.home / ".ssh")
     base = {"sandbox": {"filesystem": {"allowWrite": ["cache", "~/ok"]}}}
     settings, notes = compiled(tree, base)
-    assert settings["sandbox"]["filesystem"]["allowWrite"] == ["~/ok"]
+    assert settings["sandbox"]["filesystem"]["allowWrite"] == ["~/ok", "~/.config/gh"]
     assert any("cache" in n and "credential" in n for n in notes)
 
 

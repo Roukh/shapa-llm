@@ -10,6 +10,8 @@ import pytest
 
 from shapa import config, policy, policycmd, policycompile, policydoctor, status
 
+GH = "~/.config/gh"  # a credential folder whose own CLI runs in the sandbox: the compile opens it (protect.toml sandbox_open)
+
 
 @pytest.fixture
 def tree(wikis, monkeypatch, tmp_path):
@@ -60,7 +62,7 @@ def test_an_off_policy_asks_for_none_of_it(tree):
 def test_no_spelling_of_a_write_allow_keeps_the_device_token_writable(tree, entry):
     base = {"sandbox": {"filesystem": {"allowWrite": [entry, "~/work"]}}}
     s, notes = policycompile.claude(policy.load(tree.repo), base)
-    assert s["sandbox"]["filesystem"]["allowWrite"] == ["~/work"], entry
+    assert s["sandbox"]["filesystem"]["allowWrite"] == ["~/work", GH], entry  # GH: the folder the policy itself opens
     assert any("write allow" in n for n in notes)
 
 
@@ -71,13 +73,13 @@ def test_a_write_allow_through_a_symlink_to_the_shapa_folder_is_dropped(tree):
     (tree.home / "innocent").symlink_to(real)
     base = {"sandbox": {"filesystem": {"allowWrite": ["~/innocent", "~/work"]}}}
     s, _ = policycompile.claude(policy.load(tree.repo), base)
-    assert s["sandbox"]["filesystem"]["allowWrite"] == ["~/work"]
+    assert s["sandbox"]["filesystem"]["allowWrite"] == ["~/work", GH]
 
 
 def test_a_credential_folder_is_protected_the_same_way(tree):
     base = {"sandbox": {"filesystem": {"allowWrite": ["~/.s*", "~/.aws/../.aws/config", "~/ok"]}}}
     s, _ = policycompile.claude(policy.load(tree.repo), base)
-    assert s["sandbox"]["filesystem"]["allowWrite"] == ["~/ok"]
+    assert s["sandbox"]["filesystem"]["allowWrite"] == ["~/ok", GH]
 
 
 # --- 3. a settings file that is not a file ---------------------------------------------------------------------------

@@ -183,7 +183,7 @@ def _allow_drift(p: policymod.Policy, loaded, fix: str) -> list[str]:
         plan = policycompile.plan(p, "claude")
     except policycompile.CompileError:
         return []
-    protected = (*plan.token_homes, *plan.credential_homes)
+    protected = (*plan.token_homes, *plan.hidden_homes)
     found = []
     for entry in dict.fromkeys(e for e in _union(loaded, "sandbox", "filesystem", "allowWrite") if isinstance(e, str)):
         why = _allow_problem(entry, protected, plan.root)

@@ -90,6 +90,11 @@ globs = [".env", ".env.*", "**/.env", "**/.env.*", ".dev.vars", "**/.dev.vars", 
 # Folders and files of the home directory that hold credentials.
 [tables.credential_dirs]
 home = ["~/.ssh", "~/.aws", "~/.kube", "~/.gnupg", "~/.netrc", "~/.npmrc", "~/.config/gh"]
+# The folders of `home` whose own CLI runs inside the sandbox and reads and rewrites them (gh: `auth switch`,
+# `pr create`): the sandbox leaves them readable and writable, and only the harness's file tools are denied them. The
+# guard still refuses a shell that names the token file, and a program started from the sandbox keeps its network and
+# write limits, which an excluded command would not.
+sandbox_open = ["~/.config/gh"]
 
 # shapa's own login: read-denied in a sandbox, never named in a write allow. The sync client reads it outside
 # the sandbox; a sandboxed agent session asks `shapa remote status` instead.
