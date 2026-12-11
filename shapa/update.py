@@ -322,9 +322,9 @@ def classify_wiki(path: str, entry: dict, ctx: Ctx, tree_key: str = "") -> Wiki:
             return Wiki(path, False, "its checkout is owned by another user", tree=tree_key)
         return Wiki(path, True, tree=tree_key, twin=twin)
     via = str(entry.get("via", ""))
-    if via in ("init", "upgrade", "import-memri"):
+    if via in registry.OPERATOR_VIA:
         return Wiki(path, True, twin=twin)
-    if any(_same(p, Path(t).expanduser()) for t in ctx.opts.trust):
+    if any(_same(p, Path(t).expanduser()) or _same(p.parent, Path(t).expanduser()) for t in ctx.opts.trust):
         return Wiki(path, True, twin=twin)
     return Wiki(path, False, twin=twin, reason=f"registered by {via or 'a session'} only, never initialised or upgraded by you "
                              f"(a sync state proves nothing: the sync hook makes one for every repo a session "
@@ -354,24 +354,37 @@ def _state_file(root: Path, rdir: Path) -> Path:
 
 @dataclass
 class TreeRepo:
-    """One repo linked in the global wiki's tree, and the wiki of its primary checkout on this machine (none: ``reason`` says why)."""
+    """One repo linked in the global wiki's tree, and the wiki of its primary checkout on this machine (none: ``reason`` says why).
+    ``bound_by`` says what tied the key to that checkout: the recorded origin's source (``node``, ``tree``, ``server``), a sync key the
+    operator named, or the operator's own setup of the wiki."""
     key: str
     groups: list[str]
     path: str | None = None
     reason: str = ""
+    bound_by: str = ""
 
 
 #: The most entries of a parent folder looked through for a sibling checkout (a home folder can hold thousands).
 SIBLING_SCAN = 2000
+#: The most wikis one answer of the hosted server's list is read for.
+SERVER_LIST_MAX = 2000
 
 
 def _wiki_in(folder: Path) -> Path | None:
     return next((folder / n for n in config.WIKI_DIRNAMES if registry.is_wiki(folder / n)), None)
 
 
-#: How a wiki got into the registry that only the operator does: ``shapa init``, ``upgrade`` or an import. A session that merely opened
-#: a repo is ``bootstrap`` and proves nothing.
-OPERATOR_VIA = ("init", "upgrade", "import-memri")
+def canon_key(key) -> str:
+    """A repo key as it is COMPARED with another: lowercase, every run of other characters one ``-``, so the tree's ``ghobz-projects``
+    and the folder ``ghobz_projects`` (which ``repo_key`` keeps as it is) are one key. Never joined into a path."""
+    return re.sub(r"[^a-z0-9]+", "-", str(key).lower()).strip("-")
+
+
+def _same_origin(a, b) -> str:
+    """The normalised ``host/owner/repo`` (lowercase: a host and GitHub's owner and repo read alike in any case) when *a* and *b* are
+    the same repository, else ``""``. Ssh and https forms and a trailing ``.git`` read alike; no origin never matches."""
+    x, y = remotesync.identity(a).lower(), remotesync.identity(b).lower()
+    return x if x and x == y else ""
 
 
 def _node_origins(glob: Path) -> dict[str, str]:
@@ -391,24 +404,87 @@ def _node_origins(glob: Path) -> dict[str, str]:
         conn.close()
 
 
-def _ties_to(key: str, w: Path, via: str, origins: dict[str, str], trust: list[Path]) -> bool:
-    """Whether the checkout of the wiki *w*, whose folder is called *key*, is the repo the tree means by that key. The folder name
-    alone proves nothing (any repo can be called anything): the node's recorded origin must equal the checkout's, or, when the node
-    records none, the operator must have set the wiki up themselves (``shapa init``, ``upgrade``, ``--trust``)."""
-    want = origins.get(key)
+def server_origins(ctx: Ctx) -> tuple[dict[str, str], str]:
+    """``({folded key: origin}, problem)``: the git origin the hosted server lists for each wiki key, from ``GET /v1/wikis`` of the
+    logged-in server, the operator's own (a device token, over HTTPS to the address they logged in to). A dry run makes no call. A
+    key the list gives twice with different origins, an entry that is no object, a key or an origin that is not what they are
+    written as, is left out: the list is untrusted text, and an origin only ever matters when a checkout's own git origin equals it."""
+    if ctx.opts.dry_run:
+        return {}, "a dry run does not ask the server"
+    creds = syncstate.load_credentials()
+    if creds is None:
+        return {}, "not logged in to a hosted store, so its list of origins is not available"
+    try:
+        listed = Client(creds.url, creds.token, transport=remote.TRANSPORT).request("GET", "/v1/wikis", timeout=15).get("wikis")
+    except RemoteError as exc:
+        return {}, f"the hosted server's wiki list could not be read ({ctx.clean(exc, 120)})"
+    if not isinstance(listed, list):
+        return {}, "the hosted server's wiki list has an unexpected shape"
+    out: dict[str, str] = {}
+    clash: set[str] = set()
+    for entry in listed[:SERVER_LIST_MAX]:
+        key = entry.get("key") if isinstance(entry, dict) else None
+        origin = remotesync.identity(entry.get("origin")) if isinstance(entry, dict) else ""
+        if not (isinstance(key, str) and remotesync.KEY_RE.match(key) and origin):
+            continue
+        c = canon_key(key)
+        if out.get(c, origin.lower()) != origin.lower():
+            clash.add(c)
+        out[c] = origin.lower()
+    return {c: o for c, o in out.items() if c not in clash}, ""
+
+
+def _recorded_origins(ctx: Ctx, glob: Path, cfg: dict, keys: list[str]) -> dict[str, tuple[str, str]]:
+    """``{folded key: (origin, source)}`` for the tree keys with a trusted origin: the repo's node, else the binding an earlier run
+    wrote into the tree, else (asked only when one is still missing) the hosted server's list. The first source that has one wins."""
+    folded = {canon_key(k) for k in keys}
+    out: dict[str, tuple[str, str]] = {}
+    for key, origin in _node_origins(glob).items():
+        if (c := canon_key(key)) in folded and (o := remotesync.identity(origin).lower()):
+            out.setdefault(c, (o, "node"))
+    for key, ent in cfg.get("bindings", {}).items():
+        if (c := canon_key(key)) in folded and (o := remotesync.identity(ent["origin"]).lower()):
+            out.setdefault(c, (o, "tree"))
+    if folded - set(out):
+        served, problem = server_origins(ctx)
+        for c in folded - set(out):
+            if c in served:
+                out[c] = (served[c], "server")
+        if problem and any(c not in out for c in folded):
+            ctx.cache["origin_problem"] = problem
+    return out
+
+
+def _named_as(w: Path, folded: str) -> bool:
+    """Whether the operator gave this wiki the sync key *folded* stands for (``shapa remote sync --key``, kept as ``named`` in its sync
+    state; the key the sync hook makes for every repo a session opens is not named)."""
+    named = syncstate.named_key(_state_file(w, syncstate.remote_dir()))
+    return bool(named) and canon_key(named) == folded
+
+
+def _ties_to(folded: str, w: Path, via: str, recorded: dict[str, tuple[str, str]], trust: list[Path]) -> str:
+    """What ties the checkout of the wiki *w* to the tree key *folded*, or ``""``. A folder name alone proves nothing (any repo can be
+    called anything): when an origin is recorded for the key (its node, an earlier binding, the hosted server's list) the checkout's
+    own git origin must equal it, and that is the only way; with none recorded, a sync key the operator named for the wiki, or the
+    operator's own setup of it (``shapa init``, ``upgrade``, ``--trust``) ties it."""
+    want = recorded.get(folded)
     if want:
-        return remotesync.git_origin(w) == want
-    return via in OPERATOR_VIA or any(_same(w, t) for t in trust)
+        return want[1] if _same_origin(remotesync.git_origin(w), want[0]) else ""
+    if _named_as(w, folded):
+        return "sync key"
+    return "operator" if via in registry.OPERATOR_VIA or any(_same(w, t) for t in trust) else ""
 
 
 def resolve_tree(ctx: Ctx) -> list[TreeRepo]:
     """Every repo key linked in the global wiki's ``shapa.toml`` tree, resolved to the wiki of its PRIMARY checkout: first by the
-    registry, then, for a key it does not settle, among the folders next to a checkout that is resolved (sibling checkouts). A folder
-    name is only a candidate: it becomes the repo's checkout only when its git origin equals the origin the repo's node recorded
-    (:func:`_ties_to`), or, for a node that records none, when the operator set the wiki up (``shapa init``, ``--trust``); a sibling
-    folder nobody registered needs the origin. A worktree or a clone (:func:`remotesync.clone_reason`) is never a candidate; more
-    than one is ambiguous and resolves to none. A key is only ever compared with a checkout's key, never joined into a path. A key
-    with no checkout here is reported, not an error. An unreadable tree sets ``ctx.cache["tree_error"]`` and resolves nothing."""
+    registry, then, for a key it does not settle, among the folders next to a checkout that is resolved (sibling checkouts). Keys are
+    compared folded (:func:`canon_key`). A folder name is only a candidate: it becomes the repo's checkout only when its git origin
+    equals the origin recorded for the key (:func:`_recorded_origins`), or, with none recorded, when the operator named its sync key
+    or set the wiki up (:func:`_ties_to`); a path an earlier run recorded finds a renamed folder when its origin still matches. A worktree
+    or a clone (:func:`remotesync.clone_reason`) is never a candidate; more than one checkout for a key is ambiguous and resolves to
+    none. A bound repo's origin and path are written back to the tree config (a real run only). A key is only ever compared with a
+    checkout's key, never joined into a path. A key with no checkout here is reported, not an error. An unreadable tree sets
+    ``ctx.cache["tree_error"]`` and resolves nothing."""
     try:
         cfg = hierarchy.load_global()
     except hierarchy.HierarchyError as exc:
@@ -418,30 +494,43 @@ def resolve_tree(ctx: Ctx) -> list[TreeRepo]:
     repos = [TreeRepo(k, g) for k, g in hierarchy.tree_repos(cfg)]
     if not repos:
         return []
-    origins = _node_origins(glob)
+    folded_of = {r.key: canon_key(r.key) for r in repos}
+    owners: dict[str, list[str]] = {}
+    for key, c in folded_of.items():
+        owners.setdefault(c, []).append(key)
+    recorded = _recorded_origins(ctx, glob, cfg, list(folded_of))
     registered = registry.load()
     trust = [Path(t).expanduser() for t in ctx.opts.trust]
-    by_key: dict[str, dict[str, Path]] = {}
+    found: dict[str, dict[str, tuple[Path, str]]] = {}
     clones: dict[str, int] = {}
-    foreign: dict[str, int] = {}
-    wanted = {r.key for r in repos}
+    foreign: dict[str, list[str]] = {}
+
+    def consider(c: str, p: Path, via: str) -> None:
+        how = _ties_to(c, p, via, recorded, trust)
+        if how:
+            found.setdefault(c, {})[os.path.realpath(p)] = (p, how)
+        else:
+            foreign.setdefault(c, []).append(str(p))
+
     parents: set[Path] = set()
     for raw, entry in registered.items():
         p = Path(raw)
         if not p.is_absolute() or not p.is_dir() or _same(p, glob) or not registry.is_wiki(p):
             continue
-        key = hierarchy.repo_key(p)
+        c = canon_key(hierarchy.repo_key(p))
         if remotesync.clone_reason(p):
-            clones[key] = clones.get(key, 0) + 1
+            if c in owners:
+                clones[c] = clones.get(c, 0) + 1
             continue
-        parents.add(p.parent.parent)
-        if key not in wanted:
-            continue
-        if _ties_to(key, p, str(entry.get("via", "")), origins, trust):
-            by_key.setdefault(key, {})[os.path.realpath(p)] = p
-        else:
-            foreign[key] = foreign.get(key, 0) + 1
-    unresolved = wanted - {k for k, v in by_key.items() if v}
+        parents.update((p.parent.parent, p.parent))  # next to a checkout, and inside one (a repo that holds the repos of a project)
+        if c in owners:
+            consider(c, p, str(entry.get("via", "")))
+    for key, ent in cfg.get("bindings", {}).items():  # where an earlier run found it: the folder may have been renamed since
+        c, hint = canon_key(key), Path(ent["path"])
+        if c in owners and recorded.get(c, ("", ""))[0] and os.path.realpath(hint) not in found.get(c, {}) and registry.is_wiki(hint) \
+                and not remotesync.clone_reason(hint) and not _same(hint, glob) and canon_key(hierarchy.repo_key(hint)) != c:
+            consider(c, hint, str(registered.get(os.path.realpath(hint), {}).get("via", "")))
+    unresolved = {c for c in owners if not found.get(c)}
     if unresolved:
         for parent in sorted(parents):
             try:
@@ -450,27 +539,58 @@ def resolve_tree(ctx: Ctx) -> list[TreeRepo]:
             except OSError:
                 continue
             for name in names:
-                key = hierarchy.repo_key(parent / name / config.WIKI_DIRNAMES[0])
-                w = _wiki_in(parent / name) if key in unresolved else None
+                c = canon_key(hierarchy.repo_key(parent / name / config.WIKI_DIRNAMES[0]))
+                w = _wiki_in(parent / name) if c in unresolved else None
                 if w is None or _same(w, glob) or os.path.realpath(w) in registered or remotesync.clone_reason(w):
                     continue  # a registered one was judged above
-                if origins.get(key) and remotesync.git_origin(w) == origins[key]:
-                    by_key.setdefault(key, {})[os.path.realpath(w)] = w
-                else:
-                    foreign[key] = foreign.get(key, 0) + 1
+                consider(c, w, "")
     for r in repos:
-        found = by_key.get(r.key, {})
-        if len(found) == 1:
-            r.path = str(next(iter(found.values())))
-        elif found:
-            r.reason = f"{len(found)} checkouts claim this key ({', '.join(sorted(found))}): register only the one you mean"
+        c = folded_of[r.key]
+        here = found.get(c, {})
+        if len(owners[c]) > 1:
+            r.reason = f"the tree keys {', '.join(owners[c])} read as one key: link one of them"
+        elif len(here) == 1:
+            r.path = str(next(iter(here.values()))[0])
+            r.bound_by = next(iter(here.values()))[1]
+        elif here:
+            r.reason = f"{len(here)} checkouts claim this key ({', '.join(sorted(here))}): register only the one you mean"
         else:
-            skipped = [f"{clones[r.key]} worktree or clone wiki(s) of that name do not count"] if clones.get(r.key) else []
-            if foreign.get(r.key):
-                skipped.append(f"{foreign[r.key]} checkout(s) of that folder name are not tied to the repo by its recorded git origin "
-                               f"or your `shapa init`: check one, then `shapa update --trust PATH`")
+            skipped = [f"{clones[c]} worktree or clone wiki(s) of that name do not count"] if clones.get(c) else []
+            if foreign.get(c):
+                tail = ""
+                if c not in recorded:
+                    tail = (f"; its origin is recorded nowhere ({ctx.cache.get('origin_problem') or 'no node, tree binding or server entry'}), "
+                            f"so a candidate such as {foreign[c][0]} (origin {remotesync.git_origin(foreign[c][0]) or 'none'}) binds when the "
+                            f"hosted server lists that origin for it, or when you `shapa update --trust` it")
+                skipped.append(f"{len(foreign[c])} checkout(s) of that folder name are not tied to the repo by its recorded git origin "
+                               f"or your `shapa init`" + tail)
             r.reason = "no checkout of it found on this machine" + (f" ({'; '.join(skipped)})" if skipped else "")
+    if not ctx.opts.dry_run:
+        _record_bindings(ctx, glob, cfg, repos)
     return repos
+
+
+def _record_bindings(ctx: Ctx, glob: Path, cfg: dict, repos: list[TreeRepo]) -> None:
+    """Write the origin and wiki path of every bound repo into the tree config (the hierarchy writer), so a later run needs no
+    server. A write that fails is reported, never fatal."""
+    notes: list[str] = []
+    changed = False
+    for r in repos:
+        origin = remotesync.git_origin(r.path) if r.path else ""
+        if not (r.path and r.bound_by and origin):
+            continue
+        try:
+            if hierarchy.bind(cfg, r.key, origin, r.path):
+                changed = True
+                notes.append(f"bound {r.key} to {r.path} (origin {origin}, by {r.bound_by}); recorded in the global shapa.toml")
+        except hierarchy.HierarchyError as exc:
+            notes.append(f"could not record the binding of {r.key}: {ctx.clean(exc, 160)}")
+    if changed:
+        try:
+            hierarchy.save_global(glob, cfg)
+        except hierarchy.HierarchyError as exc:
+            notes.append(f"could not write the bindings into the global shapa.toml: {ctx.clean(exc, 160)}")
+    ctx.cache["tree_notes"] = notes
 
 
 def wikis(ctx: Ctx) -> list[Wiki]:
@@ -499,7 +619,7 @@ def tree_report(ctx: Ctx) -> list[dict]:
     by_path = {w.path: w for w in ctx.cache.get("wikis", [])}
     for t in ctx.cache.get("tree", []):
         stages = ctx.cache.get("tree_out", {}).get(t.key, {})
-        entry = {"key": t.key, "path": t.path, "groups": t.groups, "stages": {k: {"status": s, "detail": d} for k, (s, d) in stages.items()}}
+        entry = {"key": t.key, "path": t.path, "groups": t.groups, "bound_by": t.bound_by, "stages": {k: {"status": s, "detail": d} for k, (s, d) in stages.items()}}
         w = by_path.get(t.path or "")
         if t.path is None:
             entry.update(status="skipped", reason=t.reason)
@@ -668,15 +788,42 @@ def _drop_clones(ctx: Ctx) -> list[str]:
     return lines
 
 
+def _persist_trust(ctx: Ctx) -> list[str]:
+    """``--trust PATH`` (a wiki, or the checkout folder that holds one) is the operator's word, so it is kept: the registry entry becomes
+    ``via: trust`` and later runs need no flag. A clone, a symlink and a path that is no wiki are refused with the reason; a dry run
+    says what it would do and writes nothing. One line per path."""
+    lines: list[str] = []
+    for raw in ctx.opts.trust:
+        p = Path(raw).expanduser()
+        wiki = p if registry.is_wiki(p) else (_wiki_in(p) if p.is_dir() else None)
+        if p.is_symlink() or (wiki is not None and (wiki.is_symlink() or os.path.realpath(wiki) != str(wiki))):
+            lines.append(f"not trusted {raw}: a symlink; give the real path of the wiki")
+        elif wiki is None:
+            lines.append(f"not trusted {raw}: not a wiki (no AGENTS.md there)")
+        elif remotesync.clone_reason(wiki):
+            lines.append(f"not trusted {raw}: a clone or worktree ({remotesync.clone_reason(wiki)}); trust the primary checkout")
+        elif registry.load().get(str(wiki), {}).get("via") in registry.OPERATOR_VIA:
+            lines.append(f"{wiki} is already trusted (registered by {registry.load()[str(wiki)]['via']})")
+        elif ctx.opts.dry_run:
+            lines.append(f"would trust {wiki}: written to the registry, so later runs need no --trust")
+        elif registry.trust([wiki]):
+            lines.append(f"trusted {wiki}: written to the registry (via trust), so later runs need no --trust")
+        else:
+            lines.append(f"trusted {wiki} for this run only: the registry could not be written")
+    return lines
+
+
 def step_wikis(ctx: Ctx) -> StepResult:
     from shapa import skillmirror, upgrade
 
     details: list[str] = []
     failed: list[str] = []
     trusted = gone = 0
+    details += _persist_trust(ctx)
     wikis(ctx)  # resolves the tree once, so a tree that cannot be read fails this step instead of being skipped silently
     if ctx.cache.get("tree_error"):
         failed.append(f"the tree in the global shapa.toml is unreadable: {ctx.cache['tree_error']}")
+    details += ctx.cache.get("tree_notes", [])
     details += _drop_clones(ctx)
     details += [f"kept {w.path}: it holds the same repository as {w.twin}; both stay, none is dropped"
                 for w in wikis(ctx) if w.twin and not w.clone]
@@ -763,6 +910,8 @@ def step_classify(ctx: Ctx) -> StepResult:
             details.append(f"  ... and {len(rep.changes) - CLASSIFY_LINES} more changes")
         details += [f"  {n}" for n in rep.notes]
         m = rep.model
+        if classify.model_summary(rep):  # the calls really made, or why none was: never a silent zero
+            details.append(f"  {classify.model_summary(rep)}")
         if m["remaining"]:
             details.append(f"  {m['remaining']} record(s) not reached by the model pass: the next `shapa update` takes them")
         left = f"{m['remaining']} left for the next run, " if m["remaining"] else ""

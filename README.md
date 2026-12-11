@@ -167,7 +167,7 @@ the new version; anywhere else it upgrades the uv tool. Then it:
 1. rewires the hooks and harness prompts (each harness keeps its stored mode);
 2. upgrades every wiki you initialised or upgraded (a wiki a session only opened, such as one
    shipped inside a cloned repo, is listed and left alone, even when it has a sync state: the sync
-   hook makes one for every repo a session opens; `--trust PATH` admits one). A wiki whose
+   hook makes one for every repo a session opens; `--trust PATH` admits one, and remembers it in the registry). A wiki whose
    `AGENTS.md`, `placement.md`, `.gitignore` or `.gitattributes` is a symlink is refused, not written;
 3. deploys the Worker, only on a machine with `hosted/` and Cloudflare credentials (`wrangler
    login`, or `CLOUDFLARE_API_TOKEN` in the environment): a missing `SHAPA_TOTP_KEY` is generated

@@ -97,6 +97,12 @@ def _identity(url: str) -> str:
     return url if re.fullmatch(r"[A-Za-z0-9._-]+(?::\d+)?(/[A-Za-z0-9._~-]+)+", url) else ""
 
 
+def identity(url) -> str:
+    """The ``host/owner/repo`` of any form of a remote URL (https, ssh, scp-style, with or without ``.git``); ``""`` for anything that
+    names no repository on a host, a non-string, a path on this machine or an origin carrying text the normaliser does not accept."""
+    return _identity(url) if isinstance(url, str) and len(url) <= 300 else ""
+
+
 def git_origin(root) -> str:
     """``host/owner/repo`` from the checkout's ``origin`` URL; ``""`` if none, or if the origin is a path on this machine."""
     return _identity(origin_url(checkout_dir(root)))

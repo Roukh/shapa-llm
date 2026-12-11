@@ -95,7 +95,7 @@ SEVERITIES = ("off", "ask", "deny")
 #: Top-level keys each kind of file may hold besides the policy's own (the hierarchy's keys, see hierarchy.py).
 POLICY_TOP = frozenset(hierarchy.POLICY_KEYS)
 FILE_TOP = {
-    "global": POLICY_TOP | {"global_store", "levels", "types", "max_depth", "max_children", "tree"},
+    "global": POLICY_TOP | {"global_store", "levels", "types", "max_depth", "max_children", "tree", "bindings"},
     "repo": POLICY_TOP | {"type", "global_access", "read_stage"},
     "service": POLICY_TOP,
 }
