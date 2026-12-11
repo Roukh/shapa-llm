@@ -10,7 +10,10 @@ Nothing here is named in the code: the level names, the repo types and the tree 
   highest global stage this repo reads; unset reads everything, as before) and ``read_stage`` (the lowest
   device stage that may read this repo on the hosted store; above 0 hides it from a ``baseline`` device).
 
-Reading uses the standard library's ``tomllib``; the writer here emits only the shapes above, always quoted, so a
+The same two files also hold the policy sections (``shapa/policy.py``: ``preset``, ``allow_loosen``, ``[guard]``,
+``[sandbox]``, ``[hooks]``, ``[mcp]``, ``[devices.NAME]``); the writer here carries them through a rewrite.
+
+Reading uses the standard library's ``tomllib`` (:func:`read_toml`, which refuses a symbolic link); the writer here emits only the shapes above, always quoted, so a
 file it wrote reads back equal. A repo is known by its node key (:func:`repo_key`).
 
 CLI (the MCP tools ``hierarchy`` and ``repo`` run the same functions)::
@@ -27,8 +30,11 @@ CLI (the MCP tools ``hierarchy`` and ``repo`` run the same functions)::
 from __future__ import annotations
 
 import argparse
+import errno
 import json
+import os
 import re
+import stat
 import sys
 import tomllib
 from pathlib import Path
@@ -64,15 +70,31 @@ def empty_global() -> dict:
 
 # --- reading and writing the files -------------------------------------------------------------------
 
-def _read(path: Path) -> dict:
+def read_toml(path: Path) -> dict:
+    """A config file as a dict, ``{}`` when it is absent. A repo's file arrives with a clone and carries the
+    policy, so a symbolic link or anything but a regular file is refused (never followed, never blocked on), as
+    is a file over the size limit, text that is not UTF-8 and TOML that does not parse."""
+    path = Path(path)
+    link = f"{path} is a symbolic link, which is not followed"
     try:
-        with path.open("rb") as fh:
+        if path.is_symlink():
+            raise HierarchyError(link)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise HierarchyError(link) from None
+        raise HierarchyError(f"{path} is unreadable ({type(exc).__name__})") from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise HierarchyError(f"{path} is not a regular file")
             data = fh.read(MAX_FILE_BYTES + 1)
         if len(data) > MAX_FILE_BYTES:
             raise HierarchyError(f"{path} is larger than {MAX_FILE_BYTES // 1024} KB")
         text = data.decode("utf-8")
-    except FileNotFoundError:
-        return {}
     except (OSError, UnicodeDecodeError) as exc:
         raise HierarchyError(f"{path} is unreadable ({type(exc).__name__})") from None
     try:
@@ -117,7 +139,7 @@ def _read_group(raw, where: str) -> dict:
 
 def load_global(root=None) -> dict:
     """The global config (the defaults when the file is absent)."""
-    raw = _read(Path(root if root is not None else config.global_root()) / CONFIG_NAME)
+    raw = read_toml(Path(root if root is not None else config.global_root()) / CONFIG_NAME)
     cfg = empty_global()
     store = raw.get("global_store", "local")
     if store not in STORES:
@@ -149,15 +171,71 @@ def _tables(group: dict, path: list[str], out: list[str]) -> None:
         _tables(sub, here, out)
 
 
-def dumps_global(cfg: dict) -> str:
+#: The top-level keys and sections of the policy (``shapa/policy.py`` reads them from the same files). This
+#: writer owns the file, so it carries them through every rewrite instead of dropping what it did not write.
+POLICY_KEYS = ("preset", "allow_loosen", "guard", "sandbox", "hooks", "mcp", "devices")
+
+
+def _text(value: str) -> str:
+    # json.dumps escapes everything TOML forbids in a basic string but DEL, and writes non-BMP text as
+    # surrogate pairs, which TOML does not accept, so those go through ensure_ascii=False.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _key(name: str) -> str:
+    return name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else _text(name)
+
+
+def _value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return _text(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_value(v) for v in value) + "]"
+    raise HierarchyError(f"cannot write a {type(value).__name__} value")
+
+
+def _policy_tables(table: dict, path: list[str], out: list[str]) -> None:
+    plain = [(k, v) for k, v in table.items() if not isinstance(v, dict)]
+    subs = [(k, v) for k, v in table.items() if isinstance(v, dict)]
+    if plain or not subs:
+        out += ["", "[" + ".".join(_key(p) for p in path) + "]", *(f"{_key(k)} = {_value(v)}" for k, v in plain)]
+    for name, sub in subs:
+        _policy_tables(sub, [*path, name], out)
+
+
+def _policy(raw: dict | None) -> tuple[list[str], list[str]]:
+    """The policy keys as TOML: the plain ones (they go before the first table) and the tables."""
+    raw = raw or {}
+    plain = [f"{k} = {_value(v)}" for k, v in raw.items() if not isinstance(v, dict)]
+    tables: list[str] = []
+    for name, sub in raw.items():
+        if isinstance(sub, dict):
+            _policy_tables(sub, [name], tables)
+    return plain, tables
+
+
+def _carried(path: Path) -> dict:
+    """The policy keys of the file about to be rewritten. A file that cannot be read is never written over:
+    the policy in it could not be kept."""
+    raw = read_toml(path)
+    return {k: raw[k] for k in POLICY_KEYS if k in raw}
+
+
+def dumps_global(cfg: dict, policy: dict | None = None) -> str:
+    plain, tables = _policy(policy)
     out = ["# shapa hierarchy: edited by `shapa hierarchy`, rewritten whole on every change.",
            f"global_store = {_q(cfg['global_store'])}", f"levels = {_array(cfg['levels'])}",
            f"types = {_array(cfg['types'])}"]
     for key in ("max_depth", "max_children"):
         if cfg[key] is not None:
             out.append(f"{key} = {cfg[key]}")
+    out += plain
     _tables(cfg["tree"], [], out)
-    return "\n".join(out) + "\n"
+    return "\n".join(out + tables) + "\n"
 
 
 def _write(path: Path, text: str) -> None:
@@ -176,12 +254,13 @@ def save_global(root, cfg: dict) -> None:
     problems = check(cfg)
     if problems:
         raise HierarchyError(problems[0])
-    _write(Path(root if root is not None else config.global_root()) / CONFIG_NAME, dumps_global(cfg))
+    path = Path(root if root is not None else config.global_root()) / CONFIG_NAME
+    _write(path, dumps_global(cfg, _carried(path)))
 
 
 def load_repo(root) -> dict:
     """A repo wiki's own config: ``{type, global_access, read_stage}``."""
-    raw = _read(Path(root) / CONFIG_NAME)
+    raw = read_toml(Path(root) / CONFIG_NAME)
     typ = raw.get("type")
     if typ is not None and not (isinstance(typ, str) and NAME_RE.match(typ)):
         raise HierarchyError(f"type must be a name ({NAME_RE.pattern})")
@@ -198,7 +277,8 @@ def _stage_ok(n) -> bool:
     return isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= db.STAGE_MAX
 
 
-def dumps_repo(cfg: dict) -> str:
+def dumps_repo(cfg: dict, policy: dict | None = None) -> str:
+    plain, tables = _policy(policy)
     out = ["# this repo in the hierarchy: edited by `shapa repo type|stage|access`."]
     if cfg.get("type"):
         out.append(f"type = {_q(cfg['type'])}")
@@ -206,11 +286,12 @@ def dumps_repo(cfg: dict) -> str:
         out.append(f"global_access = {cfg['global_access']}")
     if cfg.get("read_stage"):
         out.append(f"read_stage = {cfg['read_stage']}")
-    return "\n".join(out) + "\n"
+    return "\n".join(out + plain + tables) + "\n"
 
 
 def save_repo(root, cfg: dict) -> None:
-    _write(Path(root) / CONFIG_NAME, dumps_repo(cfg))
+    path = Path(root) / CONFIG_NAME
+    _write(path, dumps_repo(cfg, _carried(path)))
 
 
 def init_repo(root, global_root=None) -> bool:
