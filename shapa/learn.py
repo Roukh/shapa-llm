@@ -803,26 +803,30 @@ def meta_applied_week(conn, now: datetime) -> int:
 
 
 def awaiting_activation(ss: list[Scope] | None = None, conn=None) -> list[dict]:
-    """Pending skill versions that a learned principle filed: ``[{skill, version, lesson}]``. Only
-    ``shapa skill activate`` makes one live."""
+    """Pending skill versions that a learned principle filed (``{skill, version, lesson}``) and pending workflow versions
+    that a principle or a correction filed (``{workflow, version, lesson}``). Only ``shapa skill activate`` and
+    ``shapa workflow activate`` make one live."""
+    from shapa import workflow
+
     out = []
     conns = [(None, conn)] if conn is not None else [(s, s.conn()) for s in (ss or [])]
     try:
         for _, c in conns:
-            for doc_id, source in c.execute("SELECT id, source FROM docs WHERE source LIKE 'lesson:R%'").fetchall():
+            for doc_id, source in c.execute("SELECT id, source FROM docs WHERE source LIKE 'lesson:R%' OR source LIKE 'lesson:I%'").fetchall():
                 d = db.get_doc(c, doc_id)
-                v = skills._from_doc(d) if d else None
+                w = workflow._from_doc(d) if d else None
+                v = w or (skills._from_doc(d) if d else None)
                 if v is None or v.status != "pending":
                     continue
                 row = db.get_row(c, source[len("lesson:"):])
-                if row is None or "principle" not in _tags(c, row.id):
+                if row is None or not (_tags(c, row.id) & ({"principle", "correction"} if w else {"principle"})):
                     continue
-                out.append({"skill": v.name, "version": v.version, "lesson": flatten(row.summary)})
+                out.append({("workflow" if w else "skill"): v.name, "version": v.version, "lesson": flatten(row.summary)})
     finally:
         if conn is None:
             for _, c in conns:
                 c.close()
-    return sorted(out, key=lambda x: (x["skill"], x["version"]))
+    return sorted(out, key=lambda x: (x.get("skill") or x["workflow"], x["version"]))
 
 
 def _unlearned_ids(conn, offset: int, n: int) -> list[str]:
@@ -1087,6 +1091,25 @@ def _candidates(ss: list[Scope], target: Scope, principle: str, serve: str, embe
     return sorted(out.values(), key=lambda c: (not c["churn"], c["id"]))
 
 
+def _find_workflow(ss: list[Scope], name: str) -> Scope:
+    from shapa import workflow
+
+    for s in ss:
+        c = s.conn()
+        try:
+            if workflow.versions(c, name):
+                return s
+        finally:
+            c.close()
+    raise db.LedgerError(f"no workflow {name!r} in scope: start it with `shapa workflow add`")
+
+
+def _find_named(ss: list[Scope], named: str) -> Scope:
+    """The wiki holding the skill or workflow a ``skill:NAME`` or ``workflow:NAME`` tag names."""
+    kind, _, name = named.partition(":")
+    return _find_workflow(ss, name) if kind == "workflow" else _find_skill(ss, name)
+
+
 def _find_skill(ss: list[Scope], name: str) -> Scope:
     for s in ss:
         c = s.conn()
@@ -1099,19 +1122,20 @@ def _find_skill(ss: list[Scope], name: str) -> Scope:
 
 
 def _parse_into(into: str | None, ss: list[Scope]) -> tuple[str | None, str | None, str | None]:
-    """``(rule id, wiki label, skill name)`` from ``R2``, ``global/R2``, ``repo/R2`` or ``skill:NAME``."""
+    """``(rule id, wiki label, named)`` from ``R2``, ``global/R2``, ``repo/R2``, ``skill:NAME`` or ``workflow:NAME``
+    (*named* is the whole ``skill:NAME`` or ``workflow:NAME`` tag)."""
     if not into:
         return None, None, None
     into = into.strip()
-    if into.startswith("skill:"):
-        return None, None, into[6:]
+    if into.startswith(("skill:", "workflow:")):
+        return None, None, into
     label = None
     if "/" in into:
         label, into = into.split("/", 1)
         if label not in ("global", "repo"):
-            raise db.LedgerError("--into is R<n>, global/R<n>, repo/R<n> or skill:NAME")
+            raise db.LedgerError("--into is R<n>, global/R<n>, repo/R<n>, skill:NAME or workflow:NAME")
     if not re.fullmatch(r"R[1-9]\d*", into):
-        raise db.LedgerError("--into is R<n>, global/R<n>, repo/R<n> or skill:NAME")
+        raise db.LedgerError("--into is R<n>, global/R<n>, repo/R<n>, skill:NAME or workflow:NAME")
     return into, label, None
 
 
@@ -1162,12 +1186,12 @@ def apply(cwd, issue_id: str, principle: str, *, scope: str = "global", into: st
                                  f"{row.id} stays recorded and pending until the week turns")
         rule_id, rule_label, skill_name = _parse_into(into, ss)
         sc = scope.strip()
-        if skill_name is None and sc.startswith("skill:"):
-            skill_name = sc[6:]
+        if skill_name is None and sc.startswith(("skill:", "workflow:")):
+            skill_name = sc
         elif skill_name is None and sc not in ("global", "repo"):
-            raise db.LedgerError("--scope is global (the default), repo (with --why), or skill:NAME")
+            raise db.LedgerError("--scope is global (the default), repo (with --why), skill:NAME or workflow:NAME")
         if skill_name is not None:
-            target = _find_skill(ss, skill_name)
+            target = _find_named(ss, skill_name)
         else:
             want = rule_label or sc
             target = next((s for s in ss if s.label == want), None)
@@ -1185,7 +1209,7 @@ def apply(cwd, issue_id: str, principle: str, *, scope: str = "global", into: st
         res = _apply_rule(ss, target, home, row, principle, text, why, serve, rule_id, new, skill_name, now, emb,
                          list(distinct_from or ()), supersedes=list(supersedes or ()), project=pkey)
         res["warnings"] = warnings
-        res["scope"] = f"skill:{skill_name}" if skill_name else target.label
+        res["scope"] = skill_name if skill_name else target.label
         group = [row.id]
         for (gid,) in hconn.execute("SELECT t.id FROM tags t WHERE t.tag = ?", (f"repeat-of:{row.id}",)).fetchall():
             if not _tags(hconn, gid) & {"learned", "dismissed"}:
@@ -1249,7 +1273,7 @@ def _apply_rule(ss, target: Scope, home: Scope, row: db.Row, principle: str, tex
                 if c["id"].startswith("skill:") or c["churn"]:
                     continue
                 r = db.get_row(conn, c["id"])
-                if r is not None and f"skill:{skill_name}" in _tags(conn, r.id) and \
+                if r is not None and skill_name in _tags(conn, r.id) and \
                         dice(pt, tokens(r.summary)) >= LEX_MERGE and not any(
                             opposite(principle, x) for x in statements_of(r)):
                     chosen = r
@@ -1280,7 +1304,7 @@ def _apply_rule(ss, target: Scope, home: Scope, row: db.Row, principle: str, tex
         key = f"{row.id} {wiki_key} {(row.created or stamp)[:10]}"
         claim = "".join(f"[distinct from {x.strip()[:20]}] " for x in (distinct_from or ())[:3] if x.strip())
         entry_line = f"- {key}: {claim}{text[:140]}"
-        extra = [f"skill:{skill_name}"] if skill_name else []
+        extra = [skill_name] if skill_name else []
         if chosen is None:
             conflicts = []
             for r in (rules or {r.id: r for r in db.rows(conn, "R")}).values():
@@ -1325,14 +1349,14 @@ def _apply_rule(ss, target: Scope, home: Scope, row: db.Row, principle: str, tex
             mapping["revisions:"] = _count(tg, "revisions:") + 1
         # the 100-tag cap of a record is checked before anything is written: a refused merge changes nothing
         after = {t for t in tg if not any(t.startswith(k) for k in mapping)} | {"principle", f"serves:{serve}"}
-        after |= {f"{k}{v}" for k, v in mapping.items()} | ({f"skill:{skill_name}"} if skill_name else set())
+        after |= {f"{k}{v}" for k, v in mapping.items()} | ({skill_name} if skill_name else set())
         if len(after) > db.MAX_TAGS:
             raise db.LedgerError(f"{chosen.id} carries {len(tg)} tags and a record holds at most {db.MAX_TAGS}: "
                                  "file the principle with --new")
         db.update_row(conn, chosen.id, body=_join_body(head, ev))
         _set_tags(conn, chosen.id, mapping, extra=["principle", f"serves:{serve}"])
-        if skill_name and f"skill:{skill_name}" not in tg:
-            db.tag(conn, chosen.id, [f"skill:{skill_name}"])   # files the pending version, once
+        if skill_name and skill_name not in tg:
+            db.tag(conn, chosen.id, [skill_name])   # files the pending version, once
         gone = retire(ss, target, conn, olds, chosen.id)
         _post_write(target, chosen.id, now)
         return {"action": "merged", "target": chosen.id, "wiki": target.label, "conflicts": [],
@@ -1911,7 +1935,10 @@ def _print_pending(res: dict) -> None:
     for c in res["churn"]:
         print(f"{c['wiki']}/{c['id']} {c['summary']}  <{c['note']}; revised {c['revisions']}x, violated {c['violations']}x>")
     for a in res["awaiting_activation"]:
-        print(f"skill {a['skill']} v{a['version']} awaits activation (`shapa skill activate`): {a['lesson']}")
+        if "workflow" in a:
+            print(f"workflow {a['workflow']} v{a['version']} awaits activation (`shapa workflow activate`): {a['lesson']}")
+        else:
+            print(f"skill {a['skill']} v{a['version']} awaits activation (`shapa skill activate`): {a['lesson']}")
 
 
 def run_learn(argv: list[str]) -> int:
@@ -1926,9 +1953,9 @@ def run_learn(argv: list[str]) -> int:
     ap = add("apply", help="record the principle a correction implies")
     ap.add_argument("issue")
     ap.add_argument("--principle", required=True)
-    ap.add_argument("--scope", default="global", help="global (default), repo (needs --why) or skill:NAME")
+    ap.add_argument("--scope", default="global", help="global (default), repo (needs --why), skill:NAME or workflow:NAME")
     ap.add_argument("--why", default="")
-    ap.add_argument("--into", default=None, help="merge into this rule (R<n>, global/R<n>, repo/R<n>) or skill:NAME")
+    ap.add_argument("--into", default=None, help="merge into this rule (R<n>, global/R<n>, repo/R<n>), or file a lesson for skill:NAME or workflow:NAME")
     ap.add_argument("--new", action="store_true", help="no listed candidate covers it")
     ap.add_argument("--distinct-from", action="append", default=[], metavar="R<n>",
                     help="with --new: a principle near this one (a churned one included) is about a different "

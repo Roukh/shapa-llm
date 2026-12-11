@@ -234,7 +234,7 @@ export function lessonFromRow(repo: Repo, wiki: string, row: Stored, device: str
     const vs = heads.filter((h) => h.name === name).sort((a, b) => a.version - b.version);
     const last = vs[vs.length - 1];
     if (!last) continue;
-    if (repo.lessonFiled(wiki, name, row.id)) continue;
+    if (repo.lessonFiled(wiki, `skill:${name}`, row.id)) continue;
     if (vs.filter((h) => h.status === "pending").length >= MAX_PENDING) continue; // the review queue is full
     const stored = repo.get(wiki, last.id);
     const base = stored ? toVersion(stored) : null;

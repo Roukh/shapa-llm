@@ -130,6 +130,10 @@ class Scopes:
     folders: list[str] = field(default_factory=list)
     #: the records that carry NO scope tag (``shapa scope load --unscoped``): no scope names them, so no hook ever asks for them
     unscoped: bool = False
+    #: the role (``orchestrator`` or ``subagent``) and agent name the load is for: a workflow bound to a role or an agent loads
+    #: only for it (``workflow.applies``); neither is a scope, so they change no key and no record that is not a workflow
+    role: str | None = None
+    agent: str | None = None
 
     def keys(self) -> list[str]:
         """``action:build``, ``service:api``, ``folder:hosted/src``: the tags a record carries for them, in a fixed order."""
@@ -137,16 +141,21 @@ class Scopes:
                 *(db.FOLDER_PREFIX + f for f in self.folders)]
 
     def __bool__(self) -> bool:
-        return bool(self.actions or self.services or self.folders or self.unscoped)
+        return bool(self.actions or self.services or self.folders or self.unscoped or self.role or self.agent)
+
+    def who_keys(self) -> list[str]:
+        """``role:subagent`` and ``agent:builder``: the tags a workflow written for the caller alone carries."""
+        return [*([db.ROLE_PREFIX + self.role] if self.role else []), *([db.AGENT_PREFIX + self.agent] if self.agent else [])]
 
     def label(self) -> str:
-        return "unscoped" if self.unscoped else " ".join(self.keys())
+        return "unscoped" if self.unscoped else " ".join([*self.keys(), *self.who_keys()])
 
     def flags(self) -> str:
         if self.unscoped:
             return "--unscoped"
         return " ".join([*(f"--action {a}" for a in self.actions), *(f"--service {s}" for s in self.services),
-                         *(f"--folder {f}" for f in self.folders)])
+                         *(f"--folder {f}" for f in self.folders), *([f"--role {self.role}"] if self.role else []),
+                         *([f"--agent {self.agent}"] if self.agent else [])])
 
 
 def _uniq(items) -> list[str]:
@@ -159,7 +168,9 @@ def valid(scopes: Scopes) -> Scopes:
         [a for a in _uniq(scopes.actions) if a in db.ACTIONS],
         [s for s in _uniq(scopes.services) if db._SERVICE_RE.fullmatch(s) and len(db.SERVICE_PREFIX + s) <= 80],
         [f for f in _uniq(scopes.folders) if db._FOLDER_RE.fullmatch(f) and len(db.FOLDER_PREFIX + f) <= 80
-         and not any(p in (".", "..") for p in f.split("/"))], scopes.unscoped)
+         and not any(p in (".", "..") for p in f.split("/"))], scopes.unscoped,
+        scopes.role if scopes.role in db.ROLES else None,
+        scopes.agent if scopes.agent and db._SERVICE_RE.fullmatch(scopes.agent) else None)
 
 
 _ENV = re.compile(r"^(?:\w+=\S*\s+)+")
@@ -411,7 +422,8 @@ def _scoped_ids(conn: sqlite3.Connection) -> set[str]:
     """Ids that carry a scope tag, or stage 0 (the session start has those)."""
     return {r[0] for r in conn.execute(
         "SELECT DISTINCT id FROM tags WHERE (tag >= 'action:' AND tag < 'action;') OR (tag >= 'service:' AND tag < 'service;') "
-        "OR (tag >= 'folder:' AND tag < 'folder;') OR tag = 'stage:0'")}
+        "OR (tag >= 'folder:' AND tag < 'folder;') OR (tag >= 'role:' AND tag < 'role;') OR (tag >= 'agent:' AND tag < 'agent;') "
+        "OR tag = 'stage:0'")}
 
 
 def _active_version_ids(conn: sqlite3.Connection) -> set[str]:
@@ -437,12 +449,21 @@ def unscoped_count(conn: sqlite3.Connection) -> int:
     return n + len([i for i in _active_version_ids(conn) if i not in scoped])
 
 
+def _workflow_fits(tag_list, scopes: Scopes) -> bool:
+    """A workflow bound to a role or an agent (J316) loads only for that role and agent; its action, service and folder tags
+    are the load's own business (a record loads when ANY of them is active), so they are not tested again here."""
+    from shapa import workflow
+
+    roles, agents = workflow._who_of(tag_list)
+    return (not roles or scopes.role in roles) and (not agents or scopes.agent in agents)
+
+
 def records_for(roots, scopes: Scopes) -> list[dict]:
     """Every record tagged for any of *scopes*: a rule, a memory, the active version of a skill or workflow, of the global
     wiki and the repo wiki, none at stage 0 (the session start carries those). Each is ``{id, wiki, kind, rev, lines}``,
     in a fixed order: global before repo, rules, memories, skills, workflows, then by number."""
-    keys = scopes.keys()
-    if not keys and not scopes.unscoped:
+    keys, who = scopes.keys(), scopes.who_keys()
+    if not keys and not who and not scopes.unscoped:
         return []
     out: list[dict] = []
     for wr in sorted(roots, key=lambda r: r.kind != "global"):
@@ -456,7 +477,11 @@ def records_for(roots, scopes: Scopes) -> list[dict]:
             if scopes.unscoped:
                 found = set(unscoped_ids(conn))
             else:
-                found = {r[0] for r in conn.execute(f"SELECT id FROM tags WHERE tag IN ({','.join('?' * len(keys))})", keys)}
+                found = {r[0] for r in conn.execute(f"SELECT id FROM tags WHERE tag IN ({','.join('?' * len(keys))})", keys)} if keys else set()
+                # a workflow written for a role or an agent alone (no action, service or folder tag) is brought by that role or agent
+                for (rid,) in conn.execute(f"SELECT DISTINCT id FROM tags WHERE id >= 'D' AND id < 'E' AND tag IN ({','.join('?' * len(who))})", who) if who else ():
+                    if not any(t.startswith((db.ACTION_PREFIX, db.SERVICE_PREFIX, db.FOLDER_PREFIX)) for t in db._tags_of(conn, rid)):
+                        found.add(rid)
             ids = sorted(found, key=lambda i: ("RMD".find(i[:1]), int(i[1:] or 0)))
             for rid in ids:
                 tag_list = db._tags_of(conn, rid)
@@ -469,6 +494,8 @@ def records_for(roots, scopes: Scopes) -> list[dict]:
                     lines = _block(wr.kind, db.KIND_NAMES[row.kind], rid, tag_list, row.summary, row.body, row.source)
                 elif rid[:1] == db.DOC_KIND:
                     if "status:active" not in tag_list or not (db.SKILL_TAG in tag_list or db.WORKFLOW_TAG in tag_list):
+                        continue
+                    if db.WORKFLOW_TAG in tag_list and not scopes.unscoped and not _workflow_fits(tag_list, scopes):
                         continue
                     doc = db.get_doc(conn, rid)
                     if doc is None:
@@ -684,7 +711,8 @@ def hook(data: dict) -> str:
 
 
 def _scopes_from_args(args) -> Scopes:
-    return Scopes(list(args.action or []), list(args.service or []), list(args.folder or []), bool(getattr(args, "unscoped", False)))
+    return Scopes(list(args.action or []), list(args.service or []), list(args.folder or []), bool(getattr(args, "unscoped", False)),
+                  getattr(args, "role", None), getattr(args, "agent", None))
 
 
 def run_scope(argv: list[str]) -> int:
@@ -710,6 +738,8 @@ def run_scope(argv: list[str]) -> int:
     ld.add_argument("--service", action="append")
     ld.add_argument("--folder", action="append")
     ld.add_argument("--unscoped", action="store_true", help="the records that carry no scope tag (the ones no load brings)")
+    ld.add_argument("--role", choices=list(db.ROLES), help="the role loading: a workflow bound to a role loads only for it")
+    ld.add_argument("--agent", help="the agent loading: a workflow bound to an agent loads only for it")
     ld.add_argument("--page", type=int, default=1)
     ld.add_argument("--json", action="store_true")
     args = p.parse_args(argv)

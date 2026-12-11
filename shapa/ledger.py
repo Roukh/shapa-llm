@@ -965,7 +965,11 @@ def record_correction(prompt: str, *, cwd=None, session: str = "",
         if before:
             body += f"\nAgent before: {before}"
         first = re.split(r"(?<=[.!?])\s+", text.strip(), maxsplit=1)[0]
-        rid, created = db.add_row(conn, "I", first, body, tags=["correction"] + ([] if strong else ["soft"]),
+        from shapa import workflow
+
+        # a correction that writes `workflow:NAME` for a workflow that exists is feedback for it: a pending version is filed
+        rid, created = db.add_row(conn, "I", first, body,
+                                  tags=["correction"] + ([] if strong else ["soft"]) + workflow.named_in(conn, text),
                                   about=claimed, source="correction" if hook else "correction:manual",
                                   session=(session or "")[:8], now=now)
     except Exception:
