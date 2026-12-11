@@ -7,10 +7,16 @@
     shapa remote status [--check] [--json]   (--check exits 0 logged in, 1 logged out or unreachable, 2 token not readable here)
     shapa remote devices [--revoke ID | --revoke-all | --reverify ID | --delete-client ID]
     shapa remote devices --mint NAME --env-file PATH --env-var VAR [--reach baseline|full]
-                         [--wikis KEYS] [--scopes read,write]
+                         [--wikis KEYS] [--scopes read,write] [--profile NAME [PROFILE FLAGS]]
+    shapa remote devices --profile NAME|none --device ID [--tools-allow T,T] [--tools-deny T,T]
+                         [--kinds K,K] [--profile-wikis W,W] [--writes-per-hour N]
+    shapa remote devices --profiles        (the built-in profiles, from this install: no server call)
     shapa remote reverify                  (this machine's device: owner key + a one-time code)
     shapa remote totp enroll | confirm | status
+    shapa remote wikis [--json]            (the hosted wikis)
+    shapa remote wikis --delete KEY [--force]   (remove one: owner key + a one-time code; never the global wiki)
     shapa remote events [--limit N] [--device ID] [--json]
+    shapa remote events --calls [--outcome ok|denied|quota|gate|error] [--limit N] [--device ID] [--json]
     shapa remote logout
 
 The login lives in ``~/.shapa`` (``$SHAPA_REMOTE_DIR``): ``remote.json`` (url,
@@ -41,7 +47,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-from shapa import db, remotesync, sync, syncstate
+from shapa import db, profiles, remotesync, sync, syncstate
 from shapa.remotehttp import Client, RemoteError, check_url, clean_text
 
 OWNER_KEY_ENV = "SHAPA_OWNER_KEY"
@@ -194,7 +200,7 @@ def cmd_sync(args) -> int:
     else:
         for r in results:
             _print_result(r)
-    return 1 if any(r.status in ("error", "busy", "needs-key") for r in results) else 0
+    return 1 if any(r.status in ("error", "busy", "needs-key", "clone") for r in results) else 0
 
 
 # --- status / devices -----------------------------------------------------------
@@ -250,6 +256,11 @@ def cmd_status(args) -> int:
                    token="readable" if creds else "present, not readable here")
         rdir = syncstate.remote_dir()
         for root in remotesync.wikis_in_scope(args.cwd, args.all):
+            primary = None if remotesync.is_global(root) else remotesync.clone_of(root, named=remotesync.is_named(root, rdir=rdir))
+            if primary is not None:
+                out["wikis"].append({"key": None, "name": remotesync.folder_name(root), "path": str(root),
+                                     "pending": None, "last_sync": None, "clone_of": str(primary)})
+                continue
             key = remotesync.wiki_key(root, rdir=rdir)
             if key is None:
                 out["wikis"].append({"key": None, "name": remotesync.folder_name(root),
@@ -280,6 +291,9 @@ def cmd_status(args) -> int:
     if out["global_store"] == "hosted":
         print("global wiki: a cache of the hosted store (global_store = hosted)")
     for w in out["wikis"]:
+        if w.get("clone_of"):
+            print(f"  {w['name']}: a clone of {clean_text(w['clone_of'], 200)} (its wiki is a copy: sync from there)")
+            continue
         if w.get("needs_key"):
             print(f"  {w['name']}: needs --key (no git origin; run `shapa remote sync --key KEY` once)")
             continue
@@ -352,6 +366,77 @@ def _write_env_file(path: Path, var: str, token: str) -> None:
     syncstate.atomic_write(path, _set_env_line(existing, var, token), 0o600)
 
 
+_PROFILE_FLAGS = (("tools_allow", "tools_allow"), ("tools_deny", "tools_deny"), ("kinds", "kinds"),
+                  ("profile_wikis", "wikis"), ("writes_per_hour", "writes_per_hour"))
+
+
+def _names(text: str) -> list[str]:
+    return [t for t in re.split(r"[,\s]+", text) if t]
+
+
+def _profile_spec(args) -> dict | None:
+    """The profile the operator asked for as the Worker takes it (``{name, ...overrides}``), checked here first with the same
+    rules the Worker applies again; ``None`` when no profile flag was given. A profile only narrows a device: a device that
+    is given none keeps the reach its credential has."""
+    overrides: dict = {}
+    for attr, field in _PROFILE_FLAGS:
+        value = getattr(args, attr, None)
+        if value is None:
+            continue
+        if field == "writes_per_hour":
+            overrides[field] = None if str(value) == "none" else value
+        elif field in ("tools_allow", "kinds", "wikis") and value == "all":
+            overrides[field] = None
+        else:
+            overrides[field] = _names(value)
+    if args.profile is None:
+        if overrides:
+            raise UsageError("--tools-allow, --tools-deny, --kinds, --profile-wikis and --writes-per-hour go with --profile NAME")
+        return None
+    if args.profile == "none":
+        if overrides:
+            raise UsageError("--profile none lifts the profile: it takes no other profile flag")
+        return {"name": "none"}
+    try:
+        profiles.resolve(args.profile, overrides)
+    except profiles.ProfileError as e:
+        raise UsageError(str(e)) from None
+    return {"name": args.profile, **overrides}
+
+
+def _describe_profile(p: dict) -> str:
+    def lst(v):
+        return "all" if v is None else (",".join(str(x) for x in v) or "none")
+    cap = "unlimited" if p.get("writes_per_hour") is None else str(p["writes_per_hour"])
+    return (f"profile {clean_text(p.get('name', '?'), 32)}: tools {lst(p.get('tools_allow'))}"
+            f" minus {lst(p.get('tools_deny')) if p.get('tools_deny') else 'none'}, kinds {lst(p.get('kinds'))},"
+            f" wikis {lst(p.get('wikis'))}, writes/hour {cap}")
+
+
+def cmd_profile(args, admin: Client, spec: dict) -> int:
+    """Narrow one device with a profile, or lift it (owner key and a one-time code, like every change of a device's access)."""
+    if not args.device or not _ID_RE.match(args.device):
+        raise UsageError("--profile needs --device ID (the id `shapa remote devices` lists)")
+    body = {"profile": None if spec["name"] == "none" else spec}
+    out = admin.request("PUT", f"/admin/devices/{args.device}/profile", body, timeout=15, headers=_step_up())
+    device = out.get("device") if isinstance(out.get("device"), dict) else {}
+    p = device.get("profile")
+    if isinstance(p, dict):
+        print(f"{clean_text(args.device, 64)}  {_describe_profile(p)}")
+    else:
+        print(f"{clean_text(args.device, 64)}  no profile: the device has the reach its credential gives it")
+    return 0
+
+
+def cmd_profiles() -> int:
+    print("built-in profiles (a profile only narrows a device; none is set unless you set it):")
+    for name in sorted(profiles.PRESETS):
+        print(f"  {_describe_profile({'name': name, **profiles.PRESETS[name]})}")
+    print(f"tools: {', '.join(profiles.TOOLS)}")
+    print(f"kinds: {', '.join(profiles.KINDS)}")
+    return 0
+
+
 def cmd_mint(args, admin: Client) -> int:
     """Mint a device token and put it in an env file; the token is printed nowhere."""
     name, var = args.mint, args.env_var
@@ -370,6 +455,11 @@ def cmd_mint(args, admin: Client) -> int:
             raise UsageError("--wikis is a comma list of wiki keys, or `all`")
     path = _check_env_file(Path(args.env_file))  # before the server is asked: no token without a place for it
     body = {"name": name, "scopes": scopes, "reach": args.reach, "wikis": wikis}
+    spec = _profile_spec(args)
+    if spec is not None:
+        if spec["name"] == "none":
+            raise UsageError("--profile none lifts a profile: a minted device has none to lift")
+        body["profile"] = spec
     minted = admin.request("POST", "/admin/devices", body, timeout=15, headers=_step_up())
     token, device_id = minted.get("token"), minted.get("id")
     if not (isinstance(token, str) and _TOKEN_RE.match(token) and isinstance(device_id, str)
@@ -389,6 +479,8 @@ def cmd_mint(args, admin: Client) -> int:
 
 
 def cmd_devices(args) -> int:
+    if args.profiles:
+        return cmd_profiles()
     creds = syncstate.load_credentials()
     url = check_url(args.url) if args.url else (creds.url if creds else None)
     if url is None:
@@ -398,6 +490,11 @@ def cmd_devices(args) -> int:
     admin = Client(url, _owner_key(), transport=TRANSPORT)
     if args.mint is not None:
         return cmd_mint(args, admin)
+    spec = _profile_spec(args)
+    if spec is not None:
+        return cmd_profile(args, admin, spec)
+    if args.device:
+        raise UsageError("--device goes with --profile")
     if args.revoke:
         if not _ID_RE.match(args.revoke):
             raise UsageError("not a device id")
@@ -428,8 +525,10 @@ def cmd_devices(args) -> int:
             reach = f" {clean_text(d['reach'], 10)}" if d.get("reach") in REACHES else ""
             until = f" verified until {clean_text(d['verify_expires'], 25)}" if d.get("verify_expires") else \
                 ("" if d.get("revoked") else " NOT VERIFIED")
+            prof = d.get("profile")
+            narrowed = f" profile {clean_text(prof['name'], 32)}" if isinstance(prof, dict) and isinstance(prof.get("name"), str) else ""
             print(f"{clean_text(d.get('id', '?'), 64)}  {clean_text(d.get('name', ''), 60)}  "
-                  f"{scopes}{reach}{state}{until}")
+                  f"{scopes}{reach}{narrowed}{state}{until}")
     return 0
 
 
@@ -478,6 +577,37 @@ def _reverify(admin: Client, device_id: str) -> int:
     device = out.get("device") if isinstance(out.get("device"), dict) else {}
     until = f" until {clean_text(device['verify_expires'], 25)}" if device.get("verify_expires") else ""
     print(f"verified {clean_text(device_id, 64)}{until}")
+    return 0
+
+
+def cmd_wikis(args) -> int:
+    """The hosted wikis (a device token is enough), or with ``--delete KEY`` remove one: the owner key and a one-time code, both
+    from the environment or a hidden prompt, never argv. The Worker refuses the global wiki, and a wiki a repo node of the hierarchy
+    names unless ``--force`` (which removes that node document too)."""
+    if args.force and not args.delete:
+        raise UsageError("--force goes with --delete")
+    if args.delete is not None:
+        if not remotesync.KEY_RE.match(args.delete):
+            raise UsageError("not a wiki key (lowercase letters, digits, . _ -, at most 64)")
+        admin = Client(_admin_url(args), _owner_key(), transport=TRANSPORT)
+        out = admin.request("DELETE", f"/admin/wikis/{args.delete}" + ("?force=1" if args.force else ""), timeout=30,
+                            headers=_step_up())
+        records = out.get("records") if isinstance(out.get("records"), int) else 0
+        print(f"removed {clean_text(args.delete, 64)} ({records} records" + (", and its node document" if out.get("node") is True else "") + ")")
+        return 0
+    wikis = _client(_creds()).request("GET", "/v1/wikis", timeout=15).get("wikis")
+    if not isinstance(wikis, list):
+        raise RemoteError("unexpected wiki list from the server")
+    keep = ("key", "name", "kind", "origin", "created", "counts", "path", "type")
+    rows = [{k: w[k] for k in keep if k in w} for w in wikis if isinstance(w, dict)]
+    if args.json:
+        print(json.dumps([{k: (clean_text(v, 300) if isinstance(v, str) else v) for k, v in r.items()} for r in rows]))
+        return 0
+    for r in rows:
+        counts = r.get("counts") if isinstance(r.get("counts"), dict) else {}
+        held = ", ".join(f"{clean_text(k, 20)} {v}" for k, v in counts.items() if isinstance(v, int))
+        print(f"{clean_text(r.get('key', '?'), 64):<24} {clean_text(r.get('kind', ''), 8):<7} "
+              f"{clean_text(r.get('origin', '') or '-', 80)}  {held}")
     return 0
 
 
@@ -545,11 +675,38 @@ def _totp_confirm(admin: Client) -> int:
 
 # --- the audit log -----------------------------------------------------------------------------
 
+CALL_OUTCOMES = ("ok", "denied", "quota", "gate", "error")
+
+
+def cmd_calls(args, admin: Client) -> int:
+    """The per-call log (``hosted/src/calls.ts``): what each device called and how it ended, apart from the security events."""
+    path = f"/admin/calls?limit={int(args.limit)}" + (f"&device={args.device}" if args.device else "") \
+        + (f"&outcome={args.outcome}" if args.outcome else "")
+    calls = admin.request("GET", path, timeout=15).get("calls")
+    if not isinstance(calls, list):
+        raise RemoteError("unexpected call list from the server")
+    rows = [c for c in calls if isinstance(c, dict)]
+    if args.json:
+        keep = ("id", "ts", "device", "tool", "wiki", "outcome", "code", "detail", "ip", "country", "session")
+        print(json.dumps([{k: clean_text(c.get(k, ""), 200) for k in keep} for c in rows]))
+        return 0
+    for c in rows:
+        what = clean_text(c.get("outcome", ""), 8) + (f" {clean_text(c['code'], 24)}" if c.get("code") else "")
+        print(f"{clean_text(c.get('ts', ''), 25)}  {clean_text(c.get('device', '') or '-', 16):<16} "
+              f"{clean_text(c.get('tool', ''), 32):<14} {clean_text(c.get('wiki', '') or '-', 32):<12} {what}"
+              + (f"  {clean_text(c['detail'], 120)}" if c.get("detail") else ""))
+    return 0
+
+
 def cmd_events(args) -> int:
     admin = Client(_admin_url(args), _owner_key(), transport=TRANSPORT)
-    path = f"/admin/events?limit={int(args.limit)}" + (f"&device={args.device}" if args.device else "")
     if args.device and not _ID_RE.match(args.device):
         raise UsageError("not a device id")
+    if args.outcome and not args.calls:
+        raise UsageError("--outcome goes with --calls")
+    if args.calls:
+        return cmd_calls(args, admin)
+    path = f"/admin/events?limit={int(args.limit)}" + (f"&device={args.device}" if args.device else "")
     events = admin.request("GET", path, timeout=15).get("events")
     if not isinstance(events, list):
         raise RemoteError("unexpected event list from the server")
@@ -613,6 +770,22 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --mint: the file that gets VAR=<token> (mode 0600; not a symlink, "
                          "not tracked by git; other lines are kept)")
     dv.add_argument("--env-var", default=None, metavar="VAR", help="with --mint: the variable name")
+    dv.add_argument("--profile", default=None, metavar="NAME",
+                    help="narrow a device with a built-in profile (--profiles lists them), or `none` to lift it; "
+                         "with --device ID, or with --mint. Needs a one-time code. A device has none unless you set it")
+    dv.add_argument("--device", default=None, metavar="ID", help="with --profile: the device")
+    dv.add_argument("--profiles", action="store_true", help="list the built-in profiles (no server call)")
+    dv.add_argument("--tools-allow", dest="tools_allow", default=None, metavar="T,T",
+                    help="with --profile: replace its allowed tools (`all` for every tool)")
+    dv.add_argument("--tools-deny", dest="tools_deny", default=None, metavar="T,T",
+                    help="with --profile: replace its denied tools")
+    dv.add_argument("--kinds", default=None, metavar="K,K",
+                    help="with --profile: replace the record kinds it may write (`all` for every kind)")
+    dv.add_argument("--profile-wikis", dest="profile_wikis", default=None, metavar="W,W",
+                    help="with --profile: the wikis it may use, inside the device's own (`all`: no further limit)")
+    dv.add_argument("--writes-per-hour", dest="writes_per_hour", default=None, metavar="N",
+                    type=lambda v: v if v == "none" else int(v),
+                    help="with --profile: writes an hour (0 none, `none` unlimited)")
     sub.add_parser("reverify", help="verify this machine's device again (owner key and a one-time code)")
     tp = sub.add_parser("totp", help="the second factor: enroll, confirm, status (needs the owner key)")
     tp.add_argument("action", choices=("enroll", "confirm", "status"))
@@ -620,8 +793,16 @@ def build_parser() -> argparse.ArgumentParser:
     ev = sub.add_parser("events", help="the audit log, 90 days (needs the owner key)")
     ev.add_argument("--limit", type=int, default=50)
     ev.add_argument("--device", default=None, metavar="ID")
+    ev.add_argument("--calls", action="store_true",
+                    help="the per-call log instead (every call a device made, 30 days): tool, wiki, outcome")
+    ev.add_argument("--outcome", default=None, choices=CALL_OUTCOMES, help="with --calls: only calls that ended so")
     ev.add_argument("--url", default=None)
     ev.add_argument("--json", action="store_true")
+    wk = sub.add_parser("wikis", help="list the hosted wikis, or --delete KEY one (the owner key and a one-time code)")
+    wk.add_argument("--delete", default=None, metavar="KEY", help="remove a hosted wiki and its records (never the global wiki)")
+    wk.add_argument("--force", action="store_true", help="with --delete: also a wiki that a repo node of the hierarchy names, and that node document")
+    wk.add_argument("--url", default=None)
+    wk.add_argument("--json", action="store_true")
     sub.add_parser("logout", help="forget the stored login")
     sub.add_parser("mcp", help="the hosted MCP URL when logged in and global_store is hosted (for installers)")
     return p
@@ -629,7 +810,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 _COMMANDS = {"login": cmd_login, "sync": cmd_sync, "status": cmd_status, "devices": cmd_devices,
              "logout": cmd_logout, "mcp": cmd_mcp, "reverify": cmd_reverify, "totp": cmd_totp,
-             "events": cmd_events}
+             "events": cmd_events, "wikis": cmd_wikis}
 
 
 def run(argv: list[str]) -> int:

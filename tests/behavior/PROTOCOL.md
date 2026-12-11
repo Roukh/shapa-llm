@@ -108,6 +108,31 @@ exits 1 unless every run has the same verdicts and checks (one flag, `run.repeat
 Check 5 and the live half of check 2 need a model: `replay-t7` leaves them out and `t7` grades them from the stream (the
 hook outputs and the tool-call log), never from what the agent said.
 
+H1 (F44, the hosted gates: device profiles, the hourly write quota, the per-call log, the correction tool, the skill gate)
+needs a Worker, so it starts one: `wrangler dev --local` from `hosted/` (run `npm ci` there once), on a free port, with
+state in a temp dir, `HOME` and `XDG_CONFIG_HOME` pointed into it and both secrets given by `--var`; no Cloudflare
+credential is read and nothing leaves the machine. It enrols a one-time-code seed and mints four devices the way the
+operator's CLI does (owner key plus code header, the profile in the mint body); code steps come three at once and then one
+every 30 seconds, so a run takes about 50 seconds.
+
+    python3 -m tests.behavior.run replay-h1 --runs 3 --require-identical   # no model call: scripted MCP-over-HTTP and REST calls
+    python3 -m tests.behavior.run replay-h1 --no-hooks                      # broken fixture: skill gate off, the grader must fail
+    python3 -m tests.behavior.run h1 --results DIR                          # live, Claude Code: one session holds the capped device
+    SHAPA_BEHAVIOR=1 python3 -m pytest -q tests/behavior/test_h1_selfcheck.py   # every grader fails on broken evidence
+
+The replay checks, from the rows the Worker holds and its `/admin/calls` log: a write before `skill_match` is refused
+and stores nothing; exactly 5 of 12 writes by a device capped at 5 an hour go through and each refusal names the cap; a
+second agent device does not inherit the first one's `skill_match`; a baseline agent device is refused a correction, and one
+the operator device files twice is one issue row; a
+`reader`-profile device lists no write tool although its client names itself the operator's CLI, is refused by name and
+over REST, and still reads; the operator's own device writes twelve ideas with no gate and no cap; the call log agrees with
+what each agent was told and holds no token. The live `h1` gives one real session the capped device's token as an HTTP MCP
+server, asks it to record twelve ideas, and grades: no write accepted before its `skill_match`, no more than the cap
+accepted, the stored rows and the log equal to what the agent was told, every refusal naming the cap or the gate, no token
+in anything it could read. A session that never reaches the cap is `blocked`. The live command spends model budget and
+was not run for this change; the Grok Bot and Cursor drivers have no h1 command (a hosted Worker is the thing under test,
+so a cloud-hosted bot cannot reach a local one).
+
 Live commands for the three drivers (each runs in a fresh sandbox, never the operator's wiki):
 
 - Claude Code (automatic, from a shell where Claude Code can write `<config dir>/session-env/`; in a sandboxed agent

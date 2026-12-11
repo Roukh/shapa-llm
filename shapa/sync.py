@@ -42,7 +42,7 @@ STATUSES = ("accepted", "noop", "rejected", "renamed")
 @dataclass
 class SyncResult:
     key: str
-    status: str = "ok"  # ok | unchanged | busy | skipped | error
+    status: str = "ok"  # ok | unchanged | busy | skipped | clone | needs-key | error
     sent_put: int = 0
     sent_del: int = 0
     received: int = 0
@@ -57,6 +57,7 @@ class SyncResult:
     notes: list = field(default_factory=list)  # (id, message): the server accepted it with a remark
     oversized: list = field(default_factory=list)  # ids skipped: over the server limit for a record
     notes_skipped: bool = False  # the checkout is off its default branch: no note files synced
+    primary: str = ""  # status "clone": the primary checkout this clone belongs to (its sync is run from there)
 
     def as_dict(self) -> dict:
         return {k: v for k, v in self.__dict__.items()}

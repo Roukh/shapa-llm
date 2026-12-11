@@ -12,6 +12,7 @@
                                                                       # through the proxy (two blank sessions per run)
     python3 -m tests.behavior.run t7 | replay-t7 [--runs 3 --require-identical] [--code DIR]   # F45: scopes, skills, update
     python3 -m tests.behavior.run c1 | replay-c1 [--runs 3 --require-identical]   # F40: shapa connect (live | command replayed)
+    python3 -m tests.behavior.run h1 | replay-h1 [--runs 3 --require-identical]   # F44: hosted gates against a local Worker
     python3 -m tests.behavior.run report                       # parity report over every recorded result (T5)
 
 Every billed session is counted in ``<results>/sessions.jsonl`` and a run refuses to start past
@@ -844,6 +845,43 @@ def cmd_replay_p1(args) -> int:
     return 0
 
 
+def _h1(args, live: bool) -> int:
+    """F44 hosted gates against the real Worker (``wrangler dev --local``, its own throwaway state): see hosted_h1.py.
+    ``replay-h1`` sends the scripted calls (no model); ``h1`` gives one real session the capped device's token."""
+    from . import hosted_h1 as h1
+    if live and not cc.claude_available():
+        print("BLOCKED: `claude` is not on PATH")
+        return 2
+    w = h1.Worker(gate=not args.no_hooks)     # --no-hooks: the broken fixture, a Worker with the skill gate off (a grader must fail)
+    try:
+        with w:
+            world = h1.build_world(w)
+            if not live:
+                v, run = h1.replay(world)
+                record(args, v, run, label="h1-replay")
+                return 0
+            sb = new_sandbox(args, h1.seed(), "h1")
+            run = run_one(args, sb, h1.PROJECT, [h1.PROMPT], "h1-flood", mcp_extra=h1.mcp_config(world))
+            record(args, h1.grade_live(world, run, h1.calls_log(world), h1.rows(world)), run, label="h1-flood")
+            if not args.keep:
+                sb.cleanup()
+            return 0
+    except h1.H1Error as e:
+        print(f"BLOCKED: the local Worker could not run: {e}")
+        return 2
+    finally:
+        if not args.keep:
+            w.cleanup()
+
+
+def cmd_h1(args) -> int:
+    return _h1(args, live=True)
+
+
+def cmd_replay_h1(args) -> int:
+    return _h1(args, live=False)
+
+
 def cmd_e1(args) -> int:
     return _e1(args, live=True)
 
@@ -1023,9 +1061,10 @@ def cmd_report(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tests.behavior.run")
-    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "t7", "c1", "g1", "p1", "e1", "d1", "f1", "report",
-                                    "regrade-t1", "regrade-t3", "replay-t1", "replay-t6", "replay-t7", "replay-c1", "replay-g1",
-                                    "replay-p1", "replay-e1", "replay-f1", "manual-prepare", "manual-mid", "manual-grade"])
+    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "t7", "c1", "g1", "p1", "e1", "d1", "f1", "h1",
+                                    "report", "regrade-t1", "regrade-t3", "replay-t1", "replay-t6", "replay-t7", "replay-c1",
+                                    "replay-g1", "replay-p1", "replay-e1", "replay-f1", "replay-h1", "manual-prepare",
+                                    "manual-mid", "manual-grade"])
     ap.add_argument("--runs", type=int, default=1, help="repeat the test this many times, each in a fresh sandbox")
     ap.add_argument("--require-identical", action="store_true",
                     help="with --runs: exit 1 unless every run has the same verdict and the same checks")
@@ -1052,7 +1091,8 @@ def main(argv=None) -> int:
           "p1": cmd_p1, "e1": cmd_e1, "d1": cmd_d1, "t7": cmd_t7, "replay-t7": cmd_replay_t7, "c1": cmd_c1, "replay-c1": cmd_replay_c1,
           "report": cmd_report, "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
           "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "replay-g1": cmd_replay_g1, "replay-p1": cmd_replay_p1,
-          "replay-e1": cmd_replay_e1, "f1": cmd_f1, "replay-f1": cmd_replay_f1, "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
+          "replay-e1": cmd_replay_e1, "f1": cmd_f1, "replay-f1": cmd_replay_f1, "h1": cmd_h1, "replay-h1": cmd_replay_h1,
+          "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
           "manual-grade": cmd_manual}[args.cmd]
     if args.runs <= 1:
         return fn(args)
