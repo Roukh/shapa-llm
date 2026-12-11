@@ -11,12 +11,16 @@ the policy is an ALLOWLIST of exact command shapes, not a filter of bad input:
   substitution or variable (``$``, a backtick) outside single quotes, a ``#`` that starts a word, or a control
   character is refused;
 - a line must be one of the shapes in ``ALLOWED`` (``row add|edit|rm|link|tag``, ``ledger add|edit|close|release``,
-  ``classify`` with ``--no-model`` or ``--dry-run``, ``learn dismiss``, ``save`` of a note type): the options of each
+  ``scope add|drop`` of a rule or memory, ``classify`` with ``--no-model`` or ``--dry-run``, ``learn dismiss``,
+  ``save`` of a note type): the options of each
   are listed in full and compared as exact tokens, so no abbreviation, ``--opt=value`` spelling or option placed
   before the verb reaches a command the table did not name; ``--cwd`` and ``--root`` must lie inside a registered
   wiki's checkout; a reserved tag (stage, skill, workflow, serial, rank, repo, the learning loop's) is refused
   wherever it sits; ``--verify``, ``--supersedes`` and every option that reads a path are in no shape; a
   ``ledger close`` runs with ``--no-verify`` added, so a stored verify command (a shell) never runs;
+- a line that names a stored record (``row edit|rm|tag|link``, ``scope add|drop``, ``ledger edit|close|release``,
+  ``learn dismiss``) is refused when that record, looked up by id in the wikis the line can reach, holds ``stage:0``
+  or ``stage-proposed:0``: the baseline is the operator's to change;
 - the whole file is read and checked before any line runs, and one refused line refuses the file.
 
 A failing line is reported and the run goes on unless ``--stop-on-error``. Exit 0 when every line ran clean, 1 when a
@@ -30,13 +34,16 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
+import sqlite3
 import stat
 import sys
 import unicodedata
 from dataclasses import dataclass, field
+from pathlib import Path
 
-from shapa import db, redact, registry
+from shapa import config, db, redact, registry
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 COMMAND_SHOWN = 120
@@ -47,7 +54,7 @@ PUNCTUATION = set("();<>|&")
 #: it does not name); this set only gives the refusal its clearer message.
 OPERATOR_NAMES = frozenset((
     "stage skill workflow doc policy connect harness remote env tool maintain update upgrade init hierarchy repo "
-    "batch hook lifecycle commit serve mcp scope serial heartbeat").split())
+    "batch hook lifecycle commit serve mcp serial heartbeat").split())
 
 
 class Refused(Exception):
@@ -164,6 +171,12 @@ class Shape:
     required: frozenset = frozenset()  # options the command cannot run without (argparse says so too)
     one_of: frozenset = frozenset()  # at least one of these flags must be given
     append: tuple = ()  # arguments the batch adds after the file's own
+    targets: tuple = ()  # positional indexes that name a stored record
+    targets_from: int | None = None  # ... and every positional from this index on
+    target_pattern: str | None = None  # a record id must match this, for a shape meant for some kinds only
+    scope_option: str = "--scope"  # the option that picks the wiki
+    default_scope: str | None = None  # the wiki the command uses when that option is absent (None: any in scope)
+    scope_family: bool = False  # positionals 1 and 2 are a scope family and its value
 
 
 SCOPES = ("repo", "global")
@@ -171,6 +184,8 @@ ROW_KINDS = ("M", "R", "I", "m", "r", "i")
 LEDGER_KINDS = ("F", "J", "T", "f", "j", "t", "human_task", "agent_task")
 LINK_RELATIONS = tuple(rel for rel in db.LINK_RELS if rel != "supersedes")
 SAVE_TYPES = ("memory", "rule", "issue", "decision", "idea", "human_task", "agent_task")
+SCOPE_FAMILIES = {"action": db.ACTION_PREFIX, "service": db.SERVICE_PREFIX, "folder": db.FOLDER_PREFIX}
+ROW_ID = re.compile(r"[RrMm][0-9]+")
 
 #: The command shapes wiki cleanup needs, and nothing else: a (command, verb) pair, or (command, None) for a
 #: command with no verb. Everything not here is refused.
@@ -180,20 +195,29 @@ ALLOWED: dict[tuple[str, str | None], Shape] = {
         {"--body": None, "--scope": SCOPES, "--tag": None, "--about": None, "--alias": None},
         repeat=frozenset({"--tag", "--about"}), tags=frozenset({"--tag"}), required=frozenset({"--scope"})),
     ("row", "edit"): Shape(
-        (1, 1), values={"--summary": None, "--body": None, "--alias": None, "--scope": SCOPES}),
-    ("row", "rm"): Shape((1, None), values={"--scope": SCOPES}),
-    ("row", "link"): Shape((3, 3), {1: LINK_RELATIONS}, {"--scope": SCOPES}),
-    ("row", "tag"): Shape((2, None), values={"--scope": SCOPES}, tag_positionals_from=1),
+        (1, 1), values={"--summary": None, "--body": None, "--alias": None, "--scope": SCOPES}, targets=(0,)),
+    ("row", "rm"): Shape((1, None), values={"--scope": SCOPES}, targets_from=0),
+    ("row", "link"): Shape((3, 3), {1: LINK_RELATIONS}, {"--scope": SCOPES}, targets=(0, 2)),
+    ("row", "tag"): Shape((2, None), values={"--scope": SCOPES}, tag_positionals_from=1, targets=(0,)),
+    # Scope tags are classification, so these two verbs of `scope` run, on a rule or memory named by its id (a skill
+    # version or workflow keeps the scopes the operator gave it). `scope` without --scope works on the global wiki.
+    ("scope", "add"): Shape(
+        (3, 3), {1: tuple(SCOPE_FAMILIES)}, {"--scope": SCOPES}, targets=(0,), target_pattern=ROW_ID,
+        default_scope="global", scope_family=True),
+    ("scope", "drop"): Shape(
+        (3, 3), {1: tuple(SCOPE_FAMILIES)}, {"--scope": SCOPES}, targets=(0,), target_pattern=ROW_ID,
+        default_scope="global", scope_family=True),
     ("ledger", "add"): Shape(
         (2, 2), {0: LEDGER_KINDS},
         {"--parent": None, "--body": None, "--scope": SCOPES, "--project": None}, tags=frozenset({"--project"})),
     ("ledger", "edit"): Shape(
-        (1, 1), values={"--title": None, "--body": None, "--parent": None, "--scope": SCOPES}),
+        (1, 1), values={"--title": None, "--body": None, "--parent": None, "--scope": SCOPES}, targets=(0,)),
     # `ledger close` runs the item's stored verify command (a shell) unless told not to. A batch never runs one.
     ("ledger", "close"): Shape(
-        (1, 1), values={"--reason": db.CLOSE_REASONS, "--ref": None, "--scope": SCOPES}, append=("--no-verify",)),
-    ("ledger", "release"): Shape((1, None), values={"--scope": SCOPES}),
-    ("learn", "dismiss"): Shape((1, 1), values={"--wiki": SCOPES}),
+        (1, 1), values={"--reason": db.CLOSE_REASONS, "--ref": None, "--scope": SCOPES}, append=("--no-verify",),
+        targets=(0,)),
+    ("ledger", "release"): Shape((1, None), values={"--scope": SCOPES}, targets_from=0),
+    ("learn", "dismiss"): Shape((1, 1), values={"--wiki": SCOPES}, targets=(0,), scope_option="--wiki"),
     ("classify", None): Shape(
         values={"--scope": ("global", "repo", "all")}, flags=frozenset({"--dry-run", "--no-model", "--json"}),
         one_of=frozenset({"--dry-run", "--no-model"})),
@@ -299,8 +323,11 @@ def _read_option(tokens: list[str], index: int, name: str, has_value: bool, inli
     return value, index + 1
 
 
-def _check_shape(command: str, verb: str | None, tokens: list[str], shape: Shape, early_cwd: list[str]) -> None:
+def _check_shape(command: str, verb: str | None, tokens: list[str], shape: Shape,
+                 early_cwd: list[str]) -> tuple[list[str], dict[str, str], list[str]]:
+    """Check *tokens* against *shape*; the positionals, the value of each option given and the directories named."""
     given: set[str] = set()
+    chosen: dict[str, str] = {}
     positionals: list[str] = []
     cwds = list(early_cwd)
     index = 0
@@ -324,6 +351,7 @@ def _check_shape(command: str, verb: str | None, tokens: list[str], shape: Shape
         if name == shape.path_option:
             cwds.append(value)
             continue
+        chosen[name] = value
         allowed = shape.values[name]
         if allowed is not None and value not in allowed:
             raise Refused(f"`{name} {value}` is not one of {', '.join(allowed)}")
@@ -349,6 +377,80 @@ def _check_shape(command: str, verb: str | None, tokens: list[str], shape: Shape
         raise Refused(f"`shapa {command}` in a batch needs {' or '.join(sorted(shape.one_of))}")
     for path in cwds:
         _check_cwd(path, shape.path_option)
+    return positionals, chosen, cwds
+
+
+def _check_scope_value(family: str, value: str) -> None:
+    """The scope tag a ``scope add|drop`` line would write is well formed, as the command itself checks it."""
+    try:
+        db.check_scope_tags([SCOPE_FAMILIES[family] + value.strip()], "R")
+    except db.LedgerError as error:
+        raise Refused(str(error))
+
+
+def _reachable_wikis(scope: str | None, cwds: list[str]) -> list[Path]:
+    """The wikis a command with this ``--scope`` (None: no scope given) may read or write from these directories."""
+    roots: list[Path] = []
+    if scope == "global":
+        roots.append(config.global_root())
+    else:
+        for cwd in cwds or [None]:
+            for wiki in config.wiki_roots(cwd):
+                if scope is None or wiki.kind == scope:
+                    roots.append(Path(wiki.path))
+        if scope is None:
+            roots.append(config.global_root())
+    seen: set[Path] = set()
+    return [root for root in roots if not (root in seen or seen.add(root))]
+
+
+def _baseline_hold(root: Path, ident: str) -> bool:
+    """Whether the record named *ident* (an id, or the alias of a row or document) in *root*'s database carries
+    ``stage:0`` or ``stage-proposed:0``. Read-only: the file is opened with ``mode=ro`` and never created or upgraded."""
+    path = db.db_path(root)
+    if not path.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error as error:
+        raise Refused(f"cannot check {ident} against the baseline: {error}")
+    try:
+        ids = {ident}
+        for table in ("mri", "docs"):
+            ids.update(row[0] for row in conn.execute(f"SELECT id FROM {table} WHERE id = ? COLLATE NOCASE "
+                                                      "OR alias = ?", (ident, ident)))
+        for record in ids:
+            for (tag,) in conn.execute("SELECT tag FROM tags WHERE id = ? COLLATE NOCASE", (record,)):
+                if _canonical(tag) in ("stage:0", "stage-proposed:0"):
+                    return True
+    except sqlite3.Error as error:
+        raise Refused(f"cannot check {ident} against the baseline: {error}")
+    finally:
+        conn.close()
+    return False
+
+
+def _check_targets(command: str, verb: str | None, shape: Shape, positionals: list[str], chosen: dict[str, str],
+                   cwds: list[str]) -> None:
+    """Refuse a line that names a record of the baseline: a batch never edits, retags, links, deletes or re-scopes
+    stage 0, whichever wiki the line reaches. Ids repeat from wiki to wiki, so only the wikis the line can reach
+    are looked in."""
+    named = [positionals[i] for i in shape.targets if i < len(positionals)]
+    if shape.targets_from is not None:
+        named += positionals[shape.targets_from:]
+    if not named:
+        return
+    if shape.target_pattern is not None:
+        for ident in named:
+            if not shape.target_pattern.fullmatch(ident):
+                raise Refused(f"`{ident}` is not a rule or memory id (R12, M3): `shapa {command} {verb}` takes ids only")
+    scope = chosen.get(shape.scope_option, shape.default_scope)
+    roots = _reachable_wikis(scope, cwds)
+    for ident in named:
+        for root in roots:
+            if _baseline_hold(root, ident):
+                raise Refused(f"{ident} is baseline (stage 0) in {root}: a batch never edits, retags, links or "
+                              "deletes the operator's baseline")
 
 
 def policy(argv: list[str]) -> list[str]:
@@ -378,7 +480,10 @@ def policy(argv: list[str]) -> list[str]:
             raise Refused(f"`shapa {command} {word}` is not on the batch allowlist ({allowlist_text()})")
         verb, rest = rest[index], rest[index + 1:]
     shape = ALLOWED[(command, verb)]
-    _check_shape(command, verb, rest, shape, early_cwd)
+    positionals, chosen, cwds = _check_shape(command, verb, rest, shape, early_cwd)
+    if shape.scope_family:
+        _check_scope_value(positionals[1], positionals[2])
+    _check_targets(command, verb, shape, positionals, chosen, cwds)
     return [*argv, *shape.append]
 
 

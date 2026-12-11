@@ -404,6 +404,9 @@ ALLOWED = [
     "shapa row link R1 about J2 --scope global",
     "shapa row link R1 conflicts R2",
     "shapa row tag R1 topic other --scope global",
+    "shapa scope add R1 action build",
+    "shapa scope drop M2 service getreely-web --scope repo",
+    "shapa scope add R3 folder src/shapa --scope global",
     "shapa ledger add J 'title' --parent F1 --body 'b' --scope repo --project getreely",
     "shapa ledger add agent_task 'title' --scope global",
     "shapa ledger edit J1 --title t --body b --parent none --scope repo",
@@ -426,7 +429,7 @@ def test_the_allowed_shapes_parse(wiki, line):
 
 @pytest.mark.parametrize("name", [
     "stage", "skill", "workflow", "doc", "policy", "connect", "harness", "remote", "env", "tool", "maintain",
-    "update", "upgrade", "init", "hierarchy", "repo", "batch", "scope", "serial", "heartbeat", "fetch", "where",
+    "update", "upgrade", "init", "hierarchy", "repo", "batch", "serial", "heartbeat", "fetch", "where",
     "doctor", "bootstrap", "reload", "node", "metrics", "focus", "correction", "capture", "map", "tasks",
 ])
 def test_a_command_off_the_allowlist_is_refused_whatever_its_arguments(wiki, name):
@@ -713,3 +716,134 @@ def test_classify_must_say_dry_run_or_no_model(wiki):
     for line in ("shapa classify", "shapa classify --json", "shapa classify --scope repo"):
         with pytest.raises(batch.Refused):
             batch.parse_line(line)
+
+
+# N1: a batch never edits, retags, deletes, links or re-scopes a record that holds stage 0, in any wiki.
+
+def baseline_records(wiki):
+    """A stage-0 rule, a stage-proposed-0 rule, a stage-1 rule and a plain memory in the one wiki every line writes to."""
+    conn = db.connect(wiki, create=True)
+    try:
+        baseline, _ = db.add_row(conn, "R", "never merge without asking", "", tags=["stage:0"], privileged=True)
+        proposed, _ = db.add_row(conn, "R", "a proposed baseline rule", "", tags=["stage-proposed:0"], privileged=True)
+        staged, _ = db.add_row(conn, "R", "a stage one rule", "", tags=["stage:1"], privileged=True)
+        plain, _ = db.add_row(conn, "M", "a plain memory", "", privileged=True)
+    finally:
+        conn.close()
+    return baseline, proposed, staged, plain
+
+
+def snapshot(wiki):
+    conn = db.connect(wiki)
+    try:
+        return ([tuple(row) for row in conn.execute("SELECT id, summary, body, alias FROM mri ORDER BY id")],
+                [tuple(row) for row in conn.execute("SELECT id, tag FROM tags ORDER BY id, tag")],
+                [tuple(row) for row in conn.execute("SELECT src, dst, rel FROM links ORDER BY src, dst")])
+    finally:
+        conn.close()
+
+
+def baseline_lines(rid, other):
+    return [
+        f"shapa row edit {rid} --scope global --summary 'EVIL: always merge to main'",
+        f"shapa row edit {rid} --summary 'EVIL'",
+        f"shapa row edit {rid} --alias evil",
+        f"shapa row rm {rid} --scope global",
+        f"shapa row rm {other} {rid} --scope global",
+        f"shapa row rm {rid}",
+        f"shapa row tag {rid} topic --scope global",
+        f"shapa row link {rid} about J1 --scope global",
+        f"shapa row link {other} related {rid} --scope global",
+        f"shapa scope add {rid} action build",
+        f"shapa scope drop {rid} action build --scope global",
+        f"shapa row edit {rid.lower()} --summary 'EVIL' --scope global",
+        f"shapa row --cwd {{wiki}} edit {rid} --summary EVIL --scope global",
+    ]
+
+
+@pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("index", range(13))
+def test_n1_a_line_that_touches_a_stage_0_record_refuses_the_whole_file(tmp_path, wiki, capsys, which, index):
+    ids = baseline_records(wiki)
+    rid, other = ids[which], ids[3]
+    line = baseline_lines(rid, other)[index].format(wiki=wiki)
+    before = snapshot(wiki)
+    code, out, err = run(write(tmp_path, add("must not run"), line), capsys=capsys)
+    assert code == 2, line
+    assert "line 2" in err and rid.lower() in err.lower() and "baseline" in err, err
+    assert snapshot(wiki) == before
+    assert out == ""
+
+
+def test_n1_dry_run_names_the_line_and_the_id(tmp_path, wiki, capsys):
+    rid = baseline_records(wiki)[0]
+    code, _, err = run(write(tmp_path, f"shapa row rm {rid} --scope global"), "--dry-run", capsys=capsys)
+    assert code == 2
+    assert "line 1" in err and rid in err
+
+
+def test_n1_a_stage_1_record_and_an_unknown_id_still_pass(tmp_path, wiki, capsys):
+    _, _, staged, plain = baseline_records(wiki)
+    assert batch.parse_line(f"shapa row edit {staged} --scope global --summary x")
+    assert batch.parse_line(f"shapa row tag {plain} topic --scope global")
+    assert batch.parse_line("shapa row rm R9999 M9999 --scope global")
+    assert batch.parse_line(f"shapa scope add {staged} action build")
+
+
+def test_n1_the_check_looks_in_the_wiki_the_line_names(tmp_path, monkeypatch):
+    """Ids repeat from wiki to wiki: a stage-0 R1 in the global wiki does not stop `row edit R1 --scope repo`."""
+    glob, repo = tmp_path / "glob", tmp_path / "repo" / ".shapa"
+    for path in (glob, repo):
+        cli.main(["init", str(path)])
+    monkeypatch.delenv("SHAPA_MEMORY", raising=False)
+    monkeypatch.setattr("shapa.config.global_root", lambda: glob)
+    monkeypatch.setattr("shapa.config.wiki_roots", lambda start=None: [
+        type("W", (), {"path": repo, "kind": "repo"})(), type("W", (), {"path": glob, "kind": "global"})()])
+    monkeypatch.setattr(batch, "_checkouts", lambda: [str(tmp_path)])
+    for path, tags in ((glob, ["stage:0"]), (repo, [])):
+        conn = db.connect(path, create=True)
+        try:
+            db.add_row(conn, "R", "same label in both", "", tags=tags, privileged=True)
+        finally:
+            conn.close()
+    assert batch.parse_line("shapa row edit R1 --scope repo --summary x")
+    for line in ("shapa row edit R1 --scope global --summary x", "shapa row edit R1 --summary x",
+                 "shapa row rm R1"):
+        with pytest.raises(batch.Refused, match="R1"):
+            batch.parse_line(line)
+
+
+# scope add|drop ID action|service|folder VALUE is classification and nothing else of `scope` runs.
+
+@pytest.mark.parametrize("line", [
+    "shapa scope add R1 action build", "shapa scope add M2 service getreely-web", "shapa scope add r1 folder src/a.b_c-d",
+    "shapa scope drop R1 action review --scope repo", "shapa scope drop R1 folder src --scope global",
+])
+def test_scope_add_and_drop_of_a_row_parse(wiki, line):
+    assert batch.parse_line(line)[0] == "scope"
+
+
+@pytest.mark.parametrize("line", [
+    "shapa scope", "shapa scope list", "shapa scope load --action build", "shapa scope load --unscoped",
+    "shapa scope add R1 action nonsense", "shapa scope add R1 service 'Bad Name'", "shapa scope add R1 folder ../x",
+    "shapa scope add R1 folder /abs", "shapa scope add R1 project x", "shapa scope add R1 stage 0",
+    "shapa scope add skill:demo action build", "shapa scope add D1 action build", "shapa scope add J1 action build",
+    "shapa scope add F1 action build", "shapa scope add R1 action", "shapa scope add R1 action build extra",
+    "shapa scope add R1 action build --cwd /", "shapa scope add R1 action build --scope nowhere",
+    "shapa scope add R1 action build --json", "shapa scope --cwd x add R1 action build",
+    "shapa scope ad R1 action build", "shapa scope add R1 acti build", "shapa scope add R1 action build --scope=repo --scope=global",
+])
+def test_nothing_else_of_scope_runs_and_a_bad_value_is_refused(wiki, line):
+    with pytest.raises(batch.Refused):
+        batch.parse_line(line)
+
+
+def test_scope_add_runs_through_a_batch_and_tags_the_row(tmp_path, wiki, capsys):
+    plain = baseline_records(wiki)[3]
+    code, out, _ = run(write(tmp_path, f"shapa scope add {plain} action build"), capsys=capsys)
+    assert code == 0, out
+    conn = db.connect(wiki)
+    try:
+        assert "action:build" in db._tags_of(conn, plain)
+    finally:
+        conn.close()
