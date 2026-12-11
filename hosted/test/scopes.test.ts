@@ -15,6 +15,8 @@ const workflowDoc = (id: string, tags: string[]) => ({
   tags: ["workflow", "workflow:release", "v:1", "status:active", ...tags],
 });
 
+let n = 0;
+
 /** Three agent devices: an OAuth grant limited to baseline reach, a baseline token, and a full OAuth grant. */
 async function agents(): Promise<{ name: string; token: string }[]> {
   const oauth = await oauthLogin({ scopes: ["read", "write", "delete"], name: `chat-${freshKey()}`, reach: "baseline" });
@@ -61,7 +63,9 @@ describe("scopes: tag validation", () => {
     const { token, w } = await setup();
     for (const type of ["issue", "human_task", "feature", "document", "decision"]) {
       const r = await create(token, w, { type, summary: "x", title: "x", tags: ["action:build"] });
-      expect(r.status, type).toBe(type === "decision" ? 201 : 400); // a decision is a memory: it takes the tag
+      // a decision is a memory: it takes the tag; a task names the action it is (a job too), and takes nothing else
+      expect(r.status, type).toBe(type === "decision" || type === "human_task" ? 201 : 400);
+      if (type === "human_task") expect((await create(token, w, { type, title: "y", tags: ["folder:src"] })).status).toBe(400);
     }
     expect((await create(token, w, { type: "note", path: "arch/x.md", body: "text", tags: ["folder:src"] })).status).toBe(400);
   });
@@ -91,7 +95,7 @@ describe("scopes: what an agent device may set", () => {
     const { w } = await setup();
     await wiki((await mintAll("seed")).token, w);
     for (const c of await agents()) {
-      const r = await create(c.token, w, { type: "rule", summary: `Agent rule ${c.name} ${freshKey()}`, tags: ["action:review", "service:api", "folder:src"] });
+      const r = await create(c.token, w, { type: "rule", summary: `Agent rule ${c.name} number ${++n}`, tags: ["action:review", "service:api", "folder:src"] });
       expect(r.status, `${c.name}: ${r.text}`).toBe(201);
       // a baseline device cannot read back what is not stage 0; a full agent edits its own rule
       if (c.name.startsWith("full")) expect((await send("PATCH", rec(w, `/${r.body.id}`), { token: c.token, body: { tags: ["action:test", "folder:src"] } })).status, `${c.name} patch`).toBe(200);
@@ -118,7 +122,7 @@ describe("scopes: what an agent device may set", () => {
 
   it("cannot retag a rule onto a workflow:NAME, and a ninth scope of one family is refused", async () => {
     const { token, w } = await setup();
-    const mine = await create(token, w, { type: "rule", summary: `operator rule ${freshKey()}`, tags: ["action:build"] });
+    const mine = await create(token, w, { type: "rule", summary: `operator rule number ${++n}`, tags: ["action:build"] });
     for (const c of (await agents()).filter((a) => a.name.startsWith("full"))) {
       expect((await send("PATCH", rec(w, `/${mine.body.id}`), { token: c.token, body: { tags: ["action:build", "workflow:release"] } })).status, `${c.name} workflow tag`).toBeGreaterThanOrEqual(400);
       expect((await send("PATCH", rec(w, `/${mine.body.id}`), { token: c.token, body: { tags: Array.from({ length: 9 }, (_, i) => `folder:d${i}`) } })).status, `${c.name} nine`).toBe(400);

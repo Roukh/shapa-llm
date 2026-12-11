@@ -302,6 +302,29 @@ def test_the_workflow_patterns_and_caps_match_the_worker():
     assert _number("WORKFLOW_MAX_PENDING") == workflow.MAX_PENDING
 
 
+def test_the_scope_load_page_and_fixed_texts_match_the_worker():
+    from shapa import scope
+
+    ts = (SRC / "scopeload.ts").read_text(encoding="utf-8")
+    assert _number("SCOPE_PAGE_CHARS") == scope.PAGE_CHARS
+    consts = _consts()
+    for ts_name, py in (("SCOPE_OPEN", scope.OPEN), ("SCOPE_CLOSE", scope.CLOSE), ("SCOPE_HEAD", scope.HEAD), ("SCOPE_MORE", scope.MORE)):
+        assert consts[ts_name] == py, ts_name
+    assert "MAX_RECORDS" in ts
+
+
+def test_the_scope_load_renders_the_shared_cases_like_the_worker():
+    """``hosted/test/scope-cases.json`` holds records and the text the local renderer makes of them; the Worker's suite
+    (``hosted/test/scope.test.ts``) replays the same file through ``scopeload.ts``."""
+    from shapa import scope
+
+    cases = json.loads((Path(__file__).resolve().parents[1] / "hosted" / "test" / "scope-cases.json").read_text(encoding="utf-8"))["cases"]
+    assert len(cases) >= 10
+    for c in cases:
+        s = scope.Scopes(c["scopes"]["actions"], c["scopes"]["services"], c["scopes"]["folders"])
+        assert scope.load_records(c["records"], scope.valid(s), c["page"]) == c["expect"], c["name"]
+
+
 def test_the_atomic_rule_word_list_and_the_shared_cases_match_the_worker():
     ts = (SRC / "atomic.ts").read_text(encoding="utf-8")
     words = re.search(r"const COMMAND_WORD_LIST[^=]*=\s*\[(.*?)\];", ts, re.S).group(1)

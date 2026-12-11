@@ -633,6 +633,25 @@ def tool_workflow(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
         conn.close()
 
 
+def tool_scope(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
+    """The records tagged for an action, service or folder, in full, one page at a time (``shapa scope load``): for a harness
+    with no hook, and to fetch the next page of a load. Read-only; a value no tag can carry is ignored."""
+    from shapa import scope
+
+    def many(key: str) -> list[str]:
+        v = args.get(key)
+        return [str(x) for x in v] if isinstance(v, list) else [str(v)] if v not in (None, "") else []
+
+    try:
+        page = int(args.get("page") or 1)
+    except (TypeError, ValueError):
+        return {"error": "page is a number, 1 upward"}
+    scopes = scope.Scopes(many("action"), many("service"), many("folder"))
+    if not scope.valid(scopes):
+        return {"error": f"name at least one scope: action (one of {', '.join(scope.db.ACTIONS)}), service or folder"}
+    return scope.load(config.wiki_roots(args.get("root") or cwd), scopes, page)
+
+
 def tool_partition(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     """A fire's related files (``partition``), or the code map's build (``map``). Both are local:
     they read this checkout, so the hosted store neither holds nor serves them."""
@@ -884,6 +903,7 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], str | None], dict[str, Any]]] = {
     "skill": tool_skill,
     "skill_match": tool_skill_match,
     "workflow": tool_workflow,
+    "scope": tool_scope,
     "serial": tool_serial,
     "reload": tool_reload,
     "partition": tool_partition,
@@ -1159,6 +1179,26 @@ TOOLS: list[dict[str, Any]] = [
                 "scope": {"type": "string", "enum": ["global", "repo"]},
                 "name": {"type": "string"}, "body": {"type": "string"}, "version": {"type": "integer"},
                 "root": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "scope",
+        "description": (
+            "The operator's rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut: "
+            "`action` (build, review, test, deploy, commit, research, write, plan), `service` (a service folder) and `folder` "
+            "(a repo-relative path; its parent folders are not added, name each) load the records tagged for them from the "
+            "global and this repo's wiki. The result is paged: `pages` says how many, `page` picks one, and a `SCOPE MORE` line "
+            "in the text names the next call. Call it when you start on an action or enter a folder, and for the next page; "
+            "a harness with hooks delivers it by itself."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": ["string", "array"], "items": {"type": "string", "enum": ["build", "review", "test", "deploy", "commit", "research", "write", "plan"]}},
+                "service": {"type": ["string", "array"], "items": {"type": "string"}},
+                "folder": {"type": ["string", "array"], "items": {"type": "string"}},
+                "page": {"type": "integer"}, "root": {"type": "string"},
             },
         },
     },

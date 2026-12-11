@@ -18,6 +18,9 @@
 #   UserPromptSubmit -> shapa reload --hook     (read: the standing rules again at a task start: none loaded yet, an idle
 #                                                 gap, or a rule changed; prints nothing otherwise)
 #   SubagentStart    -> shapa reload --hook     (read: a subagent has an empty context of its own)
+#   PreToolUse       -> shapa scope --hook      (read: the records tagged for the action, service or folder this tool call
+#                                                 makes active, in full, once per session; adds context, decides nothing)
+#   UserPromptSubmit -> shapa scope --hook      (read: the action of a ledger job this session has claimed)
 #   (a SessionStart whose source is "compact" is answered by `shapa bootstrap` itself: the lean reload, logged)
 #   SessionStart     -> shapa ledger hook-start (close features whose branch merged)
 #   PostToolUse/Bash -> shapa ledger hook-posttool (after `gh pr merge`: close + sweep)
@@ -139,12 +142,16 @@ LEDGER_POSTTOOL_CMD="$INV ledger hook-posttool"
 COMMIT_CMD="$INV commit --hook"
 SERIAL_CMD="$INV serial --hook"
 RELOAD_CMD="$INV reload --hook"
+SCOPE_CMD="$INV scope --hook"
+SCOPE_TOOLS="Read|Edit|MultiEdit|Write|NotebookEdit|Bash|Grep|Glob|WebFetch|WebSearch|ExitPlanMode|TodoWrite"
 
 EVENTS=("SessionStart"    "UserPromptSubmit" "Stop"         "Stop"          "SubagentStop"
-        "UserPromptSubmit" "SessionStart"      "PostToolUse" "UserPromptSubmit" "UserPromptSubmit" "SubagentStart")
+        "UserPromptSubmit" "SessionStart"      "PostToolUse" "UserPromptSubmit" "UserPromptSubmit" "SubagentStart"
+        "PreToolUse"      "UserPromptSubmit")
 CMDS=(  "$BOOTSTRAP_CMD"  "$FETCH_CMD"        "$CAPTURE_CMD" "$MAINTAIN_CMD" "$CAPTURE_CMD"
-        "$CORRECTION_CMD" "$LEDGER_START_CMD" "$LEDGER_POSTTOOL_CMD" "$SERIAL_CMD" "$RELOAD_CMD" "$RELOAD_CMD")
-MATCHERS=("" "" "" "" "" "" "" "Bash" "" "" "")
+        "$CORRECTION_CMD" "$LEDGER_START_CMD" "$LEDGER_POSTTOOL_CMD" "$SERIAL_CMD" "$RELOAD_CMD" "$RELOAD_CMD"
+        "$SCOPE_CMD" "$SCOPE_CMD")
+MATCHERS=("" "" "" "" "" "" "" "Bash" "" "" "" "$SCOPE_TOOLS" "")
 
 # SessionEnd commits the wiki (write: `shapa commit`, default branch only);
 # SessionStart re-runs it as a catch-up for a session that crashed before
@@ -557,6 +564,7 @@ if harness_in_scope claude; then
   echo "  PostToolUse/Bash -> $INV ledger hook-posttool"
   echo "  UserPromptSubmit -> $INV serial --hook (a prompt that is only a serial, S17, starts that task)"
   echo "  UserPromptSubmit, SubagentStart -> $INV reload --hook (the standing rules again; after a compaction SessionStart -> bootstrap)"
+  echo "  PreToolUse, UserPromptSubmit -> $INV scope --hook (the records tagged for the active action, service or folder, in full, once per session)"
   if [ "$NO_AUTO_COMMIT" -eq 0 ]; then
     echo "  SessionEnd       -> $INV commit --hook ; SessionStart -> $INV commit --hook (catch-up)"
   fi

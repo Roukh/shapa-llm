@@ -7,7 +7,7 @@ import { store } from "./auth.js";
 import { ApiError, unwrap } from "./errors.js";
 import {
   CloseBody, CreateBody, ErrorBody, FocusOut, FocusPromote, FocusPut, KINDS, LIMITS, PATCH_FIELD_NAMES, PatchBody, strayPatchFields, ProjectCardOut, ProjectItemBody, ProjectItemOut,
-  ProjectNewBody, ProjectOut, ProjectsOut, RecordOut, RecordWithWiki, RelatedOut, SearchOut, SkillSummary, SkillVersionOut, SyncRequest, SyncResponse, WorkflowCreate, WorkflowSummary, WorkflowVersionOut,
+  ProjectNewBody, ProjectOut, ProjectsOut, RecordOut, RecordWithWiki, RelatedOut, SearchOut, SkillSummary, SkillVersionOut, SyncRequest, SyncResponse, ScopeLoadOut, WorkflowCreate, WorkflowSummary, WorkflowVersionOut,
   TagsOut, TasksOut, WIKI_KEY_RE, WikiOut, WikiPut, type Kind,
 } from "./records.js";
 import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
@@ -127,6 +127,28 @@ export function registerV1(app: App): void {
       const { wiki, name } = c.req.valid("param");
       const v = c.req.valid("query").version;
       return c.json(await unwrap(store(c.env).skill(cred(c), wiki, name, v)) as never, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get", path: "/v1/wikis/{wiki}/scope", tags: tag, security,
+      summary: "The records tagged for an action, service or folder, in full, one page at a time (never a stage-0 record)",
+      request: {
+        params: z.object({ wiki: wikiParam }),
+        query: z.object({
+          action: z.string().max(300).optional().openapi({ description: "Comma separated: build, review, test, deploy, commit, research, write, plan." }),
+          service: z.string().max(700).optional().openapi({ description: "Comma separated service names." }),
+          folder: z.string().max(1000).optional().openapi({ description: "Comma separated repo-relative folders." }),
+          page: z.coerce.number().int().min(1).max(10_000).optional(),
+        }),
+      },
+      responses: { 200: body(ScopeLoadOut, "One page"), 404: err("No such wiki"), ...errors },
+    }),
+    async (c) => {
+      const q = c.req.valid("query");
+      const list = (v?: string): string[] => (v ? v.split(",").map((x) => x.trim()).filter(Boolean).slice(0, 8) : []);
+      return c.json(await unwrap(store(c.env).scopeLoad(cred(c), c.req.valid("param").wiki, { actions: list(q.action), services: list(q.service), folders: list(q.folder) }, q.page ?? 1)) as never, 200);
     },
   );
 

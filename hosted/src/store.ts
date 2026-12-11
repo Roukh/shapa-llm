@@ -19,6 +19,7 @@ import * as focus from "./focus.js";
 import { composeInstructions, type ReloadTrigger } from "./instructions.js";
 import * as skills from "./skills.js";
 import * as workflows from "./workflows.js";
+import * as scopeload from "./scopeload.js";
 import type { SkillMatch } from "./skillmatch.js";
 import * as ledger from "./ledger.js";
 import * as projectApi from "./projectapi.js";
@@ -514,6 +515,11 @@ export class ShapaStore extends DurableObject<Env> {
 
   skill(cred: Cred, wiki: string, name: string, version?: number): Out<skills.SkillVersion> {
     return this.act(cred, (repo, d) => skills.getSkill(repo, d, wiki, name, version));
+  }
+
+  /** The records tagged for an action, service or folder, in full, one page at a time. Every device, through its own view. */
+  scopeLoad(cred: Cred, wiki: string, scopes: scopeload.Scopes, page = 1): Out<scopeload.ScopeLoad> {
+    return this.act(cred, (repo, d) => scopeload.loadScope(repo, d, wiki, scopes, page));
   }
 
   workflows(cred: Cred, wiki: string): Out<workflows.WorkflowSummary[]> {

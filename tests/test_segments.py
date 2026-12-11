@@ -76,8 +76,14 @@ def test_kinds_that_are_not_content_take_no_scope(g):
     d = db.add_doc(g, "Notes", "text")
     for target in (i, t, d):
         for tag in ("action:build", "service:api", "folder:src"):
+            if target == t and tag == "action:build":
+                continue  # a job or task names the action it is (below)
             with pytest.raises(db.LedgerError, match="applies to"):
                 db.tag(g, target, [tag], privileged=True)
+    db.tag(g, t, ["action:build"], privileged=True)
+    assert "action:build" in tags(g, t)
+    with pytest.raises(db.LedgerError, match="action:"):
+        db.tag(g, t, ["action:cooking"], privileged=True)
     with pytest.raises(db.LedgerError, match="applies to"):
         db.add_doc(g, "Notes two", "text", project="other", tags=["action:build"])
 

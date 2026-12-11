@@ -590,6 +590,11 @@ export const WorkflowCreate = z.object({
   name: z.string().min(1).max(64), body: z.string().min(1).max(200_000),
 }).openapi("WorkflowCreate");
 
+export const ScopeLoadOut = z.object({
+  scopes: z.array(z.string()), count: z.number().int(), parts: z.number().int(), pages: z.number().int(), page: z.number().int(),
+  ids: z.array(z.string()), text: z.string(),
+}).openapi("ScopeLoad");
+
 export const SearchHit = z.object({
   wiki: z.string(), id: z.string(), type: z.string(), summary: z.string(), updated: z.string(),
 }).openapi("SearchHit");

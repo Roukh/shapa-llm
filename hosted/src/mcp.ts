@@ -147,6 +147,24 @@ export function buildServer(env: Env, cred: Cred): McpServer {
   );
 
   server.registerTool(
+    "scope_load",
+    {
+      title: "Load the records of a scope",
+      description:
+        "The operator's rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut: `action` (build, review, test, deploy, commit, research, write, plan), `service` and `folder` (a repo-relative path; name each parent folder you want) load the records tagged for them from the global wiki and `wiki`. Never a stage-0 record (the session start has those). The answer is paged: `pages` says how many, `page` picks one, and a `SCOPE MORE` line in the text names the next call. Call it when you start on an action or enter a folder, and for the next page.",
+      inputSchema: z.object({
+        wiki: wikiKey.default("global"),
+        action: z.array(z.string().max(32)).max(8).default([]),
+        service: z.array(z.string().max(80)).max(8).default([]),
+        folder: z.array(z.string().max(120)).max(8).default([]),
+        page: z.number().int().min(1).max(10_000).default(1),
+      }),
+      annotations: READ,
+    },
+    ({ wiki, action, service, folder, page }) => guarded(async () => json(await unwrap(s.scopeLoad(cred, wiki, { actions: action, services: service, folders: folder }, page)))),
+  );
+
+  server.registerTool(
     "workflows",
     {
       title: "List workflows",

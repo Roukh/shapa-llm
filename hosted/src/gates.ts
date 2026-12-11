@@ -96,7 +96,8 @@ function scopeProblem(tags: string[], c: TagCtx): string | null {
   for (const [fam, group] of [["action", acts], ["service", svcs], ["folder", folders]] as const) {
     if (group.length > MAX_SCOPE_TAGS) return `a record carries at most ${MAX_SCOPE_TAGS} ${fam} tags`;
   }
-  if ((acts.length || svcs.length || folders.length) && !stagedKind(c.kind, tags)) return "an action, service or folder scope applies to rules, memories, skill versions and workflows only";
+  if ((svcs.length || folders.length) && !stagedKind(c.kind, tags)) return "an action, service or folder scope applies to rules, memories, skill versions and workflows only";
+  if (acts.length && !stagedKind(c.kind, tags) && c.kind !== "J" && c.kind !== "T") return "an action, service or folder scope applies to rules, memories, skill versions and workflows only (and an action to a job or task)";
   if (named.length && !(c.kind === "D" && tags.includes(WORKFLOW_TAG))) return "a workflow:NAME tag goes on a workflow document only";
   for (const t of named) {
     if (!WORKFLOW_NAME_RE.test(t.slice(WORKFLOW_PREFIX.length))) return `invalid workflow tag ${JSON.stringify(t.slice(0, 40))}: workflow:NAME, a slug of a-z, 0-9 and -, up to 64`;

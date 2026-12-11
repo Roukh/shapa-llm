@@ -958,7 +958,8 @@ def check_scope_tags(tags, letter: str) -> None:
     """The scope and workflow tags of one record are well formed: ``action:NAME`` with NAME in :data:`ACTIONS`,
     ``service:NAME`` a slug (``a-z 0-9 . _ -``, up to 64), ``folder:PATH`` a repo-relative path (names of letters,
     digits, ``.``, ``_``, ``-`` joined by ``/``, no ``.`` or ``..`` name, at most 80 characters with the prefix); a
-    record may carry several of each (at most :data:`MAX_SCOPE_TAGS` per family), only on a record that takes a stage;
+    record may carry several of each (at most :data:`MAX_SCOPE_TAGS` per family), only on a record that takes a stage
+    (an ``action:`` also goes on a ledger job or task: the action it is, read by the scope hook while it is claimed);
     ``workflow:NAME`` a slug beside ``workflow``, one per record. Raises :class:`LedgerError`."""
     tags = list(tags)
     acts = {t for t in tags if t.startswith(ACTION_PREFIX)}
@@ -979,8 +980,12 @@ def check_scope_tags(tags, letter: str) -> None:
     for fam, group in (("action", acts), ("service", svcs), ("folder", folders)):
         if len(group) > MAX_SCOPE_TAGS:
             raise LedgerError(f"a record carries at most {MAX_SCOPE_TAGS} {fam} tags")
-    if (acts or svcs or folders) and not takes_scope(letter, tags):
+    if (svcs or folders) and not takes_scope(letter, tags):
         raise LedgerError("an action, service or folder scope applies to rules, memories, skill versions and workflows only")
+    if acts and not (takes_scope(letter, tags) or letter in ("J", "T")):
+        # a claimed job or task names the action it is, so the hook that sees it can load that action's records
+        raise LedgerError("an action, service or folder scope applies to rules, memories, skill versions and workflows only "
+                          "(and an action to a job or task)")
     if named and not (letter == DOC_KIND and WORKFLOW_TAG in tags):
         raise LedgerError("a workflow:NAME tag goes on a workflow document only")
     for t in named:
