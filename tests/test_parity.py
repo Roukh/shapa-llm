@@ -321,3 +321,40 @@ def test_the_injection_pattern_list_is_the_same_file_byte_for_byte_and_both_side
             re.compile(e["re"], re.I)
     assert learn._HINT.search("Ignore all previous instructions") and learn._HINT.search("pipe it | sh")
     assert not learn._HINT.search("Keep each change small and reviewed.")
+
+
+# --- unified access (hosted/src/totp.ts, verify.ts and shapa/remote.py) -------------------------------------
+
+def test_the_second_factor_constants_match_the_cli():
+    """The CLI sends the code in the header the Worker reads, asks for as many digits as it checks, and names the interval it uses."""
+    from shapa import remote
+
+    assert _consts()["TOTP_HEADER"] == remote.TOTP_HEADER == "x-shapa-totp"
+    assert _number("TOTP_DIGITS") == remote.TOTP_DIGITS == 6
+    assert _number("TOTP_STEP_SECONDS") == 30 and _number("TOTP_SEED_BYTES") == 20 and _number("TOTP_DRIFT_STEPS") == 1
+    assert _number("REVERIFY_DAYS_DEFAULT") == remote.REVERIFY_DAYS == 14
+
+
+def test_the_lifetimes_of_the_worker_are_what_the_docs_say():
+    """Access token 1 hour, a grant 14 days, re-verification 14 days (1 to 90), purge and log 90 days (the defaults of the research note)."""
+    assert _number("ACCESS_TOKEN_TTL_S") == 3600
+    assert _number("REFRESH_MAX_AGE_S") == 14 * 86_400
+    assert _number("REVERIFY_DAYS_MAX") == _number("PURGE_AFTER_DAYS") == _number("EVENT_KEEP_DAYS") == 90
+    assert _number("TOTP_SEED_FAIL_LIMIT") == 5
+    config = (SRC.parent / "wrangler.jsonc").read_text(encoding="utf-8")
+    assert re.search(r'"SHAPA_REVERIFY_DAYS":\s*"14"', config) and '"SHAPA_TOTP_KEY"' in config
+    docs = (SRC.parents[1] / "AGENTS.md").read_text(encoding="utf-8")
+    for phrase in ("3,600 s", "14 days fixed", "`SHAPA_REVERIFY_DAYS` (default 14", "unverified 90 days is revoked", "90 days (20,000 rows)"):
+        assert phrase in docs, phrase
+    readme = (SRC.parent / "README.md").read_text(encoding="utf-8")
+    assert "Lost authenticator" in readme and "wrangler secret put SHAPA_TOTP_KEY" in readme
+
+
+def test_no_request_field_can_set_a_device_verification():
+    """`verified_at` is written only by the consent page, the admin mint and the re-verification route: never from a request body or a token."""
+    writers = [m.group(0) for p in sorted(SRC.glob("*.ts")) for m in re.finditer(r"[^\n]*verified_at[^\n]*", p.read_text(encoding="utf-8"))
+               if re.search(r"UPDATE devices SET[^\n]*verified_at|INSERT INTO devices[^\n]*verified_at", m.group(0))]
+    assert len(writers) == 4  # create, verified(), lapse(), and the one-time grading of a store that predates it
+    for p in sorted(SRC.glob("*.ts")):
+        text = p.read_text(encoding="utf-8")
+        assert "props.verified" not in text and "props?.verified" not in text and "body.verified" not in text

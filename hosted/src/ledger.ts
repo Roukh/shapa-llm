@@ -16,7 +16,7 @@ import { piiGate } from "./piigate.js";
 import { isStage0 } from "./pii.js";
 import { backlinkProject, projectLinks } from "./projectapi.js";
 import { documentTags, gateNewDocument, gateProjectNote, mergedBody, projectHolder, refusal } from "./projects.js";
-import { AGENT_DELETES_PER_HOUR, SURVIVOR_MIN_AGE_MS, baselineKeepsEngineTags, baselineKeepsEngineText, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
+import { AGENT_DELETES_PER_HOUR, SURVIVOR_MIN_AGE_MS, baselineKeepsEngineTags, baselineKeepsEngineText, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isAgent, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
 import {
   AGENT_SOURCE_PREFIX, CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PATCH_FIELDS, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, projectOf,
   type CreateIn, type CreateType, type Data, type Kind, type Normalized, type PatchIn, type RecordWire,
@@ -99,7 +99,7 @@ function saveIntoHolder(repo: Repo, d: Device, wiki: string, same: Stored, tags:
   if ("error" in gated) return unchanged;
   const links = PROJECT_KINDS.includes(same.kind) ? projectLinks(repo, wiki, same.links, projectKeyOf(gated.tags), projectKeyOf(same.tags)) : same.links;
   const saved = repo.save(wiki, { ...norm(same), tags: gated.tags, links, updated: stamp(same.updated) }, d.name, same);
-  if (!isBaseline(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
+  if (!isAgent(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
   return { record: toWire(saved), created: false, ...(gated.notice ? { notice: gated.notice } : {}) };
 }
 
@@ -142,7 +142,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   if (kind === "R") checkAtomicRule(text, body.body); // one rule per object (a sync put is never refused for it)
   if (body.parent !== undefined && !isLedger(kind)) fail("invalid", "only a job or task takes a parent");
   if (body.parent !== undefined && kind === "F") fail("invalid", "a feature has no parent");
-  const gated = gateStage({ stored: null, next: tags, privileged: false, kind, agent: isBaseline(d) });
+  const gated = gateStage({ stored: null, next: tags, privileged: false, kind, agent: isAgent(d) });
   if ("error" in gated) fail("forbidden", gated.error);
   tags = withAccessMarker(d, kind, gated.tags, body.path);
   // A note under research/ never carries the access marker, whoever asks (dropped before the personal-data gate: it is no stage-0 write).
@@ -172,7 +172,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
     id = `${kind}1`;
     // A rule an agent device writes keeps who wrote it: set here from the authenticated device (a create carries no `source`),
     // so the session start can label an agent's stage-0 rule apart from the operator's.
-    raw = { summary: text, body: body.body ?? "", alias: body.alias ?? null, ...(kind === "R" && isBaseline(d) ? { source: AGENT_SOURCE_PREFIX + d.name } : {}) };
+    raw = { summary: text, body: body.body ?? "", alias: body.alias ?? null, ...(kind === "R" && isAgent(d) ? { source: AGENT_SOURCE_PREFIX + d.name } : {}) };
   }
   const built = wrap(() => buildData(kind, id, raw));
   guardPrinted(d, wiki, [body.path, body.alias, built.alias]);
@@ -230,7 +230,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   }
   const saved = repo.save(wiki, n, d.name, existing);
   // A lesson is filed into a skill only from the operator's own writers: never from a baseline device.
-  if ((kind === "M" || kind === "R" || kind === "I") && !isBaseline(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
+  if ((kind === "M" || kind === "R" || kind === "I") && !isAgent(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
   if (kind === "D" && projectOf(tags)) backlinkProject(repo, wiki, saved, d.name);
   return warn({ record: toWire(saved), created: true, ...(notice ? { notice } : {}) });
 }
@@ -277,7 +277,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
   // rows and rules it can read (never a printed note, the focus, a repo node, or a stored stage-0 record that is
   // not a note), and a skill only as a new active version (`agentEditSkill`).
   guardPrinted(d, wiki, storedNames(rec));
-  if (isBaseline(d) && k === "D" && rec.tags.includes(SKILL_TAG)) return agentEditSkill(repo, d, wiki, rec, p);
+  if (isAgent(d) && k === "D" && rec.tags.includes(SKILL_TAG)) return agentEditSkill(repo, d, wiki, rec, p);
   baselineMayWrite(d, k, rec.tags);
   baselineKeepsEngineText(d, k, rec.tags, p);
   if (hasBaseline(rec.tags) && k !== "N") fail("forbidden", BASELINE_EDIT_REFUSAL); // a note's stage:0 is access, not the baseline
@@ -385,7 +385,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
   }
   next.updated = stamp(rec.updated);
   const saved = repo.save(wiki, next, d.name, rec);
-  if ((k === "M" || k === "R" || k === "I") && !isBaseline(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
+  if ((k === "M" || k === "R" || k === "I") && !isAgent(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
   if (k === "D" && p.tags !== undefined && projectOf(saved.tags) && projectOf(saved.tags) !== projectOf(rec.tags)) backlinkProject(repo, wiki, saved, d.name);
   return done({ record: toWire(saved), ...(notice ? { notice } : {}) });
 }
@@ -497,38 +497,39 @@ function agentDeleteLimits(repo: Repo, d: Device, sv: Stored): void {
   }
 }
 
-/** What an agent (baseline) device never deletes, on top of what it cannot read: the engine's records (the focus, a skill
- *  version, a repo node), the operator's printed notes, features and jobs, and a stage-0 record that is not a note. */
+/** What an agent device never deletes, on top of what it cannot read: the engine's records (the focus, a skill version, a repo
+ *  node), the operator's printed notes, and a stage-0 record that is not a note; a baseline one also leaves features and jobs
+ *  (a full agent works the ledger like any full device). */
 function agentMayDelete(d: Device, wiki: string, rec: Stored): void {
   guardPrinted(d, wiki, storedNames(rec));
-  if (rec.kind === "F" || rec.kind === "J") fail("forbidden", `${rec.id} is a ${TYPE_NAMES[rec.kind]}: features and jobs are the operator's (close them instead)`);
+  if (isBaseline(d) && (rec.kind === "F" || rec.kind === "J")) fail("forbidden", `${rec.id} is a ${TYPE_NAMES[rec.kind]}: features and jobs are the operator's (close them instead)`);
   if (hasBaseline(rec.tags) && rec.kind !== "N") fail("forbidden", `${rec.id} is baseline (stage 0): the operator deletes it`);
   if (rec.kind === "D" && rec.tags.some((t) => t === FOCUS_TAG || t === SKILL_TAG || t === NODE_TAG)) {
     fail("forbidden", `${rec.id} is an engine record (focus, skill or repo node): it is changed with \`shapa\` on the operator's machine`);
   }
 }
 
-/** REST DELETE (the delete scope). A full device removes any record, with or without a survivor (named, it is checked and
- *  logged). An agent (baseline) device names a survivor every time and may remove only what it can read and
- *  `agentMayDelete` allows. */
+/** REST DELETE (the delete scope). The operator's own device token removes any record, with or without a survivor (named, it
+ *  is checked and logged). An agent device (an OAuth grant, or a baseline device) names a survivor every time, may remove only
+ *  what it can read and `agentMayDelete` allows, and is held to the hourly cap. */
 export function deleteRecord(repo: Repo, d: Device, wiki: string, ref: string, survivor?: string): RecordWire {
   needScope(d, "delete");
   wikiFor(repo, d, wiki);
   const rec = liveRecord(repo, wiki, ref);
-  if (isBaseline(d)) agentMayDelete(d, wiki, rec);
-  const sv = isBaseline(d) || survivor !== undefined ? survivorOf(repo, wiki, rec, survivor) : null;
-  if (isBaseline(d) && sv) agentDeleteLimits(repo, d, sv);
+  if (isAgent(d)) agentMayDelete(d, wiki, rec);
+  const sv = isAgent(d) || survivor !== undefined ? survivorOf(repo, wiki, rec, survivor) : null;
+  if (isAgent(d) && sv) agentDeleteLimits(repo, d, sv);
   return tombstoneWire(repo.save(wiki, tombstone(rec, sv), d.name, rec));
 }
 
-/** The MCP `delete` tool (the write scope). An agent (baseline) device removes any record it can read that
- *  `agentMayDelete` allows, naming a survivor that stays; the tombstone logs who, when and the survivor. A full device keeps
- *  the older rule: only a record it wrote last, a survivor optional. */
+/** The MCP `delete` tool (the write scope). An agent device removes any record it can read that `agentMayDelete` allows,
+ *  naming a survivor that stays; the tombstone logs who, when and the survivor. A device token keeps the older rule: only a
+ *  record it wrote last, a survivor optional. */
 export function deleteOwn(repo: Repo, d: Device, wiki: string, ref: string, survivor?: string): RecordWire {
   needScope(d, "write");
   wikiFor(repo, d, wiki);
   const rec = liveRecord(repo, wiki, ref);
-  if (isBaseline(d)) {
+  if (isAgent(d)) {
     agentMayDelete(d, wiki, rec);
   } else {
     if (rec.device !== d.name) fail("forbidden", `${rec.id} was not written by this device: you delete only your own records (the operator deletes any)`);
@@ -537,8 +538,8 @@ export function deleteOwn(repo: Repo, d: Device, wiki: string, ref: string, surv
       fail("forbidden", `${rec.id} is an engine record (focus, skill or repo node): it is changed with \`shapa\` on the operator's machine`);
     }
   }
-  const sv = isBaseline(d) || survivor !== undefined ? survivorOf(repo, wiki, rec, survivor) : null;
-  if (isBaseline(d) && sv) agentDeleteLimits(repo, d, sv);
+  const sv = isAgent(d) || survivor !== undefined ? survivorOf(repo, wiki, rec, survivor) : null;
+  if (isAgent(d) && sv) agentDeleteLimits(repo, d, sv);
   return tombstoneWire(repo.save(wiki, tombstone(rec, sv), d.name, rec));
 }
 

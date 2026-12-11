@@ -207,7 +207,7 @@ def test_the_sweep_holds_every_rule_of_both_lines_at_once(wikis, g):
         g.execute("UPDATE mri SET created = ?, updated = ?", (old, old))
     report = db.sweep(g, uses={})
     assert report.duplicates == [(agent, op)] and tags(g, op) == {"stage:0"}      # the baseline is never handed over
-    assert db.get_item(g, mine).status == "open" and mine not in report.expired    # an open task never expires
+    assert db.get_item(g, mine).status == "open"    # an open task never expires
     assert db.get_row(g, idea) is not None and idea not in report.stale_memories   # an idea outlives disuse
     assert plain in report.stale_memories                                          # an ordinary memory does not
     assert report.learned == [issue] and db.get_row(g, issue) is None              # evidence sits in the principle

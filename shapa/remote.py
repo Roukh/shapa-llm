@@ -5,16 +5,24 @@
     shapa remote login URL [--device NAME] [--scopes read,write,delete] [--token-stdin]
     shapa remote sync [--cwd DIR] [--all] [--key KEY] [--hook] [--if-changed] [--dry-run] [--json]
     shapa remote status [--check] [--json]
-    shapa remote devices [--revoke ID]
+    shapa remote devices [--revoke ID | --revoke-all | --reverify ID | --delete-client ID]
     shapa remote devices --mint NAME --env-file PATH --env-var VAR [--reach baseline|full]
                          [--wikis KEYS] [--scopes read,write]
+    shapa remote reverify                  (this machine's device: owner key + a one-time code)
+    shapa remote totp enroll | confirm | status
+    shapa remote events [--limit N] [--device ID] [--json]
     shapa remote logout
 
 The login lives in ``~/.shapa`` (``$SHAPA_REMOTE_DIR``): ``remote.json`` (url,
 device name, device id) and ``remote.token`` (mode 0600). The owner key comes
 from ``$SHAPA_OWNER_KEY`` or a hidden prompt - never from argv, never stored,
-never printed. Nothing here is needed unless a remote is configured; the engine
-works unchanged without one.
+never printed. The second factor is a one-time code (RFC 6238) from the owner's
+authenticator app, asked with the owner key for every action that grants or
+widens access (login, mint, re-verify, revoke-all, a new enrolment): from
+``$SHAPA_TOTP_CODE`` or a hidden prompt, never from argv. Its seed is made and
+kept by the server; ``totp enroll`` shows it once, on a terminal, and nowhere
+else. Nothing here is needed unless a remote is configured; the engine works
+unchanged without one.
 """
 
 from __future__ import annotations
@@ -28,11 +36,18 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 from shapa import db, remotesync, sync, syncstate
 from shapa.remotehttp import Client, RemoteError, check_url, clean_text
 
 OWNER_KEY_ENV = "SHAPA_OWNER_KEY"
+TOTP_CODE_ENV = "SHAPA_TOTP_CODE"
+#: The header a one-time code travels in, and the interval a device stays trusted (the Worker's values:
+#: ``hosted/src/totp.ts`` and ``verify.ts``; ``tests/test_parity.py`` holds them equal).
+TOTP_HEADER = "x-shapa-totp"
+TOTP_DIGITS = 6
+REVERIFY_DAYS = 14
 SCOPES = ("read", "write", "delete")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _TOKEN_RE = re.compile(r"^shp_([A-Za-z0-9-]{1,64})_[A-Za-z0-9_-]{8,200}$")
@@ -50,6 +65,26 @@ def _owner_key() -> str:
     if not key or not key.strip():
         raise UsageError(f"an owner key is required (${OWNER_KEY_ENV} or the prompt)")
     return key.strip()
+
+
+def _totp_code(prompt: str = "One-time code: ") -> str:
+    """The owner's one-time code, from ``$SHAPA_TOTP_CODE`` or a hidden prompt: six digits, never from argv."""
+    try:
+        raw = os.environ.get(TOTP_CODE_ENV) or getpass.getpass(prompt)
+    except EOFError:
+        raise UsageError(f"a one-time code is needed (${TOTP_CODE_ENV} or the prompt)") from None
+    code = re.sub(r"[\s-]", "", raw or "")
+    if not re.fullmatch(rf"\d{{{TOTP_DIGITS}}}", code):
+        raise UsageError(f"a one-time code is {TOTP_DIGITS} digits (${TOTP_CODE_ENV} or the prompt)")
+    return code
+
+
+def _step_up() -> dict:
+    return {TOTP_HEADER: _totp_code()}
+
+
+def _is_tty() -> bool:
+    return sys.stdout.isatty()
 
 
 def _device_name() -> str:
@@ -92,7 +127,7 @@ def cmd_login(args) -> int:
         scopes = _parse_scopes(args.scopes)
         owner = Client(url, _owner_key(), transport=TRANSPORT)
         minted = owner.request("POST", "/admin/devices", {"name": device, "scopes": scopes},
-                               timeout=15)
+                               timeout=15, headers=_step_up())
         token, device_id = minted.get("token"), minted.get("id")
         if not (isinstance(token, str) and _TOKEN_RE.match(token) and isinstance(device_id, str)
                 and _ID_RE.match(device_id)):
@@ -316,7 +351,7 @@ def cmd_mint(args, admin: Client) -> int:
             raise UsageError("--wikis is a comma list of wiki keys, or `all`")
     path = _check_env_file(Path(args.env_file))  # before the server is asked: no token without a place for it
     body = {"name": name, "scopes": scopes, "reach": args.reach, "wikis": wikis}
-    minted = admin.request("POST", "/admin/devices", body, timeout=15)
+    minted = admin.request("POST", "/admin/devices", body, timeout=15, headers=_step_up())
     token, device_id = minted.get("token"), minted.get("id")
     if not (isinstance(token, str) and _TOKEN_RE.match(token) and isinstance(device_id, str)
             and _ID_RE.match(device_id)):
@@ -350,6 +385,20 @@ def cmd_devices(args) -> int:
         admin.request("DELETE", f"/admin/devices/{args.revoke}", timeout=15)
         print(f"revoked {args.revoke}")
         return 0
+    if args.revoke_all:
+        out = admin.request("POST", "/admin/revoke-all", {}, timeout=30, headers=_step_up())
+        revoked = out.get("revoked") if isinstance(out.get("revoked"), list) else []
+        print(f"revoked {len(revoked)} device(s); every token and grant stopped")
+        return 0
+    if args.reverify:
+        return _reverify(admin, args.reverify)
+    if args.delete_client:
+        if not re.fullmatch(r"[A-Za-z0-9._~:/-]{1,300}", args.delete_client):
+            raise UsageError("not a client id")
+        out = admin.request("DELETE", f"/admin/clients/{quote(args.delete_client, safe='')}", timeout=30)
+        revoked = out.get("revoked") if isinstance(out.get("revoked"), list) else []
+        print(f"client deleted; {len(revoked)} grant(s) revoked, their live tokens stopped")
+        return 0
     listing = admin.request("GET", "/admin/devices", timeout=15).get("devices")
     if not isinstance(listing, list):
         raise RemoteError("unexpected device list from the server")
@@ -358,8 +407,105 @@ def cmd_devices(args) -> int:
             scopes = ",".join(str(s) for s in d.get("scopes", []) if isinstance(s, str))
             state = " revoked" if d.get("revoked") else ""
             reach = f" {clean_text(d['reach'], 10)}" if d.get("reach") in REACHES else ""
+            until = f" verified until {clean_text(d['verify_expires'], 25)}" if d.get("verify_expires") else \
+                ("" if d.get("revoked") else " NOT VERIFIED")
             print(f"{clean_text(d.get('id', '?'), 64)}  {clean_text(d.get('name', ''), 60)}  "
-                  f"{scopes}{reach}{state}")
+                  f"{scopes}{reach}{state}{until}")
+    return 0
+
+
+def _reverify(admin: Client, device_id: str) -> int:
+    if not _ID_RE.match(device_id):
+        raise UsageError("not a device id")
+    out = admin.request("POST", f"/admin/devices/{device_id}/reverify", {}, timeout=15, headers=_step_up())
+    device = out.get("device") if isinstance(out.get("device"), dict) else {}
+    until = f" until {clean_text(device['verify_expires'], 25)}" if device.get("verify_expires") else ""
+    print(f"verified {clean_text(device_id, 64)}{until}")
+    return 0
+
+
+def cmd_reverify(args) -> int:
+    """Verify this machine's own device again (its check lapses every few days)."""
+    creds = _creds()
+    return _reverify(Client(creds.url, _owner_key(), transport=TRANSPORT), creds.device_id)
+
+
+# --- the second factor -----------------------------------------------------------------------
+
+def _admin_url(args) -> str:
+    creds = syncstate.load_credentials()
+    url = check_url(args.url) if getattr(args, "url", None) else (creds.url if creds else None)
+    if url is None:
+        raise UsageError("not logged in - pass --url URL, or run `shapa remote login URL`")
+    return url
+
+
+def cmd_totp(args) -> int:
+    admin = Client(_admin_url(args), _owner_key(), transport=TRANSPORT)
+    if args.action == "status":
+        st = admin.request("GET", "/admin/totp", timeout=15)
+        print(f"enrolled: {bool(st.get('enrolled'))}  waiting for its first code: {bool(st.get('pending'))}  "
+              f"server key set: {bool(st.get('key_configured'))}")
+        return 0
+    if args.action == "confirm":
+        return _totp_confirm(admin)
+    # enroll: the seed is shown once, here, on a terminal. A redirected stdout would put it in a file or a log.
+    if not _is_tty():
+        raise UsageError("`totp enroll` shows the seed once: run it in a terminal, not a pipe or a file")
+    status = admin.request("GET", "/admin/totp", timeout=15)
+    headers = {TOTP_HEADER: _totp_code("Current one-time code (replaces the enrolled seed): ")} \
+        if status.get("enrolled") else None
+    out = admin.request("POST", "/admin/totp/enroll", {}, timeout=15, headers=headers)
+    uri, secret = out.get("uri"), out.get("secret")
+    if not (isinstance(uri, str) and uri.startswith("otpauth://totp/") and isinstance(secret, str)
+            and re.fullmatch(r"[A-Z2-7]{32}", secret)):
+        raise RemoteError("the server did not return a usable enrolment")
+    print("Add this to your authenticator app (shown once; Python's standard library has no QR encoder,")
+    print("so paste the URI into a QR generator you trust, or type the key by hand):")
+    print()
+    print(f"  {uri}")
+    print(f"  key (manual entry): {' '.join(secret[i:i + 4] for i in range(0, 32, 4))}")
+    print("  SHA-1, 6 digits, 30 seconds")
+    print()
+    return _totp_confirm(admin)
+
+
+def _totp_confirm(admin: Client) -> int:
+    for attempt in range(3):
+        code = _totp_code("First code from the app: ")
+        try:
+            admin.request("POST", "/admin/totp/confirm", {"code": code}, timeout=15)
+        except RemoteError as exc:
+            if exc.status != 401 or attempt == 2:
+                raise
+            print("that code was not accepted: wait for the next one", file=sys.stderr)
+            os.environ.pop(TOTP_CODE_ENV, None)  # a wrong code from the environment is not tried again
+            continue
+        print("enrolled: every sign-in, mint and re-verification now needs the owner key and a code")
+        return 0
+    return 1
+
+
+# --- the audit log -----------------------------------------------------------------------------
+
+def cmd_events(args) -> int:
+    admin = Client(_admin_url(args), _owner_key(), transport=TRANSPORT)
+    path = f"/admin/events?limit={int(args.limit)}" + (f"&device={args.device}" if args.device else "")
+    if args.device and not _ID_RE.match(args.device):
+        raise UsageError("not a device id")
+    events = admin.request("GET", path, timeout=15).get("events")
+    if not isinstance(events, list):
+        raise RemoteError("unexpected event list from the server")
+    rows = [e for e in events if isinstance(e, dict)]
+    if args.json:
+        keep = ("id", "ts", "device", "event", "ip", "country", "asn", "ua", "detail")
+        print(json.dumps([{k: clean_text(e.get(k, ""), 300) for k in keep} for e in rows]))
+        return 0
+    for e in rows:
+        where = " ".join(x for x in (clean_text(e.get("ip", ""), 64), clean_text(e.get("country", ""), 4),
+                                     f"AS{clean_text(e['asn'], 10)}" if e.get("asn") else "") if x)
+        print(f"{clean_text(e.get('ts', ''), 25)}  {clean_text(e.get('event', ''), 14):<13} "
+              f"{clean_text(e.get('device', '') or '-', 16):<16} {where}  {clean_text(e.get('detail', ''), 120)}")
     return 0
 
 
@@ -389,6 +535,12 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--json", action="store_true")
     dv = sub.add_parser("devices", help="list, revoke or mint devices (needs the owner key)")
     dv.add_argument("--revoke", default=None, metavar="ID")
+    dv.add_argument("--revoke-all", action="store_true",
+                    help="revoke every device and grant (needs a one-time code)")
+    dv.add_argument("--reverify", default=None, metavar="ID",
+                    help="trust a device for another interval (owner key and a one-time code)")
+    dv.add_argument("--delete-client", default=None, metavar="CLIENT_ID",
+                    help="delete an OAuth client and revoke every grant it holds; its live tokens stop at once")
     dv.add_argument("--url", default=None)
     dv.add_argument("--mint", default=None, metavar="NAME",
                     help="mint a device token and write it to --env-file as --env-var (never printed)")
@@ -403,13 +555,23 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --mint: the file that gets VAR=<token> (mode 0600; not a symlink, "
                          "not tracked by git; other lines are kept)")
     dv.add_argument("--env-var", default=None, metavar="VAR", help="with --mint: the variable name")
+    sub.add_parser("reverify", help="verify this machine's device again (owner key and a one-time code)")
+    tp = sub.add_parser("totp", help="the second factor: enroll, confirm, status (needs the owner key)")
+    tp.add_argument("action", choices=("enroll", "confirm", "status"))
+    tp.add_argument("--url", default=None)
+    ev = sub.add_parser("events", help="the audit log, 90 days (needs the owner key)")
+    ev.add_argument("--limit", type=int, default=50)
+    ev.add_argument("--device", default=None, metavar="ID")
+    ev.add_argument("--url", default=None)
+    ev.add_argument("--json", action="store_true")
     sub.add_parser("logout", help="forget the stored login")
     sub.add_parser("mcp", help="the hosted MCP URL when logged in and global_store is hosted (for installers)")
     return p
 
 
 _COMMANDS = {"login": cmd_login, "sync": cmd_sync, "status": cmd_status, "devices": cmd_devices,
-             "logout": cmd_logout, "mcp": cmd_mcp}
+             "logout": cmd_logout, "mcp": cmd_mcp, "reverify": cmd_reverify, "totp": cmd_totp,
+             "events": cmd_events}
 
 
 def run(argv: list[str]) -> int:

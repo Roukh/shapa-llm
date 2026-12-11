@@ -194,11 +194,16 @@ describe("MCP: OAuth tokens", () => {
     expect(w.isError).toBe(true);
     expect(w.text).toMatch(/^forbidden:/);
 
+    // an OAuth grant that passed the owner key and a one-time code is a full device: it writes a plain memory too
+    // (hosted-reach.md, "Reach"); one the owner limited to the baseline at consent still may not
+    const limited = await oauthLogin({ name: "Chat baseline", reach: "baseline" });
+    expect((await tool(limited.access, "save", { wiki: a.w, type: "memory", summary: "from a limited chat app" })).isError).toBe(true);
+    expect((await tool(limited.access, "save", { wiki: a.w, type: "idea", summary: "from a limited chat app" })).isError).toBe(false);
     const rw = await oauthLogin({ name: "Chat writer" });
-    // an OAuth grant is baseline: it writes ideas and decisions, never a plain memory (hosted-reach.md, "Reach")
-    expect((await tool(rw.access, "save", { wiki: a.w, type: "memory", summary: "from a chat app" })).isError).toBe(true);
-    expect((await tool(rw.access, "save", { wiki: a.w, type: "idea", summary: "from a chat app" })).isError).toBe(false);
-    const rec1 = (await get(rec(a.w, "/M1"), a.token)).body;
+    const saved = await tool(rw.access, "save", { wiki: a.w, type: "memory", summary: "from a chat app" });
+    expect(saved.isError, saved.text).toBe(false);
+    const id = /M\d+/.exec(saved.text)![0];
+    const rec1 = (await get(rec(a.w, `/${id}`), a.token)).body;
     expect(rec1.device).toBe("Chat writer");
 
     const dev = (await send("GET", "/admin/devices", { token: "test-owner-key-0123456789abcdef0123456789" })).body.devices.find((d: { name: string }) => d.name === "Chat writer");

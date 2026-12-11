@@ -4,9 +4,11 @@
 
 import { ApiError } from "./errors.js";
 import { SCOPES, WIKI_KEY_RE, nowIso, type Scope } from "./records.js";
+import { PLACES_MAX } from "./verify.js";
 
-/** What a device may read and write (hosted-reach.md, "Reach"): `full` is the operator's own machine and its agents;
- *  `baseline` (every OAuth grant, and a token minted so) reads stage 0 and writes notes, tasks, ideas and files. */
+/** What a device may read and write (hosted-reach.md, "Reach"): `full` is every device that passed the owner key and
+ *  the second factor, an OAuth grant included; `baseline` is an explicit per-device setting (the consent page's box, or
+ *  `reach: "baseline"` at mint) that reads stage 0 and writes notes, tasks, ideas and files. */
 export const REACHES = ["full", "baseline"] as const;
 export type Reach = (typeof REACHES)[number];
 
@@ -20,6 +22,9 @@ export interface Device {
   created: string;
   last_seen: string;
   revoked: string | null;
+  /** The last owner key + TOTP check for this device (empty: never). Server-side only: no request field sets it. */
+  verified_at: string;
+  client_id: string;
 }
 
 export const FAIL_LIMIT = 5;
@@ -69,26 +74,65 @@ function fromRow(r: Row): Device {
     scopes: JSON.parse(r["scopes"] as string) as Scope[],
     wikis: r["wikis"] === null ? null : (JSON.parse(r["wikis"] as string) as string[]),
     source: r["source"] as "token" | "oauth",
-    // An OAuth grant is baseline whatever the row says; a token is full unless minted baseline.
-    reach: r["source"] === "oauth" || r["reach"] === "baseline" ? "baseline" : "full",
+    reach: r["reach"] === "baseline" ? "baseline" : "full",
     created: r["created"] as string,
     last_seen: r["last_seen"] as string,
     revoked: (r["revoked"] as string | null) ?? null,
+    verified_at: r["verified_at"] as string,
+    client_id: r["client_id"] as string,
   };
 }
 
 export class Devices {
   constructor(private readonly sql: SqlStorage) {}
 
-  create(d: { name: string; scopes: Scope[]; wikis: string[] | null; source: "token" | "oauth"; tokenHash: string; reach?: Reach }): Device {
+  /** A new device. It is created verified: a device only comes into being through the owner key and a second factor, at
+   *  the consent page or at the admin mint. Its known places start empty and are learned from its first use (the place
+   *  the owner consented from is not where a chat provider's servers call from). */
+  create(d: { name: string; scopes: Scope[]; wikis: string[] | null; source: "token" | "oauth"; tokenHash: string; reach?: Reach; clientId?: string }): Device {
     const id = randomHex(8);
     const scopes = SCOPES.filter((s) => d.scopes.includes(s));
+    const now = nowIso();
     this.sql.exec(
-      `INSERT INTO devices (id, name, scopes, wikis, token_hash, source, reach, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO devices (id, name, scopes, wikis, token_hash, source, reach, created, verified_at, client_id, places) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, d.name, JSON.stringify(scopes), d.wikis === null ? null : JSON.stringify([...new Set(d.wikis)]), d.tokenHash, d.source,
-      d.source === "oauth" ? "baseline" : (d.reach ?? "full"), nowIso(),
+      d.reach ?? "full", now, now, d.clientId ?? "", "[]",
     );
     return this.get(id)!;
+  }
+
+  /** Stamp a device as verified now. The place that forced the check (`pending_place`) is accepted: the owner is saying it was them. */
+  verified(id: string): void {
+    const pending = String(this.sql.exec(`SELECT pending_place FROM devices WHERE id = ?`, id).toArray()[0]?.["pending_place"] ?? "");
+    if (pending) this.learnPlace(id, pending);
+    this.sql.exec(`UPDATE devices SET verified_at = ?, pending_place = '' WHERE id = ? AND revoked IS NULL`, nowIso(), id);
+  }
+
+  learnPlace(id: string, place: string): void {
+    const known = this.places(id);
+    if (!known.includes(place)) known.push(place);
+    this.sql.exec(`UPDATE devices SET places = ? WHERE id = ?`, JSON.stringify(known.slice(-PLACES_MAX)), id);
+  }
+
+  /** Where this device is known from, `country|asn`. Empty means no place was ever recorded (nothing to compare with). */
+  places(id: string): string[] {
+    const r = this.sql.exec(`SELECT places FROM devices WHERE id = ?`, id).toArray()[0];
+    try {
+      const v: unknown = JSON.parse(String(r?.["places"] ?? "[]"));
+      return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Withdraw the trust (not the device): the next request must be verified again. Used when a request came from a new place. */
+  lapse(id: string, place: string): void {
+    this.sql.exec(`UPDATE devices SET verified_at = '', pending_place = ? WHERE id = ?`, place, id);
+  }
+
+  /** Every live device, or the live ones of one OAuth client. */
+  live(clientId?: string): Device[] {
+    return this.list().filter((d) => !d.revoked && (clientId === undefined || d.client_id === clientId));
   }
 
   get(id: string): Device | null {
@@ -134,17 +178,22 @@ export class Devices {
   // --- failed owner-key attempts --------------------------------------------------------------
 
   /** Seconds to wait when this IP has used up its failures, else 0. */
-  blockedFor(ip: string): number {
+  blockedFor(ip: string, limit = FAIL_LIMIT): number {
     const now = Date.now();
     this.sql.exec(`DELETE FROM attempts WHERE ts < ?`, now - FAIL_WINDOW_MS);
     const rows = this.sql.exec(`SELECT ts FROM attempts WHERE ip = ? ORDER BY ts`, ip).toArray();
-    if (rows.length < FAIL_LIMIT) return 0;
-    const oldest = rows[rows.length - FAIL_LIMIT]!["ts"] as number;
+    if (rows.length < limit) return 0;
+    const oldest = rows[rows.length - limit]!["ts"] as number;
     return Math.max(1, Math.ceil((oldest + FAIL_WINDOW_MS - now) / 1000));
   }
 
   recordFailure(ip: string): void {
     this.sql.exec(`INSERT INTO attempts (ip, ts) VALUES (?, ?)`, ip, Date.now());
+  }
+
+  /** A success clears the second factor's failure run (the counter is of consecutive failures). */
+  clearFailures(key: string): void {
+    this.sql.exec(`DELETE FROM attempts WHERE ip = ?`, key);
   }
 }
 

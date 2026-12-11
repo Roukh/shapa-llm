@@ -8,9 +8,12 @@ The contract (record model, sync protocol, REST, MCP, auth) is `.shapa/arch/host
   so sync needs no merge engine.
 - **REST** (`/v1`, Hono + zod-openapi) and **remote MCP** (`/mcp`, `agents` + the MCP SDK) call the
   same store methods. `GET /openapi.json` is generated from the zod schemas in `src/records.ts`.
-- **Auth**: per-device tokens `shp_<device_id>_<secret>` (SHA-256 at rest) and OAuth 2.1 through
-  `@cloudflare/workers-oauth-provider` (dynamic registration, PKCE, a consent page that asks for the
-  owner key). Every request resolves to a live device row; revoking a device refuses both kinds.
+- **Auth**: one unified environment: a device or app that passes the owner key AND a one-time code
+  (TOTP, RFC 6238) gets full access, is trusted for 14 days, then proves itself again. Per-device tokens
+  `shp_<device_id>_<secret>` (SHA-256 at rest) and OAuth 2.1 through `@cloudflare/workers-oauth-provider`
+  (dynamic registration, PKCE, a consent page that asks for the owner key and a code). Every request
+  resolves to a live, verified device row; revoking a device refuses both kinds at once. Every grant,
+  verification, failure and revocation is in a 90-day audit log.
 
 ## Layout
 
@@ -26,6 +29,7 @@ The contract (record model, sync protocol, REST, MCP, auth) is `.shapa/arch/host
 | `src/focus.ts`, `src/skills.ts`, `src/skillmatch.ts`, `src/projects.ts` | The northstar and three fires, versioned skills (every active one readable by every device) with the BM25 `skill_match`, and the one-document-per-project gate (all documents told apart by tags; no schema change) |
 | `src/mcp.ts` | MCP tools |
 | `src/auth.ts`, `src/consent.ts`, `src/devices.ts`, `src/kit.ts` | Credentials, consent page, device rows, OAuth wiring |
+| `src/totp.ts`, `src/verify.ts`, `src/audit.ts`, `src/meta.ts` | The second factor, every lifetime, the audit log, where a request came from |
 | `src/redact.ts` | Port of `shapa/redact.py` |
 
 ## Develop
@@ -43,8 +47,10 @@ Run locally (the owner key is a value you choose, 32 or more characters; nothing
 `.dev.vars` you did not write yourself):
 
 ```sh
-npx wrangler dev --var SHAPA_OWNER_KEY:<a-long-random-value>
+npx wrangler dev --var SHAPA_OWNER_KEY:<a-long-random-value> --var SHAPA_TOTP_KEY:<another-long-random-value>
+# enrol a second factor first (`shapa remote totp enroll --url http://localhost:8787`), then:
 curl -s -X POST localhost:8787/admin/devices -H "authorization: Bearer <that value>" \
+  -H 'x-shapa-totp: <the code now shown by your app>' \
   -H 'content-type: application/json' -d '{"name":"laptop","scopes":["read","write"]}'
 ```
 
@@ -54,21 +60,60 @@ curl -s -X POST localhost:8787/admin/devices -H "authorization: Bearer <that val
    carries no account id.
 2. `npx wrangler secret put SHAPA_OWNER_KEY` with a random value of 32 or more characters
    (`openssl rand -base64 48`). Without it, `/admin` and the consent page answer 503.
-3. `npx wrangler deploy`. The Durable Object migration (`v1`) runs, and the `OAUTH_KV` namespace is
-   created and bound automatically because the config gives no `id`.
-4. Optional but recommended: put a Cloudflare rate-limiting rule on `/register`, `/token` and
+3. `npx wrangler secret put SHAPA_TOTP_KEY` with a second, different random value of 32 or more
+   characters. It encrypts the second factor's seed at rest and is the only thing that can open it; the
+   seed itself is made by the Worker and never leaves it except once, at enrolment. `wrangler.jsonc` lists
+   both under `secrets.required`, so a deploy without either stops with a clear error.
+4. `npx wrangler deploy`. The Durable Object migration (`v1`) runs, and the `OAUTH_KV` namespace is
+   created and bound automatically because the config gives no `id`. A store that already holds devices
+   is graded once: a device token is trusted from that day (and asks for a code in 14 days), an OAuth
+   grant is baseline and unverified, so its app signs in again.
+5. Enrol the second factor, in a terminal, before anything else (the consent page and `/admin` mint
+   refuse until a seed is enrolled): `SHAPA_OWNER_KEY=... shapa remote totp enroll --url https://<host>`
+   (or after `shapa remote login`, without `--url`). It prints an `otpauth://` URI (the standard library
+   has no QR encoder: paste the URI into an authenticator app that takes one, or type the printed key by
+   hand; SHA-1, 6 digits, 30 s), then asks for the first code. The seed is shown once, never in `--json`,
+   a log or a file; the command refuses a pipe or a redirect. Until the first code is confirmed nothing
+   changes, so a failed scan costs nothing. Whoever holds the owner key before this step can enrol their
+   own seed: do it right after deploying.
+6. Optional but recommended: put a Cloudflare rate-limiting rule on `/register`, `/token` and
    `/authorize`, and attach a custom domain. The Worker derives its OAuth issuer from the hostname
    a request arrives on.
 
 ## Operate
 
-- Mint a token: `POST /admin/devices {name, scopes, wikis?}` with `Authorization: Bearer <owner key>`.
-  The token is shown once.
-- List or revoke: `GET /admin/devices`, `DELETE /admin/devices/{id}`.
-- A chat client adds `https://<host>/mcp` as a remote MCP server and signs in on the consent page
-  with the owner key.
-- The owner key allows 5 wrong attempts per IP per 15 minutes, then 429. The IP is
-  `CF-Connecting-IP`, which Cloudflare sets; behind `wrangler dev` a client can choose it.
+- Mint a token: `POST /admin/devices {name, scopes, wikis?}` with `Authorization: Bearer <owner key>`
+  and a current one-time code in the header `X-Shapa-Totp`. The token is shown once. From the CLI:
+  `shapa remote devices --mint NAME --env-file PATH --env-var VAR` (the owner key from `$SHAPA_OWNER_KEY`
+  or a prompt, the code from `$SHAPA_TOTP_CODE` or a prompt; neither is ever an argument).
+- List or revoke: `GET /admin/devices` (with when each check runs out), `DELETE /admin/devices/{id}`,
+  `POST /admin/revoke-all` (a code too), `DELETE /admin/clients/{id}` (revokes every grant of an OAuth
+  client; its live tokens stop at once). CLI: `shapa remote devices [--revoke ID | --revoke-all |
+  --delete-client ID]`.
+- A chat client adds `https://<host>/mcp` as a remote MCP server and signs in on the consent page with
+  the owner key and a code. Its access token lasts an hour and its grant 14 days; the app then signs in
+  again. The page offers a box that limits one grant to the stage-0 baseline.
+- Every 14 days (`SHAPA_REVERIFY_DAYS` in `wrangler.jsonc`, 1 to 90) each device proves itself again:
+  `shapa remote reverify` for this machine, `shapa remote devices --reverify ID` for another, or the
+  app's own sign-in. A lapsed device is refused with that reason and kept; one unverified for 90 days is
+  revoked. A credential used from a country or network it was never seen at is lapsed at once
+  (`SHAPA_PLACE_CHECK` in `wrangler.jsonc`, `"0"` switches that off); verifying it accepts the new place.
+- The audit log: `shapa remote events [--limit N] [--device ID] [--json]` (90 days: grants, mints,
+  verifications, failed codes, revocations, deletions, lapses, new places, replayed refresh tokens, each
+  with address, country and network).
+- The owner key allows 5 wrong attempts per IP per 15 minutes, then 429, and so does the one-time code
+  (5 wrong per IP, and 5 across all IPs, per 15 minutes). The IP is `CF-Connecting-IP`, which
+  Cloudflare sets; behind `wrangler dev` a client can choose it.
+
+### Lost authenticator
+
+There are no recovery codes. The owner holds the Worker account, so the recovery is a Worker secret:
+`npx wrangler secret put SHAPA_TOTP_KEY` with a NEW random value. The stored seed no longer opens, so
+nothing is granted and `shapa remote totp enroll` is accepted with the owner key alone; scan the new seed
+and confirm its first code. Existing grants and tokens are untouched, but each asks for a code at its
+next re-verification. If the owner key itself is lost or leaked: `npx wrangler secret put SHAPA_OWNER_KEY`
+with a new value, then `shapa remote devices --revoke-all` (a code is needed) and sign every app in
+again. Local run without the secrets: `npx wrangler dev --var SHAPA_OWNER_KEY:<long value> --var SHAPA_TOTP_KEY:<another long value>`.
 
 ## Limits
 

@@ -50,7 +50,6 @@ from shapa.redact import redact
 DB_FILENAME = "shapa.db"
 SCHEMA_VERSION = 2
 BUSY_TIMEOUT_MS = 10_000
-EXPIRY_DAYS = 30
 SUMMARY_MAX = 160
 #: An M row nobody recalled for this long is dropped by the sweep. R and I
 #: rows are never dropped for disuse - only as duplicates or when superseded.
@@ -1759,7 +1758,6 @@ def related_issues(conn: sqlite3.Connection, item_id: str, *, k: int = 5,
 
 @dataclass
 class SweepReport:
-    expired: list[str]
     deleted_items: list[str]
     duplicates: list[tuple[str, str]]  # (deleted, kept)
     superseded: list[str]
@@ -1770,8 +1768,6 @@ class SweepReport:
 
     def lines(self) -> list[str]:
         out = []
-        if self.expired:
-            out.append(f"expired after {EXPIRY_DAYS} days: {', '.join(self.expired)}")
         if self.deleted_items:
             out.append(f"closed items removed: {len(self.deleted_items)}")
         if self.duplicates:
@@ -1807,9 +1803,8 @@ def sweep(conn: sqlite3.Connection, *, vectors: dict[str, list[float]] | None = 
           now: datetime | None = None, keep_closed_since: str | None = None) -> SweepReport:
     """Clean the database after a feature merges.
 
-    1. Live items created more than :data:`EXPIRY_DAYS` ago close as
-       ``expired`` - except an item claimed and updated within that window,
-       and every ancestor of one (work in progress keeps its feature).
+    1. Open work never expires: a feature, job or task stays until it is
+       closed (J73). Only closed items and stale non-ledger rows go.
     2. Closed items are deleted, except those closed at or after
        *keep_closed_since* (the merge that triggered this sweep keeps its
        rows until the next one; without it, the sweep's own start, so a sweep
@@ -1825,29 +1820,9 @@ def sweep(conn: sqlite3.Connection, *, vectors: dict[str, list[float]] | None = 
     7. Links and tags whose endpoint no longer exists are removed.
     """
     now_dt = now or datetime.now(timezone.utc)
-    cutoff = now_iso(now_dt - timedelta(days=EXPIRY_DAYS))
-    report = SweepReport([], [], [], [], [], [], 0)
+    report = SweepReport([], [], [], [], [], 0)
 
     keep_closed_since = keep_closed_since or now_iso(now_dt)
-    parents = dict(conn.execute("SELECT id, parent FROM items").fetchall())
-    active: set[str] = set()
-    for (iid,) in conn.execute("SELECT id FROM items WHERE status = 'claimed' AND updated >= ?",
-                               (cutoff,)):
-        while iid and iid not in active:
-            active.add(iid)
-            iid = parents.get(iid)
-    live = conn.execute("SELECT id FROM items WHERE status != 'closed' AND created < ? "
-                        "ORDER BY kind, CAST(SUBSTR(id, 2) AS INTEGER)", (cutoff,)).fetchall()
-    # the operator's task list: an open human_task or agent_task never expires, in any wiki
-    kept_tasks = {r[0] for r in conn.execute(
-        "SELECT t.id FROM tags t JOIN items i ON i.id = t.id WHERE t.tag IN (?, ?) AND i.kind = 'T' "
-        "AND i.status != 'closed'", tuple(OWNER_TAGS))}
-    for (iid,) in live:
-        if iid in active or iid in report.expired or iid in kept_tasks:
-            continue
-        report.expired.extend(c for c in close(conn, iid, "expired", now=now_dt)
-                              if c not in report.expired)
-
     with write(conn):
         report.deleted_items = [r[0] for r in conn.execute(
             "SELECT id FROM items WHERE status = 'closed' AND (closed IS NULL OR closed < ?)",

@@ -1,5 +1,6 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { VERIFY_KEY, migrate } from "../src/schema.js";
 import { OWNER, env, freshKey, get, mintAll, put, rec, row, send, sync, wiki } from "./helpers.js";
 import { mempmIn, rpc, sessionText, tool } from "./mcp-helpers.js";
 import { oauthLogin } from "./oauth-helpers.js";
@@ -62,7 +63,7 @@ interface Caller {
 }
 
 async function callers(): Promise<Caller[]> {
-  const oauth = await oauthLogin({ scopes: ["read", "write", "delete"], name: `chat-${freshKey()}` });
+  const oauth = await oauthLogin({ scopes: ["read", "write", "delete"], name: `chat-${freshKey()}`, reach: "baseline" });
   const minted = await send("POST", "/admin/devices", { token: OWNER, body: { name: `agent-${freshKey()}`, scopes: ["read", "write", "delete"], reach: "baseline" } });
   expect(minted.status).toBe(201);
   expect(minted.body.reach).toBe("baseline");
@@ -70,27 +71,33 @@ async function callers(): Promise<Caller[]> {
 }
 
 describe("reach: the device row", () => {
-  it("shows the reach on whoami and in the admin list; OAuth grants are baseline, tokens full unless minted otherwise", async () => {
-    const [oauth, base] = await callers();
+  it("shows the reach on whoami and in the admin list; an OAuth grant is full unless the owner limited it, a token full unless minted otherwise", async () => {
+    const [limited, base] = await callers();
     const full = await mintAll("full-one");
-    expect((await get("/v1/whoami", oauth!.token)).body.reach).toBe("baseline");
+    const grant = await oauthLogin({ name: `chat-full-${freshKey()}` });
+    expect((await get("/v1/whoami", limited!.token)).body.reach).toBe("baseline");
     expect((await get("/v1/whoami", base!.token)).body.reach).toBe("baseline");
     expect((await get("/v1/whoami", full.token)).body.reach).toBe("full");
-    const list = (await send("GET", "/admin/devices", { token: OWNER })).body.devices as { id: string; reach: string; source: string }[];
+    expect((await get("/v1/whoami", grant.access)).body.reach).toBe("full");
+    const list = (await send("GET", "/admin/devices", { token: OWNER })).body.devices as { id: string; reach: string; source: string; name: string }[];
     expect(list.find((d) => d.id === full.id)).toMatchObject({ reach: "full", source: "token" });
-    expect(list.filter((d) => d.source === "oauth").every((d) => d.reach === "baseline")).toBe(true);
+    expect(list.find((d) => d.name === grant.deviceName)).toMatchObject({ reach: "full", source: "oauth" });
     expect((await send("POST", "/admin/devices", { token: OWNER, body: { name: "x", scopes: ["read"], reach: "root" } })).status).toBe(400);
   });
 
-  it("treats a row stored before reach existed as full for a token and baseline for an OAuth grant", async () => {
+  it("grades a row stored before reach and verification existed: a token full and verified now, an OAuth grant baseline and unverified", async () => {
     const stub = env.STORE.getByName("main");
-    const ids = await runInDurableObject(stub, (_i, state) => {
+    const rows = await runInDurableObject(stub, (_i, state) => {
       const sql = state.storage.sql;
       sql.exec(`INSERT INTO devices (id, name, scopes, wikis, token_hash, source, created) VALUES ('aaaaaaaaaaaaaaa1', 'legacy token', '["read"]', NULL, 'x', 'token', '2026-01-01T00:00:00Z')`);
       sql.exec(`INSERT INTO devices (id, name, scopes, wikis, token_hash, source, created) VALUES ('aaaaaaaaaaaaaaa2', 'legacy grant', '["read"]', NULL, '', 'oauth', '2026-01-01T00:00:00Z')`);
-      return sql.exec(`SELECT id, reach FROM devices WHERE id LIKE 'aaaaaaaaaaaaaaa%' ORDER BY id`).toArray();
+      sql.exec(`DELETE FROM meta WHERE key = ?`, VERIFY_KEY);
+      migrate(sql);
+      return sql.exec(`SELECT id, reach, verified_at FROM devices WHERE id LIKE 'aaaaaaaaaaaaaaa%' ORDER BY id`).toArray();
     });
-    expect(ids.map((r) => r["reach"])).toEqual(["", ""]);
+    expect(rows[0]).toMatchObject({ reach: "" });
+    expect(String(rows[0]!["verified_at"])).toMatch(/^\d{4}-/);
+    expect(rows[1]).toMatchObject({ reach: "baseline", verified_at: "" });
     const list = (await send("GET", "/admin/devices", { token: OWNER })).body.devices as { id: string; reach: string }[];
     expect(list.find((d) => d.id === "aaaaaaaaaaaaaaa1")!.reach).toBe("full");
     expect(list.find((d) => d.id === "aaaaaaaaaaaaaaa2")!.reach).toBe("baseline");

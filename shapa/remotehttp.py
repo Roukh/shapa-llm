@@ -109,21 +109,23 @@ class Client:
         return None if self.deadline is None else self.deadline - time.monotonic()
 
     def request(self, method: str, path: str, payload=None, *, timeout: float = 15.0,
-                accept: str = "application/json"):
+                accept: str = "application/json", headers: dict | None = None):
         """Call ``METHOD path``; returns the parsed JSON object, or the text
-        for a non-JSON ``accept``. Raises :class:`RemoteError`."""
+        for a non-JSON ``accept``. ``headers`` adds to the fixed ones (the
+        one-time code of an admin step-up travels there, never in a URL).
+        Raises :class:`RemoteError`."""
         left = self.remaining()
         if left is not None:
             if left <= 0:
                 raise RemoteError("time budget exhausted")
             timeout = min(timeout, left)
-        headers = {"Authorization": f"Bearer {self._token}", "Accept": accept,
-                   "User-Agent": f"shapa/{__version__}"}
+        sent = {**(headers or {}), "Authorization": f"Bearer {self._token}", "Accept": accept,
+                "User-Agent": f"shapa/{__version__}"}
         body = None
         if payload is not None:
             body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        status, _hdrs, data = self.transport(method, self.url + path, headers, body, timeout)
+            sent["Content-Type"] = "application/json"
+        status, _hdrs, data = self.transport(method, self.url + path, sent, body, timeout)
         if not isinstance(status, int) or not isinstance(data, (bytes, bytearray)):
             raise RemoteError("invalid response from the server")
         if len(data) > MAX_RESPONSE_BYTES:
@@ -150,7 +152,7 @@ class Client:
                 code, message = self._scrub(err.get("code", ""))[:40], self._scrub(err.get("message", ""))
         except (ValueError, UnicodeDecodeError, AttributeError):
             pass
-        hint = {401: "not authorized - run `shapa remote login` again",
+        hint = {401: "not authorized - run `shapa remote reverify` (a device is verified again every 14 days) or `shapa remote login`",
                 403: "forbidden for this device", 429: "rate limited, try again later"}.get(status, "")
         text = f"server answered {status}" + (f": {hint}" if hint else "")
         if message:

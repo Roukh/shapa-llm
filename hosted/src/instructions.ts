@@ -66,7 +66,7 @@ const PRINCIPLE = "principle";
 const WRITE_FULL =
   "WRITE BACK: call `save` {wiki, type, summary, body?, tags?}; type memory|rule|issue|decision|idea|human_task|agent_task|document|note; " +
   'wiki is "global" or a repo key (`wikis`). Save every decision, idea and task. Never put secrets in.';
-// A baseline device (an OAuth grant, or a token minted so) is shown only what it may write.
+// A baseline device (the consent page's box, or a token minted so) is shown only what it may write.
 const WRITE_BASELINE =
   "WRITE BACK: call `save` {wiki, type, summary, body?, tags?}; type decision|idea|human_task|agent_task|document|note; " +
   'wiki is "global" or a repo key (`wikis`). Save every decision, idea and task. Never put secrets in.';

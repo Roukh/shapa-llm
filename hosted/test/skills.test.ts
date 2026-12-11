@@ -259,7 +259,7 @@ let nextDoc = 7000;
 const doc = () => `D${nextDoc++}`;
 
 async function baselineCallers(): Promise<{ name: string; token: string }[]> {
-  const oauth = await oauthLogin({ scopes: ["read", "write"], name: `chat-${freshKey()}` });
+  const oauth = await oauthLogin({ scopes: ["read", "write"], name: `chat-${freshKey()}`, reach: "baseline" });
   const minted = await send("POST", "/admin/devices", { token: OWNER, body: { name: `agent-${freshKey()}`, scopes: ["read"], reach: "baseline" } });
   expect(minted.status).toBe(201);
   return [{ name: "oauth", token: oauth.access }, { name: "baseline token", token: minted.body.token }];

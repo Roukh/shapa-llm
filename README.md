@@ -56,8 +56,8 @@ names the fix when something is missing. Then use your agent as usual.
 - **Wikis.** One per repo (`.shapa/`) and one global (`~/.shapa/memory`). A session reads both;
   a write goes to one (`--scope global|repo`).
 - **Ledger.** Features (a capability: one branch and PR) hold jobs (one commit, subject
-  `J<n>:`) and jobs hold tasks. Closing a merged feature sweeps closed, expired, duplicate and
-  stale rows; git history of the database is the record.
+  `J<n>:`) and jobs hold tasks. Closing a merged feature sweeps closed, duplicate and
+  stale rows (open work never expires); git history of the database is the record.
 - **Rows and documents.** Rows are memories, rules and issues. Documents are titled bodies kept
   whole, never swept. Notes are `arch/` and `research/` files. Recall ranks them by fused
   vectors and BM25 (`fused`), or BM25 alone without `[semantic]`.

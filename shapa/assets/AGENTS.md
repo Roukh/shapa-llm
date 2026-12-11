@@ -66,8 +66,8 @@ of a new row: [[placement]].
   (closes features whose branch merged elsewhere). Hooks never run a verify
   command.
 - Every merged feature closes its open jobs and tasks, deletes its
-  `temp/F<n>/`, and sweeps the database: open rows older than 30 days close
-  as expired; closed rows from earlier merges are deleted; duplicate and
+  `temp/F<n>/`, and sweeps the database: an open feature, job or task never
+  expires, however old; closed rows from earlier merges are deleted; duplicate and
   superseded memories, rules and issues are deleted; memories unused for 60
   days are deleted; similar rule pairs are linked `conflicts` for judgment.
   Deleted rows live on in the database file's git history.

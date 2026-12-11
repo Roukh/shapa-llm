@@ -1,4 +1,4 @@
-// What a `baseline` device (every OAuth grant, and a device token minted so) may write. What it may
+// What a `baseline` device (an explicit per-device setting: the consent page's box, or a token minted so) may write. What it may
 // READ is not decided here: it is the Repo's view (repo.ts `view`, tags.ts `baseVisible`), the one
 // place every read goes through. Here are the write limits (hosted-reach.md, "Reach"):
 //
@@ -24,6 +24,14 @@ export const SURVIVOR_MIN_AGE_MS = 10 * 60 * 1000;
 export const BASELINE_REFUSAL ="this device writes rules, notes, tasks, ideas, decisions and files";
 
 export const isBaseline = (d: Device): boolean => d.reach === "baseline";
+
+/** An agent device: an app or chat client acting through OAuth (full reach once the owner key and a one-time code passed), or
+ *  any device the owner limited to `baseline`. It is not the operator's own CLI. Reach decides what it reads and which kinds
+ *  of record it may create; being an agent decides the integrity guards that hold whatever the reach: the engine's tags and
+ *  records (the learning loop, a correction's and a serial task's words, the focus, a skill version, a repo node), no sync
+ *  (a sync put carries tags the guards would never see), the rule-at-stage-0 label, and deletes that name a survivor under an
+ *  hourly cap. A device token the operator minted with a delete scope is the CLI and is none of these. */
+export const isAgent = (d: Device): boolean => d.reach === "baseline" || d.source === "oauth";
 
 export function denyBaseline(d: Device, what = BASELINE_REFUSAL): void {
   if (isBaseline(d)) throw new ApiError("forbidden", what);
@@ -73,8 +81,19 @@ export const baselineEdits = (kind: Kind, tags: readonly string[]): boolean => b
 /** Refuse the write of a record by a baseline device when it is not one it may write (`baselineWrites`). A hidden
  *  record never gets here: the view answers 404 first. */
 export function baselineMayWrite(d: Device, kind: Kind, tags: readonly string[]): void {
-  if (!isBaseline(d) || baselineWrites(kind, tags)) return;
-  throw new ApiError("forbidden", kind === "D" && tags.includes("focus") ? "this device does not set the focus" : BASELINE_REFUSAL);
+  if (isBaseline(d) && !baselineWrites(kind, tags)) {
+    throw new ApiError("forbidden", kind === "D" && tags.includes("focus") ? "this device does not set the focus" : BASELINE_REFUSAL);
+  }
+  if (isAgent(d) && !agentWrites(kind, tags)) throw new ApiError("forbidden", ENGINE_RECORD_REFUSAL);
+}
+
+export const ENGINE_RECORD_REFUSAL = "this device does not write the engine's own records (the focus, a skill, a repo node): use the focus and skill tools, or the operator's CLI";
+
+/** What an agent device never writes whatever its reach: a record that names a skill (its tag would file a lesson into a skill version), the
+ *  focus document, a repo node. The dedicated focus tools, and the skill edit that passes the verifier, are the ways in. */
+export function agentWrites(kind: Kind, tags: readonly string[]): boolean {
+  if (tags.some((t) => t === "skill" || t.startsWith("skill:"))) return false;
+  return !(kind === "D" && (tags.includes("focus") || tags.includes(NODE_TAG)));
 }
 
 /** The order of the operator's lists (`rank:N`) is the operator's: a baseline device neither sets nor drops a rank tag. */
@@ -95,7 +114,7 @@ const BASELINE_ENGINE_TAGS: ReadonlySet<string> = new Set([IDEA_TAG, DECISION_TA
 /** Refuse a baseline device any engine tag it adds. A tag the record already held stays (an edit around the
  *  operator's `serves:` tag on a task is not an add); `held` is the record's tags before the write, [] for a create. */
 export function baselineKeepsEngineTags(d: Device, held: readonly string[], next: readonly string[], kind?: Kind): void {
-  if (!isBaseline(d)) return;
+  if (!isAgent(d)) return;
   const bad = next.find((t) => !held.includes(t) && isSystemTag(t) && !BASELINE_ENGINE_TAGS.has(t) && !t.startsWith(PROJECT_PREFIX) && !((kind === "N" || kind === "R") && t === BASELINE_TAG));
   if (bad !== undefined) throw new ApiError("forbidden", `this device does not set engine tags (${JSON.stringify(bad.slice(0, 40))}): only idea, decision, the task owner and one project`);
   // An issue row is the learning loop's record: its counters and states (`soft`, `learned`, `repeat-of:` ...) are the
@@ -114,7 +133,7 @@ const isLearningTag = (t: string): boolean => LEARNING_TAGS.includes(t) || LEARN
  *  a serial (the serial bundle prints its title and body into the builder's session). Its tags are a separate matter
  *  (`baselineKeepsEngineTags`, `guardSerial`). `p` is the edit as sent. */
 export function baselineKeepsEngineText(d: Device, kind: Kind, held: readonly string[], p: { summary?: unknown; title?: unknown; body?: unknown }): void {
-  if (!isBaseline(d) || (p.summary === undefined && p.title === undefined && p.body === undefined)) return;
+  if (!isAgent(d) || (p.summary === undefined && p.title === undefined && p.body === undefined)) return;
   if (kind === "I" && held.some(isLearningTag)) {
     throw new ApiError("forbidden", "this device does not rewrite a correction or other learning-loop issue: its words become principles (the operator edits it)");
   }
@@ -158,7 +177,7 @@ export function guardNodeSync(d: Device, tags: readonly string[], alias: unknown
 export function guardSerial(d: Device, held: readonly string[], next: readonly string[], viaSync: boolean): void {
   const added = next.find((t) => t.startsWith(SERIAL_PREFIX) && !held.includes(t));
   // An agent device does not drop one either: a task with no serial is a task whose title and body it may rewrite.
-  const dropped = isBaseline(d) ? held.find((t) => t.startsWith(SERIAL_PREFIX) && !next.includes(t)) : undefined;
+  const dropped = isAgent(d) ? held.find((t) => t.startsWith(SERIAL_PREFIX) && !next.includes(t)) : undefined;
   if ((added === undefined && dropped === undefined) || (viaSync && mayWritePrinted(d))) return;
   throw new ApiError("forbidden", "a serial is allocated by the operator's CLI (`shapa serial set T<n>`) and arrives by the operator's sync, never by the API or MCP");
 }

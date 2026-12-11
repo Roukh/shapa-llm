@@ -11,9 +11,14 @@ import time
 import pytest
 
 from shapa import cli, db, remote, remotehttp, remotesync, syncstate
-from tests.hosted_double import OWNER_KEY, HostedDouble
+from tests.hosted_double import OWNER_KEY, TOTP_CODE, HostedDouble
 
 URL = "https://hosted.example"
+
+
+@pytest.fixture(autouse=True)
+def one_time_code(monkeypatch):
+    monkeypatch.setenv("SHAPA_TOTP_CODE", TOTP_CODE)
 
 
 @pytest.fixture

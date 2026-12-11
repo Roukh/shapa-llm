@@ -1,7 +1,42 @@
+import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
+import { sealSeed, stepOf, totpCode } from "../src/totp.js";
 
 export const BASE = "https://shapa.test";
 export const OWNER = "test-owner-key-0123456789abcdef0123456789";
+export const TOTP_KEY = "test-totp-key-0123456789abcdef0123456789";
+/** The RFC 6238 test seed: its codes are known, so a test can make one for any moment. */
+export const TEST_SEED = new TextEncoder().encode("12345678901234567890");
+
+const store = () => env.STORE.getByName("main");
+
+/** Enrol the test seed as the active second factor (idempotent). */
+export async function enrolTotp(): Promise<void> {
+  const sealed = await sealSeed(TOTP_KEY, TEST_SEED);
+  await runInDurableObject(store(), (_i, state) => {
+    state.storage.sql.exec(
+      `INSERT INTO totp (id, seed, pending, last_step, updated) VALUES (1, ?, '', 0, '2026-01-01T00:00:00Z') ON CONFLICT (id) DO UPDATE SET seed = excluded.seed, pending = ''`,
+      sealed,
+    );
+  });
+}
+
+/** The code for the current step, shifted by `steps`; nothing about the store changes. */
+export const codeAt = (steps = 0, nowMs = Date.now()): Promise<string> => totpCode(TEST_SEED, stepOf(nowMs) + steps);
+
+/** A code that has not been used: the step counter is rewound first, as if a new step had begun. Most tests need one per
+ *  admin call and cannot wait 30 seconds for the next; the replay tests do not call this. */
+export async function freshTotp(steps = 0): Promise<string> {
+  await enrolTotp();
+  await runInDurableObject(store(), (_i, state) => {
+    state.storage.sql.exec(`UPDATE totp SET last_step = 0 WHERE id = 1`);
+    state.storage.sql.exec(`DELETE FROM attempts WHERE ip = 'totp:seed'`);
+  });
+  return codeAt(steps);
+}
+
+/** Admin calls that grant or widen access need a one-time code as well as the owner key. */
+const STEP_UP = [/^POST \/admin\/devices$/, /^POST \/admin\/devices\/[0-9a-f]{16}\/reverify$/, /^POST \/admin\/revoke-all$/];
 
 /** Call the real Worker (and its Durable Object) like a client would. */
 export function call(path: string, init: RequestInit = {}): Promise<Response> {
@@ -18,10 +53,13 @@ export interface Reply<T = any> {
 export async function send(
   method: string,
   path: string,
-  opts: { token?: string; body?: unknown; raw?: string; headers?: Record<string, string> } = {},
+  opts: { token?: string; body?: unknown; raw?: string; headers?: Record<string, string>; noTotp?: boolean } = {},
 ): Promise<Reply> {
   const headers: Record<string, string> = { ...opts.headers };
   if (opts.token) headers["authorization"] = `Bearer ${opts.token}`;
+  if (opts.token === OWNER && !opts.noTotp && !headers["x-shapa-totp"] && STEP_UP.some((re) => re.test(`${method} ${path}`))) {
+    headers["x-shapa-totp"] = await freshTotp();
+  }
   let body: string | undefined;
   if (opts.raw !== undefined) body = opts.raw;
   else if (opts.body !== undefined) body = JSON.stringify(opts.body);

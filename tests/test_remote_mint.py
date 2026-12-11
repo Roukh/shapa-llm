@@ -8,7 +8,7 @@ import pytest
 
 from shapa import remote
 from tests.hosted_double import OWNER_KEY
-from tests.test_remote import double, logged_in, run  # noqa: F401  (the fixtures are imported)
+from tests.test_remote import double, logged_in, one_time_code, run  # noqa: F401  (the fixtures are imported)
 
 
 def mint(capsys, path, *extra, var="OPENAI_TOKEN", name="openai"):

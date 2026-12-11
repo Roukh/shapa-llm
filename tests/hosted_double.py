@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
 OWNER_KEY = "o" * 40
+TOTP_CODE = "123456"   # the one-time code this double accepts, once per step-up (the real one is RFC 6238)
+TOTP_SEED = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 MAX_OPS = 200
 MAX_RECORD_BYTES = 1_000_000
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
@@ -70,6 +72,9 @@ class HostedDouble:
         self.mutate_response = None  # fn(path, payload) -> payload, to play hostile server
         self.redirect_to = None
         self.on_sync = None    # fn(key, request) called before a sync request is processed
+        self.totp = {"enrolled": False, "pending": False}
+        self.events = []       # the audit log: dicts as the Worker lists them
+        self.codes_seen = []   # the one-time codes the step-up routes were sent
 
     # -- transport ---------------------------------------------------------------------
     def transport(self, method, url, headers, body, timeout):
@@ -96,7 +101,7 @@ class HostedDouble:
         if path.startswith("/admin/"):
             if bearer != OWNER_KEY:
                 return 401, self.err("unauthorized", "bad owner key")
-            return self.admin(method, path, body)
+            return self.admin(method, path, body, {k.lower(): v for k, v in headers.items()})
         device = self.device_for(bearer)
         if device is None:
             return 401, self.err("unauthorized", "bad token")
@@ -120,7 +125,54 @@ class HostedDouble:
                 return d
         return None
 
-    def admin(self, method, path, body):
+    def step_up(self, headers):
+        """The Worker's second factor on a mint, a re-verification and revoke-all: a header with a current code."""
+        code = headers.get("x-shapa-totp", "")
+        self.codes_seen.append(code)
+        if not code:
+            return 401, self.err("unauthorized", "a one-time code is required (header x-shapa-totp)")
+        if code != TOTP_CODE:
+            return 401, self.err("unauthorized", "wrong or already used code")
+        return None
+
+    def admin(self, method, path, body, headers=None):
+        headers = headers or {}
+        if (path == "/admin/devices" and method == "POST") or path == "/admin/revoke-all" \
+                or re.fullmatch(r"/admin/devices/[^/]+/reverify", path):
+            refused = self.step_up(headers)
+            if refused:
+                return refused
+        if path == "/admin/totp" and method == "GET":
+            return 200, {**self.totp, "key_configured": True}
+        if path == "/admin/totp/enroll" and method == "POST":
+            if self.totp["enrolled"]:
+                refused = self.step_up(headers)
+                if refused:
+                    return refused
+            self.totp["pending"] = True
+            return 200, {"secret": TOTP_SEED, "uri": f"otpauth://totp/shapa%3Ahosted.example?secret={TOTP_SEED}&issuer=shapa&algorithm=SHA1&digits=6&period=30"}
+        if path == "/admin/totp/confirm" and method == "POST":
+            if json.loads(body).get("code") != TOTP_CODE or not self.totp["pending"]:
+                return 401, self.err("unauthorized", "wrong or already used code")
+            self.totp = {"enrolled": True, "pending": False}
+            return 200, {"enrolled": True}
+        if path == "/admin/revoke-all" and method == "POST":
+            ids = [d["id"] for d in self.devices.values() if not d["revoked"]]
+            for i in ids:
+                self.devices[i]["revoked"] = True
+            return 200, {"revoked": ids}
+        m = re.fullmatch(r"/admin/devices/([^/]+)/reverify", path)
+        if m and method == "POST":
+            d = self.devices.get(m.group(1))
+            if d is None:
+                return 404, self.err("not_found", "no such device")
+            d["verified"] = True
+            return 200, {"device": {"id": d["id"], "verify_expires": "2099-01-15T00:00:00Z"}}
+        m = re.fullmatch(r"/admin/clients/(.+)", path)
+        if m and method == "DELETE":
+            return 200, {"revoked": [i for i, d in self.devices.items() if d.get("client_id") == m.group(1)]}
+        if path == "/admin/events" and method == "GET":
+            return 200, {"events": self.events}
         if path == "/admin/devices" and method == "POST":
             req = json.loads(body)
             did = f"d{len(self.devices) + 1}"
