@@ -46,7 +46,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from shapa import db
+from shapa import db, skills
 from shapa.docs import _add_body_flags, _body_from
 from shapa.ledger import CommandError, _connect, _roots, _subcommand_adder, run, scoped_root
 
@@ -122,9 +122,13 @@ def _who_of(tags) -> tuple[list[str], list[str]]:
 def segments_of(label: str, v: WorkflowVersion) -> list[str]:
     """The segments a workflow belongs to: its ``service:NAME`` and ``folder:PATH`` tags, or the wiki it lives in
     (*label*: ``global`` or ``repo``) when it carries neither."""
-    scopes = v.scopes or {}
-    named = [db.SERVICE_PREFIX + x for x in scopes.get("service", [])] + [db.FOLDER_PREFIX + x for x in scopes.get("folder", [])]
-    return named or [label]
+    return _segment_names(v.scopes) or [label]
+
+
+def _segment_names(scopes: dict | None) -> list[str]:
+    """``service:NAME`` and ``folder:PATH`` for the service and folder tags of a workflow."""
+    scopes = scopes or {}
+    return [db.SERVICE_PREFIX + x for x in scopes.get("service", [])] + [db.FOLDER_PREFIX + x for x in scopes.get("folder", [])]
 
 
 def applies(tags, *, role: str | None = None, agent: str | None = None, actions=(), services=(), folders=()) -> bool:
@@ -215,8 +219,6 @@ def add_version(conn: sqlite3.Connection, name: str, body: str, *, new: bool = F
     ``active`` makes it the active version (the one before becomes ``previous``), otherwise it is ``pending``;
     *privileged* (the local CLI) lets a new version of a baseline workflow keep stage 0. *segment* (see
     :func:`segment_tags`) sets the role, agent and scope tags; a version without any keeps the previous one's."""
-    from shapa import skills
-
     name = _name(name)
     body = check_body(body)
     existing = versions(conn, name)
@@ -229,9 +231,7 @@ def add_version(conn: sqlite3.Connection, name: str, body: str, *, new: bool = F
     number = max((v.version for v in existing), default=0) + 1
     first_active = active and not existing
     prev = existing[-1] if existing else None
-    carried = skills._inherited_stage(conn, prev, privileged)
-    # the scope tags of the stage helper and the segment tags overlap: the segment is decided once, here
-    carried = [t for t in carried if not t.startswith(_SEGMENT_FAMILIES)] + _segment_tags(conn, prev, segment or [])
+    carried = skills._inherited_stage(conn, prev, privileged, scopes=False) + _segment_tags(conn, prev, segment or [])
     doc_id = db.add_doc(conn, name, body, source=source, system=True, alias=f"{NAME_TAG}{name}.v{number}",
                         privileged=privileged,
                         tags=[db.WORKFLOW_TAG, f"{NAME_TAG}{name}", f"{VERSION_TAG}{number}",
@@ -299,66 +299,29 @@ def for_segment(roots, *, role: str | None = None, agent: str | None = None, act
 
 # --- feedback: a lesson from a row ----------------------------------------------------------------
 
-#: Lesson text kept in a version (the skills' cap), and workflows one row may feed.
-LESSON_BODY_MAX = 1500
-MAX_LESSON_WORKFLOWS = 3
-
-
-def _named_workflows(conn: sqlite3.Connection, row_id: str) -> list[str]:
-    """Workflows a row names: a ``workflow:NAME`` tag, or an ``about`` link to a version."""
-    names: list[str] = []
-    for (t,) in conn.execute("SELECT tag FROM tags WHERE id = ? AND tag LIKE 'workflow:%'", (row_id,)):
-        n = t[len(NAME_TAG):]
-        if NAME_RE.match(n) and n not in names:
-            names.append(n)
-    for (dst,) in conn.execute("SELECT dst FROM links WHERE src = ? AND rel = 'about'", (row_id,)):
-        d = db.get_doc(conn, dst) if db.kind_of(dst) == "D" else None
-        v = _from_doc(d) if d else None
-        if v and v.name not in names:
-            names.append(v.name)
-    return names
-
-
 _MENTION_RE = re.compile(r"(?<![\w:-])workflow:([a-z0-9][a-z0-9-]{0,63})(?![\w:-])")
 
 
 def named_in(conn: sqlite3.Connection, text: str) -> list[str]:
-    """The ``workflow:NAME`` tags for the workflows that exist and that *text* names as ``workflow:NAME`` (at most
-    :data:`MAX_LESSON_WORKFLOWS`): how a correction that names a workflow is tied to it. A name that is no workflow is ignored."""
-    out: list[str] = []
-    for name in _MENTION_RE.findall(str(text or "")):
-        if name not in [t[len(NAME_TAG):] for t in out] and versions(conn, name):
-            out.append(NAME_TAG + name)
-    return out[:MAX_LESSON_WORKFLOWS]
-
-
-def _quote(text: str, limit: int) -> str:
-    return "\n".join("> " + line for line in text.strip()[:limit].splitlines() if line.strip())
+    """The ids of the latest versions of the workflows that exist and that *text* names as ``workflow:NAME`` (at most
+    :data:`skills.MAX_LESSONS`): what a correction that names workflows is linked ``about``, so each one gets its lesson
+    (``lesson_from_row``) and the record itself carries no ``workflow:`` tag, of which a record holds one. A name that is no
+    workflow is ignored."""
+    ids: list[str] = []
+    for name in dict.fromkeys(_MENTION_RE.findall(str(text or ""))):
+        vs = versions(conn, name)
+        if vs:
+            ids.append(vs[-1].doc_id)
+    return ids[:skills.MAX_LESSONS]
 
 
 def lesson_from_row(conn: sqlite3.Connection, row_id: str) -> list[WorkflowVersion]:
     """File a PENDING version for each workflow the row names (once per row): the workflow's latest version plus the
     lesson, quoted line by line so it can open no step of its own. Never activates; ``shapa workflow activate`` does."""
-    row = db.get_row(conn, row_id)
-    if row is None:
-        return []
-    out = []
-    for name in _named_workflows(conn, row_id)[:MAX_LESSON_WORKFLOWS]:
-        vs = versions(conn, name)
-        if not vs:
-            continue
-        marker = f"[{row.id}]"
-        if any(marker in v.body for v in vs):
-            continue
-        if sum(1 for v in vs if v.status == "pending") >= MAX_PENDING:
-            continue  # the review queue is full: new lessons wait until the operator clears it
-        lesson = f"\n\n## Lesson {marker} ({db.KIND_NAMES[row.kind]}, pending review)\n\n{_quote(row.summary, 200)}"
-        if row.body.strip():
-            lesson += "\n>\n" + _quote(row.body, LESSON_BODY_MAX)
-        if len(vs[-1].body) + len(lesson) > BODY_MAX:
-            continue
-        out.append(add_version(conn, name, vs[-1].body + lesson, source=f"lesson:{row.id}"))
-    return out
+    return skills.file_lessons(
+        conn, row_id, skills.named_by_row(conn, row_id, NAME_TAG, NAME_RE, _from_doc), versions,
+        lambda c, name, base, lesson, source: add_version(c, name, base.body + lesson, source=source),
+        max_pending=MAX_PENDING, fits=lambda base, lesson: len(base.body) + len(lesson) <= BODY_MAX)
 
 
 def _line(v: WorkflowVersion) -> str:
@@ -381,9 +344,7 @@ def _listed(s: dict, label: str, role: str | None, agent: str | None, segment: s
     if agent and s["agents"] and agent not in s["agents"]:
         return False
     if segment:
-        scopes = s["scopes"] or {}
-        named = [db.SERVICE_PREFIX + x for x in scopes.get("service", [])] + [db.FOLDER_PREFIX + x for x in scopes.get("folder", [])]
-        return segment in (named or [label])
+        return segment in (_segment_names(s["scopes"]) or [label])
     return True
 
 

@@ -64,7 +64,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from shapa import config, db, embed, metrics, skills
+from shapa import config, db, embed, metrics, skills, workflow
 from shapa.ledger import CommandError, _subcommand_adder
 
 LEX_REPEAT, COS_REPEAT = 0.55, 0.85
@@ -806,8 +806,6 @@ def awaiting_activation(ss: list[Scope] | None = None, conn=None) -> list[dict]:
     """Pending skill versions that a learned principle filed (``{skill, version, lesson}``) and pending workflow versions
     that a principle or a correction filed (``{workflow, version, lesson}``). Only ``shapa skill activate`` and
     ``shapa workflow activate`` make one live."""
-    from shapa import workflow
-
     out = []
     conns = [(None, conn)] if conn is not None else [(s, s.conn()) for s in (ss or [])]
     try:
@@ -1091,34 +1089,18 @@ def _candidates(ss: list[Scope], target: Scope, principle: str, serve: str, embe
     return sorted(out.values(), key=lambda c: (not c["churn"], c["id"]))
 
 
-def _find_workflow(ss: list[Scope], name: str) -> Scope:
-    from shapa import workflow
-
-    for s in ss:
-        c = s.conn()
-        try:
-            if workflow.versions(c, name):
-                return s
-        finally:
-            c.close()
-    raise db.LedgerError(f"no workflow {name!r} in scope: start it with `shapa workflow add`")
-
-
 def _find_named(ss: list[Scope], named: str) -> Scope:
     """The wiki holding the skill or workflow a ``skill:NAME`` or ``workflow:NAME`` tag names."""
     kind, _, name = named.partition(":")
-    return _find_workflow(ss, name) if kind == "workflow" else _find_skill(ss, name)
-
-
-def _find_skill(ss: list[Scope], name: str) -> Scope:
+    versions = workflow.versions if kind == "workflow" else skills.versions
     for s in ss:
         c = s.conn()
         try:
-            if skills.versions(c, name):
+            if versions(c, name):
                 return s
         finally:
             c.close()
-    raise db.LedgerError(f"no skill {name!r} in scope: start it with `shapa skill add`")
+    raise db.LedgerError(f"no {kind} {name!r} in scope: start it with `shapa {kind} add`")
 
 
 def _parse_into(into: str | None, ss: list[Scope]) -> tuple[str | None, str | None, str | None]:

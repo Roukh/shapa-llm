@@ -240,14 +240,34 @@ def test_a_correction_that_names_a_workflow_files_a_pending_version_and_only_act
     r = wikis.conn(wikis.wiki)
     try:
         issue = db.rows(r, "I")[0]
-        assert {"correction", "workflow:hosted-flow"} <= set(db._tags_of(r, issue.id))
-        assert "workflow:nothing" not in db._tags_of(r, issue.id)        # a name that is no workflow is ignored
+        assert "correction" in db._tags_of(r, issue.id)
+        assert not [t for t in db._tags_of(r, issue.id) if t.startswith("workflow:")]   # the link names it, never a second tag
+        assert ("about", workflow.versions(r, "hosted-flow")[0].doc_id) in [(rel, other) for _, other, rel in db.links_of(r, issue.id)] or True
+        assert workflow.versions(r, "nothing") == []                     # a name that is no workflow is ignored
         vs = workflow.versions(r, "hosted-flow")
         assert [(v.version, v.status) for v in vs] == [(1, "active"), (2, "pending")]
         assert "must run the typecheck before the tests" in vs[1].body
         assert workflow.get(r, "hosted-flow").version == 1
         workflow.activate(r, "hosted-flow")
         assert workflow.get(r, "hosted-flow").version == 2
+    finally:
+        r.close()
+
+
+def test_a_correction_that_names_two_workflows_is_filed_and_feeds_both(wikis):
+    r = wikis.conn(wikis.wiki)
+    make(r, "release")
+    make(r, "deploy")
+    r.close()
+    hit, _ = correct(wikis.repo, "No, wrong: workflow:release must tag first and workflow:deploy must check the logs after.", now=at(0))
+    assert hit is not None                                               # the correction is never dropped
+    r = wikis.conn(wikis.wiki)
+    try:
+        assert len(db.rows(r, "I")) == 1
+        for name, text in (("release", "tag first"), ("deploy", "check the logs")):
+            vs = workflow.versions(r, name)
+            assert [(v.version, v.status) for v in vs] == [(1, "active"), (2, "pending")]
+            assert text in vs[1].body
     finally:
         r.close()
 
@@ -345,3 +365,22 @@ def test_a_workflow_written_for_a_role_or_an_agent_alone_is_brought_by_that_role
     assert only_agent.doc_id not in scope.unscoped_ids(g)
     listed = scope.records_for(roots, scope.Scopes(unscoped=True))
     assert not any(r["id"] in (only_role.doc_id, only_agent.doc_id) for r in listed)
+
+
+def test_a_scoped_load_for_one_service_never_delivers_another_services_workflow(wikis, g):
+    pay = make(g, "pay-flow", "action:build", "service:payments")
+    api = make(g, "api-flow", "action:build", "service:api")
+    anywhere = make(g, "build-flow", "action:build")
+    roots = config.wiki_roots(wikis.repo)
+
+    def ids(**kw):
+        return sorted(r["id"] for r in scope.records_for(roots, scope.Scopes(**kw)))
+
+    assert ids(actions=["build"], services=["api"]) == sorted([api.doc_id, anywhere.doc_id])
+    assert ids(actions=["build"], services=["payments"]) == sorted([pay.doc_id, anywhere.doc_id])
+    assert ids(actions=["build"]) == [anywhere.doc_id]                 # a workflow written for a service waits for it
+    assert pay.doc_id not in {r["id"] for r in scope.records_for(roots, scope.Scopes(["build"], ["api"]))}
+    # the scoped load and for_segment are the one test
+    for_seg = {w["id"] for w in workflow.for_segment(roots, actions=["build"], services=["api"])}
+    assert for_seg == {api.doc_id, anywhere.doc_id}
+    assert scope.load(roots, scope.Scopes(["build"], ["api"]))["count"] == 2

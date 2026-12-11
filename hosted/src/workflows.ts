@@ -14,7 +14,7 @@ import type { Repo, Stored } from "./repo.js";
 import { isAgent } from "./reach.js";
 import { scopesOf } from "./tags.js";
 import { SERVICE_RE } from "./gates.js";
-import { MAX_LESSON_SKILLS } from "./skills.js";
+import { fileLessons, type LessonKind } from "./skills.js";
 
 /** The local engine's `workflow.NAME_RE` and `workflow.ITEM_RE`, `BODY_MAX` and `MAX_PENDING` (tests/test_parity.py holds them equal). */
 export const WORKFLOW_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -173,53 +173,22 @@ export function createWorkflow(repo: Repo, d: Device, wiki: string, input: { nam
 
 // --- feedback: a lesson from a row --------------------------------------------------------------------
 
-const LESSON_BODY_MAX = 1500;
-const quote = (text: string, limit: number): string => text.trim().slice(0, limit).split(/\r?\n/).filter((l) => l.trim()).map((l) => `> ${l}`).join("\n");
-
-/** Workflows a row names with a `workflow:NAME` tag (the REST and MCP writes carry no links). */
-function namedWorkflows(tags: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const t of tags) {
-    if (!t.startsWith(WORKFLOW_PREFIX)) continue;
-    const n = t.slice(WORKFLOW_PREFIX.length);
-    if (WORKFLOW_NAME_RE.test(n) && !out.includes(n)) out.push(n);
-  }
-  return out;
-}
-
-/** `workflow.lesson_from_row`: file a PENDING version for each workflow the row names (once per row): the workflow's latest version plus
- *  the lesson, every line quoted so it can open no step of its own. Never activates; `shapa workflow activate` does. The new version
- *  keeps the segment tags of the one it builds on. */
-export function workflowLessonFromRow(repo: Repo, wiki: string, row: Stored, device: string): number {
-  if (row.kind !== "M" && row.kind !== "R" && row.kind !== "I") return 0;
-  let filed = 0;
-  const heads = repo.docsLight(wiki).flatMap((d) => { const h = workflowHead(d.tags); return h ? [{ ...h, id: d.id, tags: d.tags }] : []; });
-  for (const name of namedWorkflows(row.tags).slice(0, MAX_LESSON_SKILLS)) {
-    const vs = heads.filter((h) => h.name === name).sort((a, b) => a.version - b.version);
-    const last = vs[vs.length - 1];
-    if (!last) continue;
-    if (repo.lessonFiled(wiki, `${WORKFLOW_PREFIX}${name}`, row.id)) continue;
-    if (vs.filter((h) => h.status === "pending").length >= WORKFLOW_MAX_PENDING) continue; // the review queue is full
-    const stored = repo.get(wiki, last.id);
-    if (!stored) continue;
-    const kind = row.kind === "M" ? "memory" : row.kind === "R" ? "rule" : "issue";
-    let lesson = `\n\n## Lesson [${row.id}] (${kind}, pending review)\n\n${quote(String(row.data["summary"] ?? ""), 200)}`;
-    const text = String(row.data["body"] ?? "");
-    if (text.trim()) lesson += `\n>\n${quote(text, LESSON_BODY_MAX)}`;
+const WORKFLOW_LESSONS: LessonKind = {
+  prefix: WORKFLOW_PREFIX,
+  nameRe: WORKFLOW_NAME_RE,
+  head: workflowHead,
+  maxPending: WORKFLOW_MAX_PENDING,
+  build(name, number, last, stored, lesson) {
     const body = String(stored.data["body"] ?? "") + lesson;
-    if (Array.from(body).length > WORKFLOW_BODY_MAX) continue;
-    const number = last.version + 1;
-    const id = repo.allocId(wiki, "D");
-    const alias = `${WORKFLOW_PREFIX}${name}.v${number}`;
-    const built = buildData("D", id, { title: name, body, alias: repo.aliasHolder(wiki, alias) ? "" : alias, mime: "text/markdown", source: `lesson:${row.id}` });
-    const ts = nowIso();
+    if (Array.from(body).length > WORKFLOW_BODY_MAX) return null;
+    // the new version keeps the segment of the one it builds on (its stage-0 and proposed marks stay the operator's)
     const segment = last.tags.filter((t) => /^(action|service|folder|role|agent|stage):/.test(t) && t !== "stage:0" && !t.startsWith("stage-proposed:"));
-    const n: Normalized = {
-      id, uid: randomHex(16), kind: "D", created: ts, updated: ts, deleted: false, alias: built.alias, data: built.data,
-      tags: normTags([WORKFLOW_TAG, `${WORKFLOW_PREFIX}${name}`, `v:${number}`, "status:pending", ...segment]), links: [],
-    };
-    repo.save(wiki, n, device, null);
-    filed += 1;
-  }
-  return filed;
+    return { title: name, body, tags: [WORKFLOW_TAG, `${WORKFLOW_PREFIX}${name}`, `v:${number}`, "status:pending", ...segment] };
+  },
+};
+
+/** `workflow.lesson_from_row`: a PENDING version for each workflow the row names with a `workflow:NAME` tag (once per row): the workflow's
+ *  latest version plus the lesson, every line quoted so it can open no step of its own. Never activates; `shapa workflow activate` does. */
+export function workflowLessonFromRow(repo: Repo, wiki: string, row: Stored, device: string): number {
+  return fileLessons(repo, wiki, row, device, WORKFLOW_LESSONS);
 }

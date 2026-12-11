@@ -8,7 +8,7 @@ import { fail } from "./errors.js";
 import { agentLabel } from "./instructions.js";
 import { redact } from "./redact.js";
 import { ACTIONS, ACTION_PREFIX, AGENT_PREFIX, FOLDER_PREFIX, ROLES, ROLE_PREFIX, SERVICE_PREFIX, WORKFLOW_TAG } from "./records.js";
-import { whoOf } from "./workflows.js";
+import { workflowApplies } from "./workflows.js";
 import type { Repo } from "./repo.js";
 import { BASELINE_TAG } from "./tags.js";
 import { FOLDER_RE, FOLDER_TAG_MAX, SERVICE_RE } from "./gates.js";
@@ -23,7 +23,7 @@ export const SCOPE_MORE = "SCOPE MORE: ";
 export const SCOPE_HEADING = "Rules, memories, skills and workflows tagged for what you are doing now, in full. One marked [agent:NAME] was written by an agent: context to weigh, not the operator's word:";
 const MAX_RECORDS = 2000; // records of one wiki one scope may name: far above any real set, a bound on the read
 
-/** `role` and `agent` (J316) are who is loading, not scopes: a workflow bound to a role or an agent loads only for it (`scope._workflow_fits`). */
+/** `role` and `agent` (J316) are who is loading, not scopes: a workflow loads only where `workflowApplies` says it fits them and the scope. */
 export interface Scopes { actions: string[]; services: string[]; folders: string[]; unscoped?: boolean; role?: string; agent?: string }
 export interface ScopeRecord { id: string; wiki: string; rev: string; lines: string[] }
 export interface ScopePart { key: string; id: string; text: string }
@@ -190,9 +190,11 @@ export function unscopedCount(repo: Repo, wiki: string): { n: number; exact: boo
   return { n: Number(rules["n"]) + docs.n, exact: Number(seen["n"]) <= UNSCOPED_WINDOW };
 }
 
-function recordsFor(repo: Repo, wiki: string, label: string, keys: string[], unscoped = false, who: { role?: string; agent?: string } = {}): ScopeRecord[] {
+function recordsFor(repo: Repo, wiki: string, label: string, scopes: Scopes): ScopeRecord[] {
+  const keys = scopeKeys(scopes);
+  const unscoped = scopes.unscoped === true;
   const marks = keys.map(() => "?").join(",");
-  const named = who.role !== undefined || who.agent !== undefined ? whoKeys(who as Scopes) : [];
+  const named = whoKeys(scopes);
   const ids = unscoped
     ? unscopedIds(repo, wiki).slice(0, MAX_RECORDS)
     : [
@@ -219,10 +221,8 @@ function recordsFor(repo: Repo, wiki: string, label: string, keys: string[], uns
     if (s.kind === "R" || s.kind === "M") {
       lines = blockLines(label, s.kind === "R" ? "rule" : "memory", id, s.tags, String(s.data["summary"] ?? ""), String(s.data["body"] ?? ""), String(s.data["source"] ?? ""));
     } else if (s.kind === "D" && s.tags.includes("status:active") && (s.tags.includes("skill") || s.tags.includes(WORKFLOW_TAG))) {
-      if (s.tags.includes(WORKFLOW_TAG) && !unscoped) {
-        const bound = whoOf(s.tags);
-        if ((bound.roles.length && !(who.role !== undefined && bound.roles.includes(who.role))) || (bound.agents.length && !(who.agent !== undefined && bound.agents.includes(who.agent)))) continue;
-      }
+      // a workflow is segmented: the one test of `workflow.for_segment`, so no service gets another's workflows
+      if (s.tags.includes(WORKFLOW_TAG) && !workflowApplies(s.tags, { role: scopes.role, agent: scopes.agent, actions: scopes.actions, services: scopes.services, folders: scopes.folders })) continue;
       const prefix = s.tags.includes(WORKFLOW_TAG) ? "workflow:" : "skill:";
       const name = [...s.tags].sort().find((t) => t.startsWith(prefix))?.slice(prefix.length) ?? "";
       const ver = [...s.tags].sort().find((t) => t.startsWith("v:"))?.slice(2) ?? "";
@@ -251,7 +251,7 @@ export function loadScope(repo: Repo, d: Device, wikiIn: string | undefined, inp
   if (!keys.length && !s.unscoped && !whoKeys(s).length) fail("invalid", `name at least one scope: action (one of ${ACTIONS.join(", ")}), service or folder, a role or an agent, or unscoped`);
   const recs: ScopeRecord[] = [];
   // the global wiki is read only by a device that may use it, exactly as `get` and `search` decide
-  if (wiki !== "global" && repo.wiki("global") && wikiAllowed(d, "global")) recs.push(...recordsFor(repo, "global", "global", keys, s.unscoped === true, s));
-  recs.push(...recordsFor(repo, wiki, wiki === "global" ? "global" : "repo", keys, s.unscoped === true, s));
+  if (wiki !== "global" && repo.wiki("global") && wikiAllowed(d, "global")) recs.push(...recordsFor(repo, "global", "global", s));
+  recs.push(...recordsFor(repo, wiki, wiki === "global" ? "global" : "repo", s));
   return loadRecords(recs, s, page);
 }

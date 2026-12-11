@@ -21,7 +21,7 @@ import { MATCH_MAX, matchSkills, type Candidate, type SkillMatch } from "./skill
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const DESCRIPTION_MAX = 1024;
 const LESSON_BODY_MAX = 1500;
-export const MAX_LESSON_SKILLS = 3; // skills one row may file a lesson for
+export const MAX_LESSONS = 3;       // skills (or workflows) one row may file a lesson for
 export const MAX_PENDING = 5;       // pending versions of one skill; lessons past it are not filed
 const FRONT_RE = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 const STATUSES = ["active", "pending", "previous"] as const;
@@ -211,52 +211,73 @@ function quote(text: string, limit: number): string {
   return text.trim().slice(0, limit).split(/\r?\n/).filter((l) => l.trim()).map((l) => `> ${l}`).join("\n");
 }
 
-/** Skills a row names with a `skill:NAME` tag (the REST and MCP writes carry no links). */
-function named(tags: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const t of tags) {
-    if (!t.startsWith("skill:")) continue;
-    const n = t.slice("skill:".length);
-    if (NAME_RE.test(n) && !out.includes(n)) out.push(n);
-  }
-  return out;
+/** What a kind of versioned document (a skill, a workflow) adds to `fileLessons`: how to read its heads and write its new version. */
+export interface LessonKind {
+  /** `skill:` or `workflow:`: the tag that names it. */
+  prefix: string;
+  nameRe: RegExp;
+  head(tags: readonly string[]): { name: string; version: number; status: string } | null;
+  maxPending: number;
+  /** The new pending version built on `stored` plus the `lesson` section, or null when it would be too big or cannot be read. */
+  build(name: string, number: number, last: { tags: string[] }, stored: Stored, lesson: string): { title: string; body: string; tags: string[] } | null;
 }
 
-/** File a pending version for each skill the row names (once per row): the skill's latest
- *  version plus the lesson, every lesson line quoted so it can open no heading or frontmatter. */
-export function lessonFromRow(repo: Repo, wiki: string, row: Stored, device: string): number {
+/** File a pending version for each skill or workflow the row names with a tag of its kind (once per row): the latest version plus the
+ *  lesson, every line quoted so it can open no heading, frontmatter or checklist step. The REST and MCP writes carry no links. Never
+ *  activates. `lessonFromRow` here and `workflowLessonFromRow` (workflows.ts) are the two callers; `skills.lesson_from_row` and
+ *  `workflow.lesson_from_row` are the local twins. */
+export function fileLessons(repo: Repo, wiki: string, row: Stored, device: string, k: LessonKind): number {
   if (row.kind !== "M" && row.kind !== "R" && row.kind !== "I") return 0;
+  const names: string[] = [];
+  for (const t of row.tags) {
+    const n = t.startsWith(k.prefix) ? t.slice(k.prefix.length) : "";
+    if (n && k.nameRe.test(n) && !names.includes(n)) names.push(n);
+  }
   let filed = 0;
   // Read tags only (a version's body may be 1 MB): the latest head, the pending count, and a lesson
   // marker looked up in SQL; one body is loaded, the one the new version copies.
-  const heads = repo.docsLight(wiki).flatMap((d) => { const h = headOf(d.tags); return h ? [{ ...h, id: d.id }] : []; });
-  for (const name of named(row.tags).slice(0, MAX_LESSON_SKILLS)) {
+  const heads = repo.docsLight(wiki).flatMap((d) => { const h = k.head(d.tags); return h ? [{ ...h, id: d.id, tags: d.tags }] : []; });
+  for (const name of names.slice(0, MAX_LESSONS)) {
     const vs = heads.filter((h) => h.name === name).sort((a, b) => a.version - b.version);
     const last = vs[vs.length - 1];
     if (!last) continue;
-    if (repo.lessonFiled(wiki, `skill:${name}`, row.id)) continue;
-    if (vs.filter((h) => h.status === "pending").length >= MAX_PENDING) continue; // the review queue is full
+    if (repo.lessonFiled(wiki, `${k.prefix}${name}`, row.id)) continue;
+    if (vs.filter((h) => h.status === "pending").length >= k.maxPending) continue; // the review queue is full
     const stored = repo.get(wiki, last.id);
-    const base = stored ? toVersion(stored) : null;
-    if (!base) continue;
-    const marker = `[${row.id}]`;
+    if (!stored) continue;
     const kind = row.kind === "M" ? "memory" : row.kind === "R" ? "rule" : "issue";
-    let lesson = `\n\n## Lesson ${marker} (${kind}, pending review)\n\n${quote(String(row.data["summary"] ?? ""), 200)}`;
-    const body = String(row.data["body"] ?? "");
-    if (body.trim()) lesson += `\n>\n${quote(body, LESSON_BODY_MAX)}`;
-    const text = compose(name, base.description, base.body + lesson);
-    if (new TextEncoder().encode(text).length > DOC_BODY_MAX) continue;
+    let lesson = `\n\n## Lesson [${row.id}] (${kind}, pending review)\n\n${quote(String(row.data["summary"] ?? ""), 200)}`;
+    const text = String(row.data["body"] ?? "");
+    if (text.trim()) lesson += `\n>\n${quote(text, LESSON_BODY_MAX)}`;
     const number = last.version + 1;
+    const made = k.build(name, number, last, stored, lesson);
+    if (!made) continue;
     const id = repo.allocId(wiki, "D");
-    const alias = `skill:${name}.v${number}`;
-    const built = buildData("D", id, { title: `${name} v${number}`, body: text, alias: repo.aliasHolder(wiki, alias) ? "" : alias, mime: "text/markdown", source: `lesson:${row.id}` });
+    const alias = `${k.prefix}${name}.v${number}`;
+    const built = buildData("D", id, { title: made.title, body: made.body, alias: repo.aliasHolder(wiki, alias) ? "" : alias, mime: "text/markdown", source: `lesson:${row.id}` });
     const ts = nowIso();
-    const n: Normalized = {
-      id, uid: randomHex(16), kind: "D", created: ts, updated: ts, deleted: false, alias: built.alias, data: built.data,
-      tags: normTags([SKILL_TAG, `skill:${name}`, `v:${number}`, "status:pending"]), links: [],
-    };
+    const n: Normalized = { id, uid: randomHex(16), kind: "D", created: ts, updated: ts, deleted: false, alias: built.alias, data: built.data, tags: normTags(made.tags), links: [] };
     repo.save(wiki, n, device, null);
     filed += 1;
   }
   return filed;
+}
+
+const SKILL_LESSONS: LessonKind = {
+  prefix: "skill:",
+  nameRe: NAME_RE,
+  head: headOf,
+  maxPending: MAX_PENDING,
+  build(name, number, _last, stored, lesson) {
+    const base = toVersion(stored);
+    if (!base) return null;
+    const text = compose(name, base.description, base.body + lesson);
+    if (new TextEncoder().encode(text).length > DOC_BODY_MAX) return null;
+    return { title: `${name} v${number}`, body: text, tags: [SKILL_TAG, `skill:${name}`, `v:${number}`, "status:pending"] };
+  },
+};
+
+/** File a pending version for each skill the row names (once per row). */
+export function lessonFromRow(repo: Repo, wiki: string, row: Stored, device: string): number {
+  return fileLessons(repo, wiki, row, device, SKILL_LESSONS);
 }

@@ -1280,17 +1280,19 @@ def add_row(conn: sqlite3.Connection, kind: str, summary: str, body: str = "", *
             if target and target != row_id:
                 conn.execute("INSERT OR IGNORE INTO links(src, dst, rel) VALUES (?, ?, 'about')",
                              (row_id, target))
-    _after_row_named_skill(conn, row_id)
+    _file_lessons(conn, row_id)
     return row_id, created
 
 
-def _after_row_named_skill(conn: sqlite3.Connection, row_id: str) -> None:
+def _file_lessons(conn: sqlite3.Connection, row_id: str) -> None:
     """A memory, rule or issue that names a skill or a workflow (a ``skill:NAME`` or ``workflow:NAME`` tag, or an
     ``about`` link to a version) files a pending new version of it.
     Never activates, and never lets the skill record break a row write."""
-    for module in ("skills", "workflow"):
+    from shapa import skills, workflow
+
+    for module in (skills, workflow):
         try:
-            getattr(__import__("shapa", fromlist=[module]), module).lesson_from_row(conn, row_id)
+            module.lesson_from_row(conn, row_id)
         except Exception:
             pass
 
@@ -1790,7 +1792,7 @@ def tag(conn: sqlite3.Connection, target: str, tags, *, privileged: bool = False
         if insert or drop:
             sync_project_link(conn, target)
     if kind_of(target) in MRI_KINDS:
-        _after_row_named_skill(conn, target)
+        _file_lessons(conn, target)
 
 
 def _stored(conn: sqlite3.Connection, record_id: str) -> bool:
@@ -1831,7 +1833,7 @@ def link(conn: sqlite3.Connection, src: str, dst: str, rel: str, *, privileged: 
             raise LedgerError(f"{dst} is baseline (stage 0): only the local CLI may supersede it")
         conn.execute("INSERT OR IGNORE INTO links(src, dst, rel) VALUES (?, ?, ?)", (src, dst, rel))
     if rel == "about" and kind_of(src) in MRI_KINDS:
-        _after_row_named_skill(conn, src)
+        _file_lessons(conn, src)
 
 
 def links_of(conn: sqlite3.Connection, node_id: str) -> list[tuple[str, str, str]]:

@@ -132,6 +132,26 @@ describe("workflow segments: the scoped load", () => {
     expect((await get(url(w, "action=plan&role=boss"), token)).status).toBe(400);
   });
 
+  it("never delivers another service's workflow", async () => {
+    const { token, w } = await setup();
+    const [pay, api, anywhere] = [nm(), nm(), nm()];
+    await sync(token, w, {
+      ops: [
+        put(wf(nextId(), pay, 1, "active", ["action:build", "service:payments"])),
+        put(wf(nextId(), api, 1, "active", ["action:build", "service:api"])),
+        put(wf(nextId(), anywhere, 1, "active", ["action:build"])),
+      ],
+    });
+    const text = async (q: string) => (await get(url(w, q), token)).body.text as string;
+    const has = (t: string, n: string) => t.includes(`workflow ${n} v1`);
+    let t = await text("action=build&service=api");
+    expect([pay, api, anywhere].map((n) => has(t, n))).toEqual([false, true, true]);
+    t = await text("action=build&service=payments");
+    expect([pay, api, anywhere].map((n) => has(t, n))).toEqual([true, false, true]);
+    t = await text("action=build");                                          // a service's workflow waits for its service
+    expect([pay, api, anywhere].map((n) => has(t, n))).toEqual([false, false, true]);
+  });
+
   it("repeats the role and agent in the call that loads the next page", async () => {
     const { token, w } = await setup();
     const big = "- [ ] step\n" + "x".repeat(5000);

@@ -418,12 +418,16 @@ def _version_info(tags) -> tuple[str, str, str]:
     return name, ver, "workflow" if db.WORKFLOW_TAG in tags else "skill"
 
 
+#: The tag families that scope a record: where it applies (action, service, folder) and who it is for (role, agent).
+_SCOPE_FAMILIES = ("action", "service", "folder", "role", "agent")
+
+
 def _scoped_ids(conn: sqlite3.Connection) -> set[str]:
     """Ids that carry a scope tag, or stage 0 (the session start has those)."""
+    # one indexed range per family: a single OR over six of them makes SQLite scan every tag row, which grows with the wiki
     return {r[0] for r in conn.execute(
-        "SELECT DISTINCT id FROM tags WHERE (tag >= 'action:' AND tag < 'action;') OR (tag >= 'service:' AND tag < 'service;') "
-        "OR (tag >= 'folder:' AND tag < 'folder;') OR (tag >= 'role:' AND tag < 'role;') OR (tag >= 'agent:' AND tag < 'agent;') "
-        "OR tag = 'stage:0'")}
+        " UNION ".join("SELECT id FROM tags WHERE tag >= ? AND tag < ?" for _ in _SCOPE_FAMILIES) + " UNION SELECT id FROM tags WHERE tag = 'stage:0'",
+        [bound for f in _SCOPE_FAMILIES for bound in (f + ":", f + ";")])}
 
 
 def _active_version_ids(conn: sqlite3.Connection) -> set[str]:
@@ -449,19 +453,12 @@ def unscoped_count(conn: sqlite3.Connection) -> int:
     return n + len([i for i in _active_version_ids(conn) if i not in scoped])
 
 
-def _workflow_fits(tag_list, scopes: Scopes) -> bool:
-    """A workflow bound to a role or an agent (J316) loads only for that role and agent; its action, service and folder tags
-    are the load's own business (a record loads when ANY of them is active), so they are not tested again here."""
-    from shapa import workflow
-
-    roles, agents = workflow._who_of(tag_list)
-    return (not roles or scopes.role in roles) and (not agents or scopes.agent in agents)
-
-
 def records_for(roots, scopes: Scopes) -> list[dict]:
     """Every record tagged for any of *scopes*: a rule, a memory, the active version of a skill or workflow, of the global
     wiki and the repo wiki, none at stage 0 (the session start carries those). Each is ``{id, wiki, kind, rev, lines}``,
     in a fixed order: global before repo, rules, memories, skills, workflows, then by number."""
+    from shapa import workflow
+
     keys, who = scopes.keys(), scopes.who_keys()
     if not keys and not who and not scopes.unscoped:
         return []
@@ -495,7 +492,10 @@ def records_for(roots, scopes: Scopes) -> list[dict]:
                 elif rid[:1] == db.DOC_KIND:
                     if "status:active" not in tag_list or not (db.SKILL_TAG in tag_list or db.WORKFLOW_TAG in tag_list):
                         continue
-                    if db.WORKFLOW_TAG in tag_list and not scopes.unscoped and not _workflow_fits(tag_list, scopes):
+                    # a workflow is segmented: the one test of `workflow.for_segment`, so no service gets another's workflows
+                    if db.WORKFLOW_TAG in tag_list and not workflow.applies(
+                            tag_list, role=scopes.role, agent=scopes.agent, actions=scopes.actions,
+                            services=scopes.services, folders=scopes.folders):
                         continue
                     doc = db.get_doc(conn, rid)
                     if doc is None:
