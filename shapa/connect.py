@@ -370,6 +370,49 @@ def dump_json(data: dict, indent: int | str, newline: bool) -> str:
     return harness._json_dump(data, indent, newline)
 
 
+# --- managed blocks of Markdown, and the response style -----------------------------------------------------------
+
+STYLE_BEGIN = "<!-- BEGIN shapa-style -->"
+STYLE_END = "<!-- END shapa-style -->"
+STYLE_NOTE = "response-style.md"
+MAX_STYLE = 20_000
+
+
+def md_set(text: str | None, begin: str, end: str, body: str) -> str:
+    """*text* with the block between *begin* and *end* holding *body*: replaced in place, else appended."""
+    text = text or ""
+    block = f"{begin}\n{body.rstrip(chr(10))}\n{end}\n"
+    pattern = re.compile(rf"(?ms)\n?^{re.escape(begin)}\n.*?^{re.escape(end)}\n")
+    if begin in text and end in text:
+        return pattern.sub(lambda m: ("\n" if m.group(0).startswith("\n") else "") + block, text, count=1)
+    if not text:
+        return block
+    return text + ("" if text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")) + block
+
+
+def md_clear(text: str, begin: str, end: str) -> str:
+    return re.compile(rf"(?ms)\n?^{re.escape(begin)}\n.*?^{re.escape(end)}\n").sub("", text, count=1)
+
+
+def response_style() -> str | None:
+    """The operator's response style: ``response-style.md`` in the global wiki, without its frontmatter, or ``None``.
+    It is the operator's own text, read from a regular file inside the wiki and cut at 20 KB."""
+    path = config.global_root() / STYLE_NOTE
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        raw = path.read_bytes()[:MAX_STYLE + 1].decode("utf-8", "replace")
+    except OSError:
+        return None
+    if raw.startswith("---\n"):
+        end = raw.find("\n---", 4)
+        raw = raw[end + 4:] if end != -1 else raw
+    text = raw.strip()
+    if not text:
+        return None
+    return text[:MAX_STYLE].rstrip() + ("\n\n(cut)" if len(raw) > MAX_STYLE else "")
+
+
 def _missing_dirs(path: Path) -> list[str]:
     out = []
     for parent in path.parents:

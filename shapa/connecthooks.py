@@ -221,7 +221,7 @@ def add(hooks: dict, specs, *, with_matcher: bool = True) -> None:
         if key in groups:
             groups[key]["hooks"].append(entry)
             continue
-        group = {"matcher": s.matcher, "hooks": [entry]} if with_matcher else {"hooks": [entry]}
+        group = {"matcher": s.matcher, "hooks": [entry]} if (with_matcher or s.matcher) else {"hooks": [entry]}
         groups[key] = group
         hooks.setdefault(s.event, []).append(group)
 

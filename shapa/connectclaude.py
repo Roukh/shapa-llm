@@ -62,20 +62,29 @@ def table(ctx: Ctx, guard: bool) -> list[Spec]:
     return specs
 
 
-class ClaudeWirer(Wirer):
-    id = "claude-code"
+class HooksFileWirer(Wirer):
+    """A harness whose settings are one JSON file with a ``hooks`` table of ``{event: [{matcher, hooks: [...]}]}``
+    (Claude Code, Codex's ``hooks.json``, Gemini CLI's ``settings.json``)."""
 
-    def root(self) -> Path:
-        return harness.config_root("claude-code")
+    omit_empty_matcher = False
 
-    def settings_path(self) -> Path:
-        return self.root() / "settings.json"
+    def file(self) -> Path:
+        raise NotImplementedError
+
+    def compile(self, ctx: Ctx, base: dict) -> tuple[dict, list[str]]:
+        raise NotImplementedError
+
+    def specs(self, ctx: Ctx, guard: bool) -> list[Spec]:
+        raise NotImplementedError
 
     def paths(self, ctx: Ctx) -> list[Path]:
-        return [self.settings_path()]
+        return [self.file()]
+
+    def extra(self, ctx: Ctx, settings: dict, report: Report) -> None:
+        """A harness-specific step on the settings before they are written."""
 
     def wire(self, ctx: Ctx, report: Report) -> None:
-        path = self.settings_path()
+        path = self.file()
         data, indent, newline = connect.load_json(ctx, path)
         base = _copy(data)
         hooks = base.get("hooks")
@@ -85,12 +94,13 @@ class ClaudeWirer(Wirer):
             change = connecthooks.strip(hooks, connect.legacy_markers(ctx)) if hooks else connecthooks.Change()
             if hooks is not None and not hooks:
                 base.pop("hooks")
-            settings, notes = policycompile.claude(ctx.policy(), base)
+            settings, notes = self.compile(ctx, base)
             guard = bool(ctx.policy().get("hooks.pretool")) and ctx.policy().get("guard.mode") != "off"
-            connecthooks.add(settings.setdefault("hooks", {}), table(ctx, guard))
+            connecthooks.add(settings.setdefault("hooks", {}), self.specs(ctx, guard), with_matcher=not self.omit_empty_matcher)
         except (policycompile.CompileError, connecthooks.HooksError) as exc:
             raise ConnectError(f"{path}: {exc}", "fix the file or the policy (`shapa policy check`), then run `shapa connect` again; it was not changed") from None
         connecthooks.retarget(settings["hooks"], ctx.invocation)
+        self.extra(ctx, settings, report)
         if settings != data:
             if change.removed_legacy:
                 report.notes.append(f"removed {change.removed_legacy} legacy hook(s) matching a marker you listed")
@@ -101,7 +111,7 @@ class ClaudeWirer(Wirer):
             ctx.stage(path, connect.dump_json(settings, indent, newline))
 
     def unwire(self, ctx: Ctx, report: Report) -> None:
-        path = self.settings_path()
+        path = self.file()
         if ctx.fs.read(path) is None:
             return
         data, indent, newline = connect.load_json(ctx, path)
@@ -119,6 +129,22 @@ class ClaudeWirer(Wirer):
             ctx.stage(path, connect.dump_json(data, indent, newline))
             report.notes.append("permission rules and sandbox entries the policy added stay: remove them by hand if you "
                                 "no longer want them")
+
+
+class ClaudeWirer(HooksFileWirer):
+    id = "claude-code"
+
+    def root(self) -> Path:
+        return harness.config_root("claude-code")
+
+    def file(self) -> Path:
+        return self.root() / "settings.json"
+
+    def compile(self, ctx: Ctx, base: dict) -> tuple[dict, list[str]]:
+        return policycompile.claude(ctx.policy(), base)
+
+    def specs(self, ctx: Ctx, guard: bool) -> list[Spec]:
+        return table(ctx, guard)
 
 
 def _copy(value):
