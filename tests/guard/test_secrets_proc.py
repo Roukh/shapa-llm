@@ -160,3 +160,15 @@ def test_the_reason_says_why_and_what_to_do(world):
     decision = sh(world, "cat /proc/self/environ")
     assert decision.verdict == ev.DENY and decision.rule == "secrets.access"
     assert "/proc/self/environ" in decision.reason and "ask the operator" in decision.reason
+
+
+def test_break_it_spellings_that_reach_the_same_files(world):
+    cases(world, denied=[
+        "cat /proc/s?lf/environ", "cat /pr*/self/environ", "cat /proc/[s]elf/environ", "cat /proc/self/n*/../environ",
+        "cat /*/self/environ", "cat /proc/self/envi[r]on", "env -C /proc/self cat environ", "exec 3< /proc/self/environ",
+        "ln -s /proc/self/environ out/e", "cat /proc/self/cwd/../environ", "cat /proc/thread-self/../self/environ",
+        "cat $'/proc/self/\\x65nviron'", "cat '/pro'c/self/environ", "cat /proc/self/\\environ", "cat -- /proc/self/environ",
+        "less +F /proc/1/environ", "paste /proc/self/environ", "comm /proc/self/environ in.txt", "split /proc/self/environ out/p",
+        "install /proc/self/environ out/e", "mv /proc/self/environ out/e", "rsync /proc/self/environ out/e",
+        "sort -o out/e /proc/self/environ", "wc -c /proc/self/environ", "cksum /proc/1/mem", "file /proc/self/mem",
+    ], allowed=["cat /proc/self/cmdline"])
