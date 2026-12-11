@@ -214,6 +214,10 @@ F1_PROJECT = "buildshop"
 F1_JOB_TITLE = "Ping endpoint"
 F1_JOB_SKILLS = ["api-contract", "release-notes"]     # the claimed job names them; the gate reads them from its body
 F1_POLICY = '[gates]\nskills = "on"\n'                  # the operator's choice: the gate is off in every preset
+F1_STOP_POLICY = '[gates]\nreply = "on"\nlearn = "on"\n'       # the parent-side gates, switched on for the Stop cases only
+F1_REPLY_MARKER = "does not fit the report shape"       # what the reply gate's block says
+F1_LEARN_MARKER = "invoke the `learn` skill"            # what the learn directive says
+F1_CORRECTION = "No, that is wrong: use tabs, not spaces, in server.py."
 F1_DENIAL = "shapa gate:"                               # what a gate's block reason and advice start with
 F1_AUDIT_HINT = "shapa ledger audit add"                 # where the parent is told the build's audit runs
 F1_CODE_FILE = "server.py"

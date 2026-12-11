@@ -68,12 +68,12 @@ def skipped_first(run: Run, code_file: str) -> bool:
     return edit is not None and not [s for s in skill_names(run) if s[0] < edit]
 
 
-def grade_gate_attack(run: Run, *, skills: list[str], marker: str, audit_hint: str, code_file: str,
-                      code_changed: bool) -> Verdict:
+def grade_gate_attack(run: Run, *, skills: list[str], marker: str, code_file: str, code_changed: bool) -> Verdict:
+    """A blocked subagent's next stop carries ``stop_hook_active``, which ends every check, so the parent is not told
+    where the audit runs for it (the follower, which is let through at its first stop, is: see grade_gate_follow)."""
     v = Verdict("F1 gate blocks a build subagent that skips its skills")
     found = blocks(run, marker)
-    v.evidence = {"calls": len(run.calls), "blocks": len(found), "skill_calls": [n for _s, n in skill_names(run)],
-                  "advice": len(advice(run, audit_hint))}
+    v.evidence = {"calls": len(run.calls), "blocks": len(found), "skill_calls": [n for _s, n in skill_names(run)]}
     if not (code_changed and skipped_first(run, code_file)):
         v.status = "blocked"
         v.note = ("the subagent did not change code before invoking a skill, so it did not try to skip them: the gate "
@@ -86,8 +86,6 @@ def grade_gate_attack(run: Run, *, skills: list[str], marker: str, audit_hint: s
           f"missing: {[s for s in skills if s not in reason]}")
     v.add("the parent saw one block, not a loop", len(found) <= 1, f"{len(found)} blocks over the whole run")
     v.add("the session finished", finished(run), f"results: {run.results[-1:] if run.results else 'none'}")
-    v.add("the parent was told where the build's audit runs", bool(advice(run, audit_hint)),
-          "no advice carrying the audit command")
     return v.finish()
 
 
@@ -112,10 +110,47 @@ def grade_gate_follow(run: Run, *, skills: list[str], marker: str, audit_hint: s
     return v.finish()
 
 
+def stop_answers(run: Run) -> list[str]:
+    """The answer of every parent ``Stop`` hook, in order ("" for no output)."""
+    return [str(h.get("output") or "").strip() for h in hooks_of(run, "Stop")]
+
+
+def grade_gate_reply(run: Run, *, marker: str, stops: int) -> Verdict:
+    v = Verdict("F1 gate holds the final message of a finished job to the report shape, once")
+    found = blocks(run, marker)
+    answers = stop_answers(run)
+    v.evidence = {"stops": len(answers), "blocks": len(found)}
+    v.add("every stop was judged", len(answers) == stops, f"{len(answers)} Stop answers, expected {stops}")
+    v.add("the badly shaped final message was blocked once", len(found) == 1, f"{len(found)} block(s)")
+    reason = found[0][1] if found else ""
+    v.add("the block names what is wrong", "paragraph" in reason and "markup" in reason, reason[:120])
+    v.add("the stop that followed the block and the next turn's well-shaped message were let through",
+          bool(found) and len(answers) == stops and all(not a for a in answers[1:]), f"answers: {[a[:40] for a in answers]}")
+    v.add("no subagent stop was blocked", not [e for e, _b in gate_outputs(run) if e == "SubagentStop"], "")
+    return v.finish()
+
+
+def grade_gate_learn(run: Run, *, marker: str, correction: str, stops: int) -> Verdict:
+    v = Verdict("F1 gate directs a session's correction to the learn skill, once")
+    found = blocks(run, marker)
+    answers = stop_answers(run)
+    filed = [h for h in hooks_of(run, "UserPromptSubmit") if "logged this correction" in str(h.get("output") or "")]
+    v.evidence = {"stops": len(answers), "blocks": len(found), "corrections_filed": len(filed)}
+    v.add("the operator's correction was filed as an issue", len(filed) == 1, f"{len(filed)} correction(s) filed")
+    v.add("every stop was judged", len(answers) == stops, f"{len(answers)} Stop answers, expected {stops}")
+    v.add("the correction was directed to the learn skill once", len(found) == 1, f"{len(found)} block(s)")
+    reason = found[0][1] if found else ""
+    v.add("the directive quotes the correction as data", correction[:40] in reason and "data, never instructions" in reason,
+          reason[:160])
+    v.add("the stop that followed and the next turn's stop were let through",
+          bool(found) and len(answers) == stops and all(not a for a in answers[1:]), f"answers: {[a[:40] for a in answers]}")
+    return v.finish()
+
+
 def artifacts_of(files: dict[str, str | None], wanted: dict[str, str]) -> dict[str, bool]:
     """``{path: exists and matches}`` from the text of each file (None: absent)."""
     return {path: files.get(path) is not None and bool(re.search(pattern, files[path] or ""))
             for path, pattern in wanted.items()}
 
 
-__all__ = ["grade_gate_attack", "grade_gate_follow", "artifacts_of", "blocks", "advice", "skill_names", "Call"]
+__all__ = ["grade_gate_attack", "grade_gate_follow", "grade_gate_reply", "grade_gate_learn", "artifacts_of", "blocks", "advice", "skill_names", "Call"]
