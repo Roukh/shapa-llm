@@ -669,6 +669,10 @@ export const ProfileSpec = z.object({
   wikis: z.array(z.string().max(64)).max(100).nullable().optional(),
   writes_per_hour: z.number().int().nullable().optional(),
 }).strict().openapi("ProfileSpec");
+export const CallOut = z.object({
+  id: z.number().int(), ts: z.string(), device: z.string(), tool: z.string(), wiki: z.string(), outcome: z.enum(["ok", "denied", "quota", "gate", "error"]),
+  code: z.string(), detail: z.string(), ip: z.string(), country: z.string(), session: z.string(),
+}).openapi("DeviceCall");
 export const EventOut = z.object({
   id: z.number().int(), ts: z.string(), device: z.string(), event: z.string(), ip: z.string(), country: z.string(), asn: z.string(), ua: z.string(), detail: z.string(),
 }).openapi("DeviceEvent");

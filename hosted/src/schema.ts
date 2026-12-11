@@ -66,6 +66,12 @@ const DDL: string[] = [
      ip TEXT NOT NULL DEFAULT '', country TEXT NOT NULL DEFAULT '', asn TEXT NOT NULL DEFAULT '',
      ua TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')`,
   `CREATE INDEX IF NOT EXISTS device_events_dev ON device_events (device, event, ts)`,
+  // The per-call audit log (calls.ts): bounded per device, in all, and by age, apart from device_events so it never crowds it.
+  `CREATE TABLE IF NOT EXISTS call_log (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, device TEXT NOT NULL, tool TEXT NOT NULL, wiki TEXT NOT NULL DEFAULT '',
+     outcome TEXT NOT NULL, code TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '',
+     country TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '')`,
+  `CREATE INDEX IF NOT EXISTS call_log_dev ON call_log (device, id)`,
   // Hashes of refresh tokens the provider accepted once: presenting one again is a replay (index.ts).
   `CREATE TABLE IF NOT EXISTS refresh_seen (hash TEXT PRIMARY KEY, device TEXT NOT NULL, ts INTEGER NOT NULL) WITHOUT ROWID`,
   // The relation index: tags and links are the relations. Kept in step by Repo.save (every write path)

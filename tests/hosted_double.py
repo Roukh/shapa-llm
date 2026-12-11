@@ -77,6 +77,9 @@ class HostedDouble:
         self.reverify_bodies = []  # the places the re-verification requests named ("" when none)
         self.codes_seen = []   # the one-time codes the step-up routes were sent
         self.profile_bodies = []   # the profile bodies the profile route was sent
+        self.call_log = []     # the per-call log: dicts as the Worker lists them
+        self.call_queries = []  # the query of every /admin/calls request
+        self.last_query = {}
 
     # -- transport ---------------------------------------------------------------------
     def transport(self, method, url, headers, body, timeout):
@@ -103,6 +106,7 @@ class HostedDouble:
         if path.startswith("/admin/"):
             if bearer != OWNER_KEY:
                 return 401, self.err("unauthorized", "bad owner key")
+            self.last_query = {k: v[0] for k, v in query.items()}
             return self.admin(method, path, body, {k.lower(): v for k, v in headers.items()})
         device = self.device_for(bearer)
         if device is None:
@@ -198,6 +202,12 @@ class HostedDouble:
             return 200, {"revoked": [i for i, d in self.devices.items() if d.get("client_id") == m.group(1)]}
         if path == "/admin/events" and method == "GET":
             return 200, {"events": self.events}
+        if path == "/admin/calls" and method == "GET":
+            self.call_queries.append(dict(self.last_query))
+            keep = [c for c in self.call_log
+                    if (not self.last_query.get("device") or c["device"] == self.last_query["device"])
+                    and (not self.last_query.get("outcome") or c["outcome"] == self.last_query["outcome"])]
+            return 200, {"calls": keep[:int(self.last_query.get("limit", 100))]}
         if path == "/admin/devices" and method == "POST":
             req = json.loads(body)
             did = f"d{len(self.devices) + 1}"

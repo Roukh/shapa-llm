@@ -11,7 +11,7 @@ import { getKit } from "./kit.js";
 import { ApiError, unwrap } from "./errors.js";
 import { currentMeta } from "./meta.js";
 import { dropGrants, resolveBearer } from "./oauth.js";
-import { DeviceOut, ErrorBody, EventOut, LIMITS, ProfileSpec, SCOPES, WIKI_KEY_RE } from "./records.js";
+import { CallOut, DeviceOut, ErrorBody, EventOut, LIMITS, ProfileSpec, SCOPES, WIKI_KEY_RE } from "./records.js";
 import { TOTP_HEADER, otpauthUri } from "./totp.js";
 
 function tooBig(c: { json: (b: unknown, s: 413) => Response }): Response {
@@ -175,6 +175,21 @@ function registerAdmin(app: App): void {
     async (c) => {
       const q = c.req.valid("query");
       return c.json({ events: await unwrap(store(c.env).listEvents({ limit: q.limit, ...(q.device ? { device: q.device } : {}) })) }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get", path: "/admin/calls", tags, security, summary: "The per-call log (30 days, at most 2,000 a device): what each device called and how it ended",
+      request: { query: z.object({
+        limit: z.coerce.number().int().min(1).max(500).default(100), device: z.string().regex(/^[0-9a-f]{16}$/).optional(),
+        outcome: z.enum(["ok", "denied", "quota", "gate", "error"]).optional(),
+      }) },
+      responses: { 200: j(z.object({ calls: z.array(CallOut) }), "Newest first"), ...errs },
+    }),
+    async (c) => {
+      const q = c.req.valid("query");
+      return c.json({ calls: await unwrap(store(c.env).listCalls({ limit: q.limit, ...(q.device ? { device: q.device } : {}), ...(q.outcome ? { outcome: q.outcome } : {}) })) }, 200);
     },
   );
 

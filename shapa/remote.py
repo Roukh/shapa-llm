@@ -14,6 +14,7 @@
     shapa remote reverify                  (this machine's device: owner key + a one-time code)
     shapa remote totp enroll | confirm | status
     shapa remote events [--limit N] [--device ID] [--json]
+    shapa remote events --calls [--outcome ok|denied|quota|gate|error] [--limit N] [--device ID] [--json]
     shapa remote logout
 
 The login lives in ``~/.shapa`` (``$SHAPA_REMOTE_DIR``): ``remote.json`` (url,
@@ -626,11 +627,38 @@ def _totp_confirm(admin: Client) -> int:
 
 # --- the audit log -----------------------------------------------------------------------------
 
+CALL_OUTCOMES = ("ok", "denied", "quota", "gate", "error")
+
+
+def cmd_calls(args, admin: Client) -> int:
+    """The per-call log (``hosted/src/calls.ts``): what each device called and how it ended, apart from the security events."""
+    path = f"/admin/calls?limit={int(args.limit)}" + (f"&device={args.device}" if args.device else "") \
+        + (f"&outcome={args.outcome}" if args.outcome else "")
+    calls = admin.request("GET", path, timeout=15).get("calls")
+    if not isinstance(calls, list):
+        raise RemoteError("unexpected call list from the server")
+    rows = [c for c in calls if isinstance(c, dict)]
+    if args.json:
+        keep = ("id", "ts", "device", "tool", "wiki", "outcome", "code", "detail", "ip", "country", "session")
+        print(json.dumps([{k: clean_text(c.get(k, ""), 200) for k in keep} for c in rows]))
+        return 0
+    for c in rows:
+        what = clean_text(c.get("outcome", ""), 8) + (f" {clean_text(c['code'], 24)}" if c.get("code") else "")
+        print(f"{clean_text(c.get('ts', ''), 25)}  {clean_text(c.get('device', '') or '-', 16):<16} "
+              f"{clean_text(c.get('tool', ''), 32):<14} {clean_text(c.get('wiki', '') or '-', 32):<12} {what}"
+              + (f"  {clean_text(c['detail'], 120)}" if c.get("detail") else ""))
+    return 0
+
+
 def cmd_events(args) -> int:
     admin = Client(_admin_url(args), _owner_key(), transport=TRANSPORT)
-    path = f"/admin/events?limit={int(args.limit)}" + (f"&device={args.device}" if args.device else "")
     if args.device and not _ID_RE.match(args.device):
         raise UsageError("not a device id")
+    if args.outcome and not args.calls:
+        raise UsageError("--outcome goes with --calls")
+    if args.calls:
+        return cmd_calls(args, admin)
+    path = f"/admin/events?limit={int(args.limit)}" + (f"&device={args.device}" if args.device else "")
     events = admin.request("GET", path, timeout=15).get("events")
     if not isinstance(events, list):
         raise RemoteError("unexpected event list from the server")
@@ -717,6 +745,9 @@ def build_parser() -> argparse.ArgumentParser:
     ev = sub.add_parser("events", help="the audit log, 90 days (needs the owner key)")
     ev.add_argument("--limit", type=int, default=50)
     ev.add_argument("--device", default=None, metavar="ID")
+    ev.add_argument("--calls", action="store_true",
+                    help="the per-call log instead (every call a device made, 30 days): tool, wiki, outcome")
+    ev.add_argument("--outcome", default=None, choices=CALL_OUTCOMES, help="with --calls: only calls that ended so")
     ev.add_argument("--url", default=None)
     ev.add_argument("--json", action="store_true")
     sub.add_parser("logout", help="forget the stored login")
