@@ -37,7 +37,7 @@ KEPT = [
     ("PreToolUse", "Bash|Read", f"python3 {RT}/guard.py"),
     ("PostToolUse", "mcp__.*", f"python3 {RT}/mcp_redact.py"),
     ("WorktreeCreate", "", f"python3 {RT}/worktree_create.py"),
-    ("Stop", "", "python3 /home/someone/notes/learn.py"),
+    ("Stop", "", "python3 /home/user/notes/learn.py"),
     ("SessionEnd", "", f"in=$(cat); printf '%s' \"$in\" | shapa remote sync --hook; printf '%s' \"$in\" | python3 {RT}/pr_digest.py"),
     ("Stop", "", "my-notifier --done"),
 ]
@@ -202,7 +202,7 @@ def test_uninstall_of_an_edited_file_removes_shapas_hooks_and_does_not_touch_a_l
     (f"in=$(cat); printf '%s' \"$in\" | python3 {RT}/agent_transcript.py", True),
     (f"python3 {RT}/learn_extra.py", False),
     (f"python3 {RT}/ignore.py", False),
-    ("python3 /home/someone/learn.py", False),
+    ("python3 /home/user/learn.py", False),
     ("python3 /opt/scripts/learn.py", False),
     (f"python3 {RT}/learn.py && my-tool", False),
     (f"bash {RT}/learn.py", False),
