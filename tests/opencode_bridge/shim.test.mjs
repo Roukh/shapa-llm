@@ -118,3 +118,17 @@ test("an ordinary file still goes to the guard and is let through when it allows
 test("a read of a policy file is not an edit", async () => {
   await call("cat >/dev/null; exit 0", "read", { filePath: "/work/repo/.shapa/shapa.toml" });
 });
+
+for (const filePath of [
+  "/work/repo/.opencode/plugin/shapa-guard.js",
+  "/work/repo/.git/hooks/pre-commit",
+  "/work/repo/.git/config",
+]) {
+  test(`a write to ${filePath} is refused even when the guard allows it`, async () => {
+    await assert.rejects(call("cat >/dev/null; exit 0", "write", { filePath }), /policy|settings/);
+  });
+}
+
+test("the rest of .git is not protected, a commit has to write the index", async () => {
+  await call("cat >/dev/null; exit 0", "write", { filePath: "/work/repo/.git/index" });
+});

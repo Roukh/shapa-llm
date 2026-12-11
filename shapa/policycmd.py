@@ -6,10 +6,11 @@
     shapa policy set KEY --unset ...            lists are comma separated; KEY is e.g. sandbox.network,
                                                 guard.severity.core.example, devices.claude.deny_tools, preset
 
-``set`` is the one writer of the policy files (``policy.py`` documents them) and is not an MCP tool. It runs only
-from a terminal that is not an agent session: an agent's shell has no terminal, and the markers the agent
-harnesses put in the environment are refused too (they are a second line, an agent can unset them; the guard
-rules that deny an agent's writes to these files are the first). A value is checked with the loader's own rules
+``set`` is the one writer of the policy files (``policy.py`` documents them) and is not an MCP tool; it is run by
+the operator outside the agent. The first line is the harness: the compiled sandbox denies writes to the policy files
+and the ``shapa_policy`` pack makes the guard deny these commands from an agent tool call. What is checked here is the
+second layer, and only that: a terminal, no agent marker in the environment, and no harness or pseudo-terminal wrapper
+among the processes above (``agentproc``). An agent that fakes a terminal under a terminal-looking process defeats it. A value is checked with the loader's own rules
 before it is written, and is written only when it takes effect: one that a lower layer would be ignored for, or
 that makes the policy fail closed, is refused and the file put back byte for byte.
 """
@@ -275,8 +276,12 @@ def cmd_compile(args, cwd) -> int:
     text_kind = args.harness in policycompile.TEXT_HARNESSES
     if args.toml and args.harness != "codex":
         raise CommandError("--toml is for codex: its sandbox is lines of config.toml")
+    if args.permissions and args.harness != "opencode":
+        raise CommandError("--permissions is for opencode: its permission entries are lines of opencode.json")
     if args.toml:
         text, notes = policycompile.codex_toml(policy.load(cwd), **kwargs)
+    elif args.permissions:
+        text, notes = policycompile.opencode_permissions(policy.load(cwd), **kwargs)
     else:
         source = None if text_kind else (args.out or args.base)
         base = policycompile.read_settings(source) if source else None
@@ -284,8 +289,8 @@ def cmd_compile(args, cwd) -> int:
         text = settings if text_kind else json.dumps(settings, indent=2) + "\n"
     for note in notes:
         print(f"note: {note}", file=sys.stderr)
-    if args.out and args.toml:
-        raise CommandError("the config.toml fragment is printed, not written: merge it by hand")
+    if args.out and (args.toml or args.permissions):
+        raise CommandError("a fragment of the harness's own config is printed, not written: merge it by hand")
     if args.out:
         changed = policycompile.write_text(args.out, text)
         print(f"{'wrote' if changed else 'unchanged'} {args.out}")
@@ -314,6 +319,7 @@ def run(argv: list[str], cwd=None) -> int:
     k.add_argument("--out", help="merge into this settings file (the operator's: needs a terminal); default: print")
     k.add_argument("--base", help="when printing, merge into a copy of this settings file")
     k.add_argument("--toml", action="store_true", help="codex: print the config.toml lines for the sandbox")
+    k.add_argument("--permissions", action="store_true", help="opencode: print the opencode.json permission entries")
     k.add_argument("--device", help="the policy's device name for this harness (default: the harness)")
     args = p.parse_args(argv)
     here = Path(cwd if cwd is not None else Path.cwd())

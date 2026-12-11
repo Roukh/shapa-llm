@@ -88,13 +88,13 @@ def test_gemini_gets_a_before_tool_hook_and_says_it_cannot_fail_closed(tree):
     assert hook["command"] == "shapa hook pretool --harness gemini" and hook["type"] == "command"
     assert hook["timeout"] == 30000 and s["hooksConfig"] == {"enabled": True}
     assert any("fail open" in n for n in notes)
-    assert "tools" not in s  # a Gemini sandbox cannot be best effort: not asked for unless required
+    assert "sandbox" not in s["tools"]  # a Gemini sandbox cannot be best effort: not asked for unless required
 
 
 def test_gemini_requires_its_sandbox_when_the_policy_does(tree):
     g(tree, 'preset = "strict"\n[sandbox]\nnetwork = "none"\nallow_write = ["svc"]\n')
     s, _ = compile_(tree, "gemini", {"tools": {"other": 1}})
-    assert s["tools"] == {"other": 1, "sandbox": True, "sandboxNetworkAccess": False, "sandboxAllowedPaths": [str((tree.repo / "svc").resolve())]}
+    assert {k: v for k, v in s["tools"].items() if k != "exclude"} == {"other": 1, "sandbox": True, "sandboxNetworkAccess": False, "sandboxAllowedPaths": [str((tree.repo / "svc").resolve())]}
 
 
 def test_gemini_keeps_the_operators_keys_and_hooks(tree):

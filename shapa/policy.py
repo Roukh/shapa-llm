@@ -76,7 +76,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping
 
-from shapa import config, hierarchy
+from shapa import config, hierarchy, registry
 
 SERVICE_FILE = ".shapa.toml"
 PRESET_NAMES = ("off", "standard", "strict")
@@ -241,7 +241,7 @@ def spec_for(key: str) -> Spec | None:
 
 
 _SECRETS = (".env", ".env.*", "**/.env", "**/.env.*", ".dev.vars", "~/.aws", "~/.ssh", "~/.shapa/remote.token*")
-_PACKS = ("core", "shell")
+_PACKS = ("core", "shell", "shapa_policy")
 #: The three presets. For every key a preset is at least as strict as the one before it (a test holds that).
 PRESETS: dict[str, dict] = {
     "off": {
@@ -568,34 +568,68 @@ def _wiki_at(folder: Path) -> Path | None:
     return None
 
 
+def _registered_wikis(here: Path, global_root: Path) -> list[Path]:
+    """The registered repo wikis (``~/.shapa/wikis.json``: what ``shapa init`` and ``upgrade`` recorded) whose
+    checkout holds *here*. The global wiki is no repo."""
+    found = []
+    for key in registry.load():
+        wiki = Path(key)
+        try:
+            root = wiki.parent
+            if wiki != global_root and (wiki / config.WIKI_MARKER).is_file() and (here == root or root in here.parents):
+                found.append(wiki)
+        except OSError:
+            continue
+    return found
+
+
 def _repo_wiki(here: Path, problems: list[str]) -> tuple[Path | None, Path]:
     """The repo's wiki and the repo root for a session in *here*.
 
-    The root is the git top level, not the nearest folder that holds a wiki marker: a marker is one file an agent
-    can write anywhere, and the nearest one would take the repo layer (and every service layer above it) out of
-    the policy without a word. A wiki folder below the top level, or one that is a symbolic link, is a problem
-    (the policy then fails closed). Without git the nearest marker is all there is to go on."""
-    top = config._git_toplevel(here)
-    if top is None:
-        wiki = config.discover(here)
-        return wiki, (wiki.parent if wiki is not None else here)
-    folders = [d for d in (here, *here.parents) if d != top and top in d.parents]
-    for folder in folders:
-        for dirname in config.WIKI_DIRNAMES:
-            candidate = folder / dirname
-            if _wiki_at(folder) is not None or candidate.is_symlink():
-                problems.append(f"{candidate}: a wiki folder inside the repo below its root ({top}); a repo has one "
-                                "wiki, at its top, so this one is ignored and the policy cannot be trusted")
-                break
+    Never the nearest ``.git`` or wiki marker: each is one entry an agent can create anywhere below the repo, and
+    the nearest one would take the repo layer (and the service layers above it) out of the policy without a word.
+    The root is the OUTERMOST registered repo wiki that holds the folder (the registry is what ``shapa init`` and
+    ``upgrade`` recorded; a wiki a session merely opened is in it too, which is why the outermost one wins), and
+    without a registered one the outermost wiki marker above the folder. Inside the root, a ``.git`` or a wiki
+    folder on the way down to *here* is ignored for layering and is a problem (the policy fails closed), as is a
+    wiki folder that is a symbolic link."""
+    try:
+        global_root = Path(config.global_root()).resolve()
+    except OSError:
+        global_root = Path(config.global_root())
+    registered = _registered_wikis(here, global_root)
+    wiki: Path | None = None
+    if registered:
+        wiki = min(registered, key=lambda w: len(w.parts))
+    else:
+        for folder in (*reversed(here.parents), here):  # outermost first
+            found = _wiki_at(folder)
+            if found is None:
+                continue
+            if found.is_symlink():
+                problems.append(f"{found} is a symbolic link, which is not followed: the repo wiki must be a folder "
+                                "in the checkout")
+            try:
+                if found.resolve() != global_root:
+                    wiki = found.resolve()
+                    break
+            except OSError:
+                continue
+    if wiki is None:
+        return None, here
+    root = wiki.parent
     for dirname in config.WIKI_DIRNAMES:
-        if (top / dirname).is_symlink():
-            problems.append(f"{top / dirname} is a symbolic link, which is not followed: the repo wiki must be "
-                            "a folder in the checkout")
-    at_top = _wiki_at(top)
-    if at_top is not None:
-        return at_top.resolve(), top
-    wiki = config.discover(top)  # a wiki above the checkout (the global one, or a parent folder's)
-    return wiki, (wiki.parent if wiki is not None else top)
+        if (root / dirname).is_symlink():
+            problems.append(f"{root / dirname} is a symbolic link, which is not followed: the repo wiki must be a "
+                            "folder in the checkout")
+    below = [d for d in (here, *here.parents) if d != root and root in d.parents]
+    for folder in below:
+        nested = [name for name in (".git", *config.WIKI_DIRNAMES) if os.path.lexists(folder / name)
+                  and (name == ".git" or _wiki_at(folder) is not None or (folder / name).is_symlink())]
+        if nested:
+            problems.append(f"{folder}: a nested {', '.join(nested)} inside the repo root {root}: it is ignored for "
+                            "layering (the root is the registered checkout) and the policy cannot be trusted")
+    return wiki, root
 
 
 def _layers(cwd: Path, problems: list[str]) -> tuple[list[Layer], Path]:

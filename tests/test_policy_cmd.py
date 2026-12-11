@@ -16,7 +16,7 @@ def tree(wikis, monkeypatch, tmp_path):
     monkeypatch.chdir(wikis.repo)
     public = tmp_path / "public-packs"
     public.mkdir()
-    for name in ("core", "shell", "protect"):
+    for name in ("core", "shell", "protect", "shapa_policy"):
         (public / f"{name}.toml").write_text(f'[pack]\nname = "{name}"\nversion = 1\n', encoding="utf-8")
     monkeypatch.setattr(policypacks, "PUBLIC_DIR", public)
     for name in policycmd.AGENT_ENV:
@@ -59,7 +59,7 @@ def test_show_as_json_carries_values_origins_problems_and_violations(tree, capsy
     assert run("show", "--json") == 0
     data = json.loads(capsys.readouterr().out)
     assert data["preset"] == "strict" and data["failed_closed"] is False
-    assert data["values"]["guard.mode"] == "enforce" and data["values"]["guard.packs"] == ["core", "shell"]
+    assert data["values"]["guard.mode"] == "enforce" and data["values"]["guard.packs"] == ["core", "shell", "shapa_policy"]
     assert data["origins"]["guard.ask"]["layer"] == "global"
     assert [v["key"] for v in data["violations"]] == ["guard.mode"] and data["problems"] == []
     assert [l["name"] for l in data["layers"]] == ["global", "repo"]

@@ -60,6 +60,8 @@ class Plan:
     token_homes: tuple[str, ...]        # the device token
     settings_files: tuple[str, ...]     # the policy's and the harnesses' own files, relative
     own_paths: tuple[str, ...]          # the files below as harness path rules (Edit)
+    git_files: tuple[str, ...]          # inside a checkout: .git/config
+    git_dirs: tuple[str, ...]           # inside a checkout: .git/hooks
     own_files: tuple[str, ...]          # absolute: the global policy file, the wiki pointer, per-user harness settings
     own_dirs: tuple[str, ...]           # absolute: the private pack folder
     excluded: tuple[str, ...]
@@ -122,6 +124,8 @@ def plan(policy: policymod.Policy, device: str) -> Plan:
         token = tuple(tables["device_token"]["home"])
         files = tuple(tables["harness_settings"]["files"])
         own_files, own_dirs = _own(tables)
+        git_files = tuple(tables.get("git_files", {}).get("files", ()))
+        git_dirs = tuple(tables.get("git_files", {}).get("dirs", ()))
     except (policypacks.PackError, KeyError, TypeError) as exc:
         raise CompileError(f"the public pack 'protect' cannot be read: {exc}") from None
     guard = bool(policy.get("hooks.pretool")) and mode != "off"
@@ -132,7 +136,7 @@ def plan(policy: policymod.Policy, device: str) -> Plan:
         roots=policy.get("sandbox.allow_write"), root=policy.root or os.getcwd(), deny_read=policy.get("sandbox.deny_read"),
         secret_globs=secret, credential_homes=creds, token_homes=token, settings_files=files,
         own_paths=(*(_edit_path(f) for f in own_files), *(_edit_path(d) + "/**" for d in own_dirs)),
-        own_files=own_files, own_dirs=own_dirs,
+        own_files=own_files, own_dirs=own_dirs, git_files=git_files, git_dirs=git_dirs,
         excluded=policy.get("sandbox.excluded_commands"), mcp_allow=policy.get("mcp.allow"),
         mcp_unlisted=policy.get("mcp.unlisted"),
         deny_tools=tuple(dict.fromkeys([*policy.get("mcp.deny_tools"), *mine.get("deny_tools", ())])),
@@ -232,6 +236,9 @@ def write_denies(p: "Plan") -> list[str]:
         out.append(f"**/{name}")
         if name.startswith((".claude/", ".codex/", ".gemini/")):
             out.append(f"~/{name}")
+    out += [f"**/{name}" for name in p.git_files]
+    for name in p.git_dirs:
+        out += [f"**/{name}", f"**/{name}/**"]
     out += [_fs_path(f) for f in p.own_files]
     out += [_fs_path(d) for d in p.own_dirs]
     return list(dict.fromkeys(out))
@@ -341,6 +348,7 @@ def claude(policy: policymod.Policy, base=None, device: str = "claude",
         for name in p.settings_files:
             deny += _edit_rules(name)
         deny += [f"Edit({rule})" for rule in p.own_paths]
+        deny += [f"Edit(**/{name})" for name in p.git_files] + [f"Edit(**/{name}/**)" for name in p.git_dirs]
     deny += list(p.deny_tools)
     allow = [f"mcp__{s}" for s in p.mcp_allow] if p.mcp_unlisted != "allow" else []
     if p.mcp_unlisted == "deny":
@@ -513,10 +521,15 @@ def _hook_table(policy: policymod.Policy, base, device: str, event: str, command
     return settings, p
 
 
-def _unprotected(p: "Plan", harness: str, where: str) -> str:
+#: The shell commands that change the policy; a harness that can refuse a command by its prefix refuses these.
+POLICY_COMMANDS = ("shapa policy set", "python3 -m shapa policy set", "python -m shapa policy set")
+
+
+def _unprotected(p: "Plan", harness: str, where: str, native: str) -> str:
     return (f"the policy files (shapa.toml, .shapa.toml, the wiki marker, the harness settings) are not write-protected "
-            f"on {harness}: {where} has no per-path write deny, so only the pre-tool guard stands between an agent "
-            "and them (`shapa policy check` lists this)")
+            f"on {harness}: {where} has no per-path write deny. Native: {native}. What remains: the pre-tool guard "
+            "(rule core.protected-path, which should read the `protect` pack's tables) is the one check on a write "
+            "to them (`shapa policy check` lists this)")
 
 
 def codex(policy: policymod.Policy, base=None, device: str = "codex",
@@ -531,8 +544,8 @@ def codex(policy: policymod.Policy, base=None, device: str = "codex",
                        "hook's hash, so a changed command is skipped until trusted again)")
         p.notes.append("Codex does not support ask: a rule that would ask is denied by the hook")
     if p.protect:
-        p.notes.append(_unprotected(p, "Codex", "hooks.json") + "; workspace-write keeps .git and .codex read-only "
-                       "by itself")
+        p.notes.append(_unprotected(p, "Codex", "hooks.json", "workspace-write keeps .git and .codex read-only by "
+                                    "itself, nothing else is denied by path"))
     return settings, p.notes
 
 
@@ -554,7 +567,8 @@ def codex_toml(policy: policymod.Policy, device: str = "codex") -> tuple[str, li
     if p.required:
         notes.append("Codex documents no switch that fails closed when the sandbox cannot start: it may run "
                      "commands unsandboxed")
-    notes.append(_unprotected(p, "Codex", "config.toml"))
+    notes.append(_unprotected(p, "Codex", "config.toml", "workspace-write keeps .git and .codex read-only by itself, "
+                              "nothing else is denied by path"))
     notes.append("reading secret files and credential folders cannot be denied in config.toml: that is "
                  "[permissions.filesystem] deny_read in a managed requirements.toml (sandbox.deny_read of the policy "
                  "is not compiled for Codex)")
@@ -586,7 +600,10 @@ def gemini(policy: policymod.Policy, base=None, device: str = "gemini",
         p.notes.append("the Gemini sandbox is left off: one that is asked for fails closed, so it is set only "
                        "when the policy requires it")
     if p.protect:
-        p.notes.append(_unprotected(p, "Gemini CLI", "settings.json"))
+        _add(_list(_section(settings, "tools"), "exclude", "tools"), [f"run_shell_command({c})" for c in POLICY_COMMANDS])
+        p.notes.append(_unprotected(p, "Gemini CLI", "settings.json", "tools.exclude refuses the shell commands that "
+                                    "change the policy (a command prefix: a spelling that does not start with one "
+                                    "of them, and write_file and replace, are not covered)"))
     p.notes.append("secret files and credential folders cannot be denied in settings.json: Gemini's policy "
                    "engine files (~/.gemini/policies/*.toml) are not compiled yet")
     return settings, p.notes
@@ -607,6 +624,7 @@ const REASON_MAX = 1000;
 const NAMES = __NAMES__;
 const FILES = __FILES__;
 const DIRS = __DIRS__;
+const DIRNAMES = __DIRNAMES__;
 const EDIT_TOOLS = new Set(["edit", "write", "patch", "multiedit", "apply_patch"]);
 const PATH_KEYS = ["filePath", "file_path", "filepath", "path", "file"];
 
@@ -625,7 +643,8 @@ function isProtected(directory, raw) {
   return (
     FILES.some((f) => abs === real(f)) ||
     DIRS.some((d) => abs === real(d) || abs.startsWith(real(d) + sep)) ||
-    NAMES.some((n) => abs === n || abs.endsWith("/" + n))
+    NAMES.some((n) => abs === n || abs.endsWith("/" + n)) ||
+    DIRNAMES.some((n) => abs.endsWith("/" + n) || abs.includes("/" + n + "/"))
   );
 }
 
@@ -672,16 +691,37 @@ def opencode(policy: policymod.Policy, base=None, device: str = "opencode") -> t
     p = plan(policy, device)
     if not p.guard:
         raise CompileError("the policy has the guard off (guard.mode or hooks.pretool): there is no plugin to write")
-    p.notes.append("put the file in .opencode/plugin/ (the project) or ~/.config/opencode/plugin/; OpenCode does "
+    p.notes.append("name the file shapa-guard.js and put it in .opencode/plugin/ (the project) or "
+                   "~/.config/opencode/plugin/ (those names are write-protected); OpenCode does "
                    "not document what a plugin crash does to the call: the plugin blocks on every failure it can see")
     p.notes.append("OpenCode has no sandbox: sandbox.* of the policy is not compiled for it")
-    p.notes.append("the plugin refuses OpenCode's edit tools (edit, write, patch, multiedit) on the policy files and "
-                   "harness settings; a shell command that writes them is not seen by it, so only the pre-tool "
-                   "guard stands there (opencode.json permission.edit deny globs, merged by hand, cover the tools "
-                   "too)")
-    shim = (_SHIM.replace("__NAMES__", json.dumps(list(p.settings_files)))
-            .replace("__FILES__", json.dumps(list(p.own_files))).replace("__DIRS__", json.dumps(list(p.own_dirs))))
+    p.notes.append("the plugin refuses OpenCode's edit tools (edit, write, patch, multiedit) on the policy files, the "
+                   "harness settings, .git/hooks, .git/config and the plugin file itself; a shell command that writes "
+                   "them is not seen by it. What remains: the pre-tool guard (core.protected-path) for a shell write; "
+                   "`shapa policy compile opencode --permissions` prints the opencode.json permission entries that "
+                   "deny the same paths and the policy commands natively")
+    shim = (_SHIM.replace("__NAMES__", json.dumps([*p.settings_files, *p.git_files]))
+            .replace("__FILES__", json.dumps(list(p.own_files))).replace("__DIRS__", json.dumps(list(p.own_dirs)))
+            .replace("__DIRNAMES__", json.dumps(list(p.git_dirs))))
     return shim, p.notes
+
+
+def opencode_permissions(policy: policymod.Policy, device: str = "opencode") -> tuple[str, list[str]]:
+    """The ``permission`` entries of ``opencode.json`` that deny the edit tools on the policy files and the shell
+    commands that change the policy, as JSON to merge by hand (shapa does not rewrite opencode.json). OpenCode
+    reads a pattern map with the last matching entry winning: keep your own catch-all entry first."""
+    p = plan(policy, device)
+    if not p.protect:
+        raise CompileError("the policy asks for no protection: there are no permission entries to write")
+    edit = {f"**/{name}": "deny" for name in (*p.settings_files, *p.git_files)}
+    edit.update({f"**/{name}/**": "deny" for name in p.git_dirs})
+    edit.update({_fs_path(f): "deny" for f in p.own_files})
+    edit.update({_fs_path(d) + "/**": "deny" for d in p.own_dirs})
+    bash = {"shapa policy set*": "deny", "python* -m shapa policy set*": "deny"}
+    p.notes.append("merge into opencode.json; put your own `\"*\"` entries before these, the last match wins")
+    p.notes.append("what remains: a shell command is matched by its text, so another spelling of the same command or "
+                   "a shell write to a policy file is not covered; the pre-tool guard is the check on those")
+    return json.dumps({"permission": {"edit": edit, "bash": bash}}, indent=2) + "\n", p.notes
 
 
 COMPILERS = {"claude": claude, "codex": codex, "gemini": gemini, "opencode": opencode}

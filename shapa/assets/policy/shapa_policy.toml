@@ -1,0 +1,39 @@
+# The operator changes the policy; an agent never does. `shapa policy set` and `shapa policy compile --out` are the
+# commands that write the policy files and the harness settings, and they are run by the operator outside the agent.
+# This pack makes the guard deny them from an agent tool call, whatever the harness: it is the first line, the command's
+# own checks (a terminal, no harness above the process) are the second. Format: shapa/policypacks.py, the same as the
+# guard engine's; the tables are read by its `cli_*` analyzer (shapa/guard/cli.py on the F38 branch), which matches a
+# command by its name, through a symlink or a copy of the interpreter, and as `python -m MODULE`.
+
+[pack]
+name = "shapa_policy"
+version = 1
+
+# `shapa policy set ...`, `python3 -m shapa policy set ...`, `python -m shapa.cli policy set ...`. Global options
+# before the verb do not hide it: the verbs are the positional words.
+[tables.cli_shapa_policy]
+names = ["shapa", "shapa.cli"]
+resolve = true
+why = "run it yourself in your own terminal, outside the agent"
+deny = [
+  { words = ["policy", "set"], why = "changes the policy, which only the operator does" },
+  { words = ["policy", "compile"], has_option = ["--out"], why = "writes the harness settings, which only the operator does" },
+]
+
+# `python -m shapa.policycmd set ...` is the same command without the dispatcher.
+[tables.cli_shapa_policycmd]
+names = ["policycmd", "shapa.policycmd"]
+resolve = true
+why = "run it yourself in your own terminal, outside the agent"
+deny = [
+  { words = ["set"], why = "changes the policy, which only the operator does" },
+  { words = ["compile"], has_option = ["--out"], why = "writes the harness settings, which only the operator does" },
+]
+
+[[rule]]
+id = "shapa_policy.operator-only"
+kind = ["shell"]
+fact = "cli.refused"
+where = { cli = ["shapa-policy", "shapa-policycmd"] }
+decision = "deny"
+reason = "{why}"

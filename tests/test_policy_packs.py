@@ -10,7 +10,13 @@ import pytest
 from shapa import policy, policypacks
 
 F38_FACTS = {
-    "file.write": ("path", "raw", "via"),
+    "file.write": ("path", "raw", "via", "protected"),
+    "secret.access": ("via", "arg", "why"),
+    "secret.dynamic": ("via", "arg"),
+    "secret.walk": ("via", "path", "why"),
+    "secret.names_unknown": ("via", "why"),
+    "cli.refused": ("cli", "why"),
+    "git.op": ("verb", "kind", "detail"),
     "file.patch_unreadable": ("detail",),
     "shell.write": ("path", "raw", "via", "create", "recursive", "root_delete"),
     "shell.dynamic_write": ("raw", "via", "why"),

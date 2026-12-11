@@ -1,6 +1,10 @@
 # Data the policy compilers read: which files hold secrets, which home folders hold credentials, where the
 # shapa device token is, and which files are the harness's and the policy's own settings. No rules: the guard
 # rules that use these tables are the engine's. Format: shapa/policypacks.py (the guard engine reads the same).
+#
+# The guard engine's protected-path rule (core.protected-path, on the F38 branch) should read the tables
+# harness_settings, home_settings, shapa_home and git_files from here instead of a list of its own, so what the
+# compilers deny a sandbox to write and what the pre-tool hook denies an agent to write are one list.
 
 [pack]
 name = "protect"
@@ -21,17 +25,29 @@ home = ["~/.ssh", "~/.aws", "~/.kube", "~/.gnupg", "~/.netrc", "~/.npmrc", "~/.c
 home = ["~/.shapa/remote.token*"]
 
 # The policy's and the harnesses' own settings, relative to a workspace or the home directory: an agent never
-# writes them (the operator changes policy with `shapa policy set`).
+# writes them (the operator changes policy with `shapa policy set`). The plugin files are the OpenCode guard
+# itself (`shapa policy compile opencode --out shapa-guard.js`): an agent that can rewrite it has no guard.
 [tables.harness_settings]
 files = ["shapa.toml", ".shapa.toml", ".shapa/shapa.toml", "shapa/shapa.toml", ".shapa/AGENTS.md", "shapa/AGENTS.md",
-         ".claude/settings.json",
-         ".claude/settings.local.json", ".codex/config.toml", ".codex/hooks.json", "opencode.json", ".gemini/settings.json"]
+         ".claude/settings.json", ".claude/settings.local.json", ".codex/config.toml", ".codex/hooks.json",
+         "opencode.json", ".gemini/settings.json",
+         ".opencode/plugin/shapa-guard.js", ".opencode/plugin/shapa-guard.mjs",
+         ".opencode/plugins/shapa-guard.js", ".opencode/plugins/shapa-guard.mjs"]
 
-# shapa's own files an agent never writes: the pointer to the global wiki (moving it moves the global policy), and
-# the harness's per-user settings that the compilers cannot name by a workspace glob.
+# shapa's own files an agent never writes: the pointer to the global wiki (moving it moves the global policy) and the
+# registry of repo wikis (the policy finds a repo's root there).
 [tables.shapa_home]
-files = ["~/.shapa/config.json"]
+files = ["~/.shapa/config.json", "~/.shapa/wikis.json"]
 
+# The harnesses' per-user settings and the OpenCode plugin in the home folder.
 [tables.home_settings]
 files = ["~/.claude/settings.json", "~/.claude/settings.local.json", "~/.codex/config.toml", "~/.codex/hooks.json",
-         "~/.gemini/settings.json", "~/.config/opencode/opencode.json"]
+         "~/.gemini/settings.json", "~/.config/opencode/opencode.json",
+         "~/.config/opencode/plugin/shapa-guard.js", "~/.config/opencode/plugin/shapa-guard.mjs",
+         "~/.config/opencode/plugins/shapa-guard.js", "~/.config/opencode/plugins/shapa-guard.mjs"]
+
+# What a checkout runs on its own: a git hook runs with the operator's rights at the next commit, and the config
+# can name a program (core.hooksPath, core.fsmonitor). Not all of .git: a commit still has to write the index.
+[tables.git_files]
+files = [".git/config"]
+dirs = [".git/hooks"]

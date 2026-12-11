@@ -123,7 +123,8 @@ def _union(loaded, *path) -> list:
 
 def _claude_drift(p: policymod.Policy, loaded: list[tuple[Path, dict]]) -> list[str]:
     if p.failed_closed:
-        return [f"the policy failed closed: {'; '.join(p.problems)[:400]}"]
+        return [f"the policy failed closed: {'; '.join(p.problems)[:400]}",
+                *_allow_drift(p, loaded, "run `shapa policy compile claude --out FILE`")]
     try:
         wanted, _ = policycompile.claude(p)
     except policycompile.CompileError as exc:
@@ -144,6 +145,7 @@ def _claude_drift(p: policymod.Policy, loaded: list[tuple[Path, dict]]) -> list[
         found.append("disableAllHooks is true in Claude Code's settings: no shapa hook runs at all")
     if _effective(loaded, "permissions", "defaultMode") == "bypassPermissions":
         found.append("permissions.defaultMode is bypassPermissions: every tool call runs without asking")
+    found += _allow_drift(p, loaded, fix)
     found += _hook_drift(wanted, loaded, fix)
     found += _excluded_drift(p, want_sb, loaded)
     have = set(_union(loaded, "permissions", "deny"))
@@ -156,6 +158,37 @@ def _claude_drift(p: policymod.Policy, loaded: list[tuple[Path, dict]]) -> list[
     if unwritable:
         found.append(f"{len(unwritable)} sandbox denyWrite entr(ies) the policy asks for are missing "
                      f"(e.g. {', '.join(unwritable[:3])}): a shell could write the policy files; {fix}")
+    return found
+
+
+def _allow_problem(entry: str, protected: tuple[str, ...], root: str) -> str | None:
+    """Why a sandbox write allow cannot be trusted today: a link anywhere on the way (the folder was real when
+    it was compiled and may have been swapped since), or a path that reaches the device token or a credential
+    folder, whoever wrote it. Read on every run: the harness binds what the path points to at that moment."""
+    expanded = os.path.expanduser(entry)
+    path = expanded if os.path.isabs(expanded) else os.path.join(root, expanded)
+    if not any(c in path for c in policycompile.GLOB):
+        current = os.sep
+        for part in [x for x in path.split(os.sep) if x]:
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                return f"{current} is a symbolic link, which the sandbox would follow"
+    if policycompile._reaches(entry, protected, root):
+        return "it reaches the device token or a credential folder"
+    return None
+
+
+def _allow_drift(p: policymod.Policy, loaded, fix: str) -> list[str]:
+    try:
+        plan = policycompile.plan(p, "claude")
+    except policycompile.CompileError:
+        return []
+    protected = (*plan.token_homes, *plan.credential_homes)
+    found = []
+    for entry in dict.fromkeys(e for e in _union(loaded, "sandbox", "filesystem", "allowWrite") if isinstance(e, str)):
+        why = _allow_problem(entry, protected, plan.root)
+        if why:
+            found.append(f"sandbox.filesystem.allowWrite {entry!r}: {why}; remove it, then {fix}")
     return found
 
 
