@@ -43,6 +43,9 @@ from shapa import config, db
 
 CONFIG_NAME = "shapa.toml"
 BINDINGS_NAME = "bindings.toml"
+#: The segment data of F46, in a file of its own beside the config: the global ``record_types`` and a repo wiki's ``[[service]]``
+#: tables. A key the policy loader of an older shapa does not know fails the whole policy closed, so it never goes in ``shapa.toml``.
+SEGMENTS_NAME = "segments.toml"
 STORES = ("local", "hosted")
 #: A group, level or type name, written as a quoted TOML key: no space, quote, dot or slash can break the file.
 #: ``\Z``, not ``$``: ``$`` also matches before a trailing newline, which would reach the session text.
@@ -168,8 +171,9 @@ def load_global(root=None) -> dict:
     cfg["global_store"] = store
     cfg["levels"] = _names(raw.get("levels", []), "levels")
     cfg["types"] = _names(raw.get("types", []), "types")
-    if "record_types" in raw:
-        cfg["record_types"] = _names(raw["record_types"], "record_types")
+    segments = read_toml(Path(root if root is not None else config.global_root()) / SEGMENTS_NAME)
+    if "record_types" in segments:
+        cfg["record_types"] = _names(segments["record_types"], "record_types")
     cfg["max_depth"] = _limit(raw.get("max_depth"), "max_depth")
     cfg["max_children"] = _limit(raw.get("max_children"), "max_children")
     try:
@@ -259,7 +263,7 @@ def dumps_global(cfg: dict, policy: dict | None = None) -> str:
     plain, tables = _policy(policy)
     out = ["# shapa hierarchy: edited by `shapa hierarchy`, rewritten whole on every change.",
            f"global_store = {_q(cfg['global_store'])}", f"levels = {_array(cfg['levels'])}",
-           f"types = {_array(cfg['types'])}", f"record_types = {_array(cfg['record_types'])}"]
+           f"types = {_array(cfg['types'])}"]
     for key in ("max_depth", "max_children"):
         if cfg[key] is not None:
             out.append(f"{key} = {cfg[key]}")
@@ -297,6 +301,14 @@ def save_global(root, cfg: dict, policy: dict | None = None) -> None:
     path = Path(root if root is not None else config.global_root()) / CONFIG_NAME
     write_file(path, dumps_global(cfg, carried_policy(path) if policy is None else policy))
     save_bindings(root, cfg)
+    save_record_types(root, cfg)
+
+
+def save_record_types(root, cfg: dict) -> None:
+    """Write the global ``record_types`` to ``segments.toml``; the built-in list needs no file, and a file that is there is kept in step."""
+    path = Path(root if root is not None else config.global_root()) / SEGMENTS_NAME
+    if cfg["record_types"] != list(db.DEFAULT_RECORD_TYPES) or path.exists():
+        write_file(path, f"# shapa record types: edited by `shapa hierarchy recordtype`.\nrecord_types = {_array(cfg['record_types'])}\n")
 
 
 def save_bindings(root, cfg: dict) -> None:
@@ -309,7 +321,7 @@ def save_bindings(root, cfg: dict) -> None:
 
 
 def load_repo(root) -> dict:
-    """A repo wiki's own config: ``{type, global_access, read_stage}`` (the ``[[service]]`` tables are :func:`load_services`)."""
+    """A repo wiki's own config: ``{type, global_access, read_stage}`` (the declared services are :func:`load_services`)."""
     raw = read_toml(Path(root) / CONFIG_NAME)
     typ = raw.get("type")
     if typ is not None and not (isinstance(typ, str) and NAME_RE.match(typ)):
@@ -324,9 +336,9 @@ def load_repo(root) -> dict:
 
 
 def load_services(root) -> list[dict]:
-    """The ``[[service]]`` tables of a repo's config, each ``{name, folder}`` (a missing or non-text field is left out): the
-    declaration of the repo's service folders, unchecked here (``shapa.services`` validates them and says what is wrong)."""
-    declared = read_toml(Path(root) / CONFIG_NAME).get("service", [])
+    """The ``[[service]]`` tables of a repo wiki's ``segments.toml``, each ``{name, folder}`` (a missing or non-text field is left out):
+    the declaration of the repo's service folders, unchecked here (``shapa.services`` validates them and says what is wrong)."""
+    declared = read_toml(Path(root) / SEGMENTS_NAME).get("service", [])
     if not isinstance(declared, list) or not all(isinstance(t, dict) for t in declared):
         raise HierarchyError("service must be a list of [[service]] tables with a name and a folder")
     return [{k: t[k] for k in ("name", "folder") if isinstance(t.get(k), str)} for t in declared]
@@ -345,16 +357,11 @@ def dumps_repo(cfg: dict, policy: dict | None = None) -> str:
         out.append(f"global_access = {cfg['global_access']}")
     if cfg.get("read_stage"):
         out.append(f"read_stage = {cfg['read_stage']}")
-    services: list[str] = []
-    for entry in cfg.get("service") or []:
-        services += ["", "[[service]]", f"name = {_q(entry.get('name', ''))}", f"folder = {_q(entry.get('folder', ''))}"]
-    return "\n".join(out + plain + services + tables) + "\n"
+    return "\n".join(out + plain + tables) + "\n"
 
 
 def save_repo(root, cfg: dict, policy: dict | None = None) -> None:
     path = Path(root) / CONFIG_NAME
-    if "service" not in cfg:   # a rewrite of one key keeps the declared services
-        cfg = {**cfg, "service": load_services(root)}
     write_file(path, dumps_repo(cfg, carried_policy(path) if policy is None else policy))
 
 

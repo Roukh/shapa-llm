@@ -64,8 +64,8 @@ def test_the_service_file_marks_a_folder_as_before(wikis):
 
 
 def test_a_declaration_replaces_the_derivation_and_wrong_entries_are_reported(repo3):
-    (repo3.wiki / "shapa.toml").write_text(
-        'type = "app"\n\n[[service]]\nname = "billing"\nfolder = "api"\n\n[[service]]\nname = "Bad Name"\nfolder = "x"\n\n'
+    (repo3.wiki / "segments.toml").write_text(
+        '[[service]]\nname = "billing"\nfolder = "api"\n\n[[service]]\nname = "Bad Name"\nfolder = "x"\n\n'
         '[[service]]\nname = "esc"\nfolder = "../outside"\n\n[[service]]\nname = "billing"\nfolder = "web"\n', encoding="utf-8")
     m = services.service_map(repo3.repo)
     assert m.source == "declared" and names(m) == {"billing": "api"}           # worker and web are not services any more
@@ -74,24 +74,31 @@ def test_a_declaration_replaces_the_derivation_and_wrong_entries_are_reported(re
 
 
 def test_a_path_belongs_to_the_deepest_service_folder(wikis):
-    (wikis.wiki / "shapa.toml").write_text('[[service]]\nname = "outer"\nfolder = "services"\n\n'
-                                           '[[service]]\nname = "inner"\nfolder = "services/inner"\n', encoding="utf-8")
+    (wikis.wiki / "segments.toml").write_text('[[service]]\nname = "outer"\nfolder = "services"\n\n'
+                                              '[[service]]\nname = "inner"\nfolder = "services/inner"\n', encoding="utf-8")
     m = services.service_map(wikis.repo)
     assert m.of_path("services/inner/x/y.py").name == "inner" and m.of_path("services/other.py").name == "outer"
     assert m.of_path("services-extra/x.py") is None and m.of_path("README.md") is None
     assert scope.service_of("services/inner/a.py", wikis.repo) == "inner"
 
 
-def test_the_repo_config_keeps_its_services_when_another_key_changes(wikis):
-    (wikis.wiki / "shapa.toml").write_text('type = "app"\n\n[[service]]\nname = "api"\nfolder = "apps/api"\n', encoding="utf-8")
+def test_the_segment_data_never_enters_a_shapa_toml_an_older_shapa_reads(wikis):
+    """An older policy loader fails the whole policy closed on a key it does not know, so the declared services and the record types
+    live in `segments.toml`, and a rewrite of either config leaves them alone."""
+    (wikis.wiki / "segments.toml").write_text('[[service]]\nname = "api"\nfolder = "apps/api"\n', encoding="utf-8")
     hierarchy.set_repo(wikis.wiki, "stage", 2)
-    cfg = hierarchy.load_repo(wikis.wiki)
-    assert hierarchy.load_services(wikis.wiki) == [{"name": "api", "folder": "apps/api"}] and cfg["read_stage"] == 2
-    assert policy.load(wikis.repo).problems == ()                                  # `service` is a known key of the repo layer
+    assert hierarchy.load_services(wikis.wiki) == [{"name": "api", "folder": "apps/api"}] and hierarchy.load_repo(wikis.wiki)["read_stage"] == 2
+    cfg = hierarchy.load_global(wikis.global_wiki)
+    cfg["record_types"].append("payments")
+    hierarchy.save_global(wikis.global_wiki, cfg)
+    assert "payments" in hierarchy.load_global(wikis.global_wiki)["record_types"]
+    for path in (wikis.wiki / "shapa.toml", wikis.global_wiki / "shapa.toml"):
+        assert "service" not in path.read_text(encoding="utf-8") and "record_types" not in path.read_text(encoding="utf-8")
+    assert policy.load(wikis.repo).problems == ()
 
 
 def test_a_service_table_that_is_not_a_table_is_refused_not_dropped(wikis):
-    (wikis.wiki / "shapa.toml").write_text('service = "api"\n', encoding="utf-8")
+    (wikis.wiki / "segments.toml").write_text('service = "api"\n', encoding="utf-8")
     with pytest.raises(hierarchy.HierarchyError, match="service"):
         hierarchy.load_services(wikis.wiki)
     m = services.service_map(wikis.repo)

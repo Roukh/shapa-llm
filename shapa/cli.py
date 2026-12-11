@@ -197,7 +197,7 @@ commands:
                  [--service S] [--folder P], edit NAME (a new version,
                  the old one kept), activate NAME
   services [--json]
-                 the service folders of this repo: declared in its shapa.toml
+                 the service folders of this repo: declared in its segments.toml
                  ([[service]] name, folder) or derived from the checkout
   classify [--dry-run] [--json] [--scope global|repo|all]
                  give every rule, memory, skill and workflow the action,

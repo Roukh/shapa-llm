@@ -4,7 +4,8 @@ A service is one folder of a repo that an agent can work in alone (an API, a wor
 and workflows are attributed to one (``service:NAME`` plus ``folder:PATH``), a subagent that works in it loads that set
 (``shapa/segment.py``), and the main agent dispatches one subagent per service.
 
-DECLARED: the repo's own config, ``<repo wiki>/shapa.toml``, one table per service::
+DECLARED: ``<repo wiki>/segments.toml`` (never ``shapa.toml``: a key an older shapa does not know fails its policy closed), one
+table per service::
 
     [[service]]
     name = "api"
@@ -126,7 +127,7 @@ def _declared(wiki: Path | None) -> tuple[list[Service], list[str], bool]:
         elif len(out) >= MAX_SERVICES:
             problems.append(f"{where}: more than {MAX_SERVICES} services")
         else:
-            out.append(Service(name, folder, "declared", "declared in shapa.toml"))
+            out.append(Service(name, folder, "declared", "declared in segments.toml"))
     return out, problems, bool(entries)
 
 
@@ -257,7 +258,7 @@ def service_map(checkout, wiki=None) -> ServiceMap:
 
 def run_services(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="shapa services", description="The service folders of this repo: declared in the repo's "
-                                "shapa.toml ([[service]] name, folder) or derived from the checkout.")
+                                "segments.toml ([[service]] name, folder) or derived from the checkout.")
     p.add_argument("--cwd", default=None)
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
