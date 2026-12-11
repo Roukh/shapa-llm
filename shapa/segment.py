@@ -24,7 +24,7 @@ import hashlib
 import sqlite3
 from dataclasses import dataclass, field
 
-from shapa import db, scope
+from shapa import db, scope, workflow
 
 #: One hook output, under Claude Code's 10,000-character cap for one ``additionalContext`` string.
 PAGE_CHARS = 9500
@@ -86,13 +86,8 @@ def _ids_for(conn: sqlite3.Connection, service: str, folder: str, types: list[st
         if folder:
             clause, args = _folder_filter(folder)
             put(conn.execute(f"SELECT id FROM tags WHERE {clause}", args), f"folder:{folder}")
-    own = db.SERVICE_PREFIX + service if service else ""
     for t in types:
-        # a type only widens the segment: a record that names another service belongs to that service alone
-        put(conn.execute("SELECT id FROM tags WHERE tag = ? AND NOT EXISTS (SELECT 1 FROM tags s WHERE s.id = tags.id "
-                         "AND s.tag >= ? AND s.tag < ? AND s.tag != ?)",
-                         (db.TYPE_PREFIX + t, db.SERVICE_PREFIX, db.SERVICE_PREFIX[:-1] + ";", own)),
-            f"type:{t}")
+        put(conn.execute("SELECT id FROM tags WHERE tag = ?", (db.TYPE_PREFIX + t,)), f"type:{t}")
     return found
 
 
@@ -132,6 +127,12 @@ def collect(roots, *, service: str = "", folder: str = "", types=(), main: bool 
         try:
             found = _main_ids(conn, project_key, wr.kind == "repo") if main else _ids_for(conn, service, folder, types)
             for rid in found:
+                # a type only widens a segment, and a service tag is a limit: a record of another service never reaches this one
+                # (the test of the workflow segments), nor a workflow bound to another role
+                tag_list = db._tags_of(conn, rid)
+                if not (workflow.fits_who(tag_list, role="orchestrator" if main else "subagent")
+                        and workflow.fits_scope(tag_list, services=None if main else [service] if service else [])):
+                    continue
                 rec = _rec(conn, wr.kind, rid, found[rid])
                 if rec is not None:
                     out.append(rec)

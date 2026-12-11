@@ -35,7 +35,8 @@ def test_a_new_workflow_is_version_one_and_active(g):
     assert (v.name, v.version, v.status) == ("release", 1, "active")
     assert tags(g, v.doc_id) == {"workflow", "workflow:release", "v:1", "status:active"}
     assert workflow.get(g, "release").body == BODY
-    assert workflow.summaries(g) == [{"name": "release", "active": 1, "pending": [], "versions": 1, "steps": 3, "scopes": {"action": [], "service": [], "folder": [], "type": []}}]
+    assert workflow.summaries(g) == [{"name": "release", "active": 1, "pending": [], "versions": 1, "steps": 3,
+                                      "scopes": {"action": [], "service": [], "folder": [], "type": []}, "roles": [], "agents": []}]
 
 
 @pytest.mark.parametrize("body", ["", "   ", "no checklist here", "- plain bullet\n- another", "[ ] no bullet", "- [] empty box"])
@@ -170,3 +171,11 @@ def test_a_pulled_workflow_document_is_taken_and_a_bad_one_is_not():
     assert syncrec.validate_record(pulled(ok)) is not None
     assert syncrec.validate_record(pulled([*ok, "workflow:other"])) is None
     assert syncrec.validate_record(pulled(["workflow:release"])) is None  # the name tag only goes on a workflow document
+
+
+def test_one_scope_check_serves_the_workflow_segments_and_the_service_segment():
+    tags = ["workflow", "service:worker", "type:code"]
+    assert workflow.fits_scope(tags, services=["worker"]) and not workflow.fits_scope(tags, services=["api"])
+    assert not workflow.fits_scope(tags, services=[]) and workflow.fits_scope(tags)          # a family not asked is not checked
+    assert workflow.fits_scope(["workflow", "action:build"], services=["api"]) and not workflow.fits_scope(["action:build"], actions=[])
+    assert workflow.applies(tags, role=None, services=["worker"]) and not workflow.applies(tags, services=["api"])

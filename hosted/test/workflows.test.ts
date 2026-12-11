@@ -28,7 +28,7 @@ describe("workflows: read and list", () => {
     const out = await sync(token, w, { ops: [put(wf(nextId(), name, 1, "previous")), put(wf(nextId(), name, 2, "active", `${BODY}\n- [ ] announce`)), put(wf(nextId(), name, 3, "pending", `${BODY}\n- [ ] draft`))] });
     expect(out.body.results.map((r: { status: string }) => r.status)).toEqual(["accepted", "accepted", "accepted"]);
     const list = await get(base(w), token);
-    expect(list.body.workflows).toEqual([{ name, active: 2, pending: [3], versions: 3, steps: 4, scopes: { action: [], service: [], folder: [], type: [] } }]);
+    expect(list.body.workflows).toEqual([{ name, active: 2, pending: [3], versions: 3, steps: 4, scopes: { action: [], service: [], folder: [], type: [] }, roles: [], agents: [] }]);
     expect((await get(base(w, name), token)).body).toMatchObject({ name, version: 2, status: "active", body: `${BODY}\n- [ ] announce` });
     expect((await get(`${base(w, name)}?version=3`, token)).body.status).toBe("pending");
     expect((await get(`${base(w, name)}?version=1`, token)).body.body).toBe(BODY);

@@ -316,6 +316,29 @@ def test_the_workflow_patterns_and_caps_match_the_worker():
     assert _number("WORKFLOW_MAX_PENDING") == workflow.MAX_PENDING
 
 
+def test_the_workflow_roles_agent_prefix_and_segment_tests_match_the_worker():
+    """J316: the role and agent tags, who a workflow fits and how a list is filtered are the same on both sides. The cases of
+    ``hosted/test/workflow-segment-cases.json`` run through ``workflow.applies`` here and the Worker's ``workflowApplies`` there."""
+    from shapa import scope, workflow
+
+    assert _list("ROLES") == list(db.ROLES) == ["orchestrator", "subagent"]
+    consts = _consts()
+    assert (consts["ROLE_PREFIX"], consts["AGENT_PREFIX"]) == (db.ROLE_PREFIX, db.AGENT_PREFIX)
+    assert db.ROLE_PREFIX in db.SYSTEM_TAG_PREFIXES and db.AGENT_PREFIX in db.SYSTEM_TAG_PREFIXES
+    ts = (SRC / "workflows.ts").read_text(encoding="utf-8")
+    assert "SERVICE_RE.test(t.slice(AGENT_PREFIX.length))" in ts           # an agent name is a service-shaped slug: db._SERVICE_RE
+    assert "SERVICE_RE.test(t.slice(AGENT_PREFIX.length))" in (SRC / "gates.ts").read_text(encoding="utf-8")
+    cases = json.loads((SRC.parent / "test" / "workflow-segment-cases.json").read_text(encoding="utf-8"))["cases"]
+    assert len(cases) >= 20
+    for c in cases:
+        assert workflow.applies(c["tags"], role=c.get("role"), agent=c.get("agent"), actions=c.get("actions", []),
+                                services=c.get("services", []), folders=c.get("folders", [])) is c["applies"], c["name"]
+    # the call that loads the next page names the role and agent, in the same order on both sides
+    assert scope.Scopes(["build"], ["api"], ["src"], role="subagent", agent="builder").flags() == \
+        "--action build --service api --folder src --role subagent --agent builder"
+    assert "...(s.role ? [`--role ${s.role}`] : []), ...(s.agent ? [`--agent ${s.agent}`] : [])" in (SRC / "scopeload.ts").read_text(encoding="utf-8")
+
+
 def test_the_scope_load_page_and_fixed_texts_match_the_worker():
     from shapa import scope
 

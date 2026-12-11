@@ -59,7 +59,7 @@ from shapa.ledger import CommandError, _connect, _roots, _subcommand_adder, run,
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 DESCRIPTION_MAX = 1024
 LESSON_BODY_MAX = 1500
-MAX_LESSON_SKILLS = 3   # skills one row may file a lesson for
+MAX_LESSONS = 3         # skills (or workflows) one row may file a lesson for
 MAX_PENDING = 5         # pending versions of one skill; lessons past it are not filed
 STATUSES = ("active", "pending", "previous")
 NAME_TAG = "skill:"
@@ -200,14 +200,15 @@ def _set_status(conn, v: SkillVersion, status: str) -> None:
         db.retag(conn, v.doc_id, add=[STATUS_TAG + status], drop_prefix=STATUS_TAG, privileged=True)
 
 
-def _inherited_stage(conn, prev: SkillVersion | None, privileged: bool) -> list[str]:
+def _inherited_stage(conn, prev: SkillVersion | None, privileged: bool, scopes: bool = True) -> list[str]:
     """The stage a new version takes from the one before it, so the baseline survives an
     update. ``stage:0`` is carried only by the operator's own CLI; a lesson or an agent's
-    version of a baseline skill is *proposed* for it. Its action, service and folder scopes travel too."""
+    version of a baseline skill is *proposed* for it. Its action, service and folder scopes travel too, unless the caller
+    (a workflow, which carries its whole segment) passes ``scopes=False``."""
     if prev is None:
         return []
     have = db._tags_of(conn, prev.doc_id)
-    out = [t for t in sorted(have) if t.startswith((db.ACTION_PREFIX, db.SERVICE_PREFIX, db.FOLDER_PREFIX, db.TYPE_PREFIX))]
+    out = [t for t in sorted(have) if scopes and t.startswith((db.ACTION_PREFIX, db.SERVICE_PREFIX, db.FOLDER_PREFIX, db.TYPE_PREFIX))]
     n = db.stage_of(have)
     if n is None:
         return out
@@ -360,16 +361,17 @@ def shadowing(repo, glob) -> list[str]:
 
 # --- lessons from rows --------------------------------------------------------------------------
 
-def _named_skills(conn, row_id: str) -> list[str]:
-    """Skills a row names: a ``skill:NAME`` tag, or an ``about`` link to a version."""
+def named_by_row(conn, row_id: str, prefix: str, name_re, from_doc) -> list[str]:
+    """What a row names: a ``<prefix>NAME`` tag, or an ``about`` link to a version (*from_doc* reads one). Shared by the
+    skills and the workflows (``workflow.py``): their feedback is the one mechanism."""
     names: list[str] = []
-    for (t,) in conn.execute("SELECT tag FROM tags WHERE id = ? AND tag LIKE 'skill:%'", (row_id,)):
-        n = t[len(NAME_TAG):]
-        if NAME_RE.match(n) and n not in names:
+    for (t,) in conn.execute("SELECT tag FROM tags WHERE id = ? AND tag LIKE ?", (row_id, prefix + "%")):
+        n = t[len(prefix):]
+        if name_re.match(n) and n not in names:
             names.append(n)
     for (dst,) in conn.execute("SELECT dst FROM links WHERE src = ? AND rel = 'about'", (row_id,)):
         d = db.get_doc(conn, dst) if db.kind_of(dst) == "D" else None
-        v = _from_doc(d) if d else None
+        v = from_doc(d) if d else None
         if v and v.name not in names:
             names.append(v.name)
     return names
@@ -380,30 +382,42 @@ def _quote(text: str, limit: int) -> str:
     return "\n".join("> " + line for line in text.splitlines() if line.strip())
 
 
-def lesson_from_row(conn, row_id: str) -> list[SkillVersion]:
-    """File a pending version for each skill the row names (once per row). The
-    new body is the skill's latest version plus the lesson, quoted line by line
-    so it can open no heading and no frontmatter of its own. Never activates."""
+def lesson_section(row: db.Row) -> str:
+    """The lesson a row adds to a version: quoted line by line, so it can open no heading, frontmatter or checklist step."""
+    lesson = f"\n\n## Lesson [{row.id}] ({db.KIND_NAMES[row.kind]}, pending review)\n\n" + _quote(row.summary, 200)
+    if row.body.strip():
+        lesson += "\n>\n" + _quote(row.body, LESSON_BODY_MAX)
+    return lesson
+
+
+def file_lessons(conn, row_id: str, names: list[str], versions_of, write, *, max_pending: int = MAX_PENDING,
+                 fits=None) -> list:
+    """File a pending version for each of *names* (at most :data:`MAX_LESSONS`, once per row): the latest version plus the
+    row's lesson, by *write*(conn, name, latest, lesson, source). *fits*(latest, lesson) can refuse a version that would
+    be too big. Never activates. ``lesson_from_row`` here and ``workflow.lesson_from_row`` are the two callers."""
     row = db.get_row(conn, row_id)
     if row is None:
         return []
     out = []
-    for name in _named_skills(conn, row_id)[:MAX_LESSON_SKILLS]:
-        vs = versions(conn, name)
-        if not vs:
+    marker = f"[{row.id}]"
+    for name in names[:MAX_LESSONS]:
+        vs = versions_of(conn, name)
+        if not vs or any(marker in v.body for v in vs):
             continue
-        base = vs[-1]
-        marker = f"[{row.id}]"
-        if any(marker in v.body for v in vs):
-            continue
-        if sum(1 for v in vs if v.status == "pending") >= MAX_PENDING:
+        if sum(1 for v in vs if v.status == "pending") >= max_pending:
             continue  # the review queue is full: new lessons wait until the operator clears it
-        lesson = f"\n\n## Lesson {marker} ({db.KIND_NAMES[row.kind]}, pending review)\n\n"
-        lesson += _quote(row.summary, 200)
-        if row.body.strip():
-            lesson += "\n>\n" + _quote(row.body, LESSON_BODY_MAX)
-        out.append(add_version(conn, name, base.description, base.body + lesson, source=f"lesson:{row.id}"))
+        lesson = lesson_section(row)
+        if fits is not None and not fits(vs[-1], lesson):
+            continue
+        out.append(write(conn, name, vs[-1], lesson, f"lesson:{row.id}"))
     return out
+
+
+def lesson_from_row(conn, row_id: str) -> list[SkillVersion]:
+    """File a pending version for each skill the row names (once per row). The new body is the skill's latest version plus
+    the lesson. Never activates."""
+    return file_lessons(conn, row_id, named_by_row(conn, row_id, NAME_TAG, NAME_RE, _from_doc), versions,
+                        lambda c, name, base, lesson, source: add_version(c, name, base.description, base.body + lesson, source=source))
 
 
 # --- listing every skill, a page at a time ----------------------------------------------------

@@ -345,3 +345,30 @@ def test_the_prune_pattern_connect_removes_is_the_one_doctor_flags(on):
         assert status.is_prune_command(form) and connecthooks.is_prune(form), form
     for other in lookalikes:
         assert not status.is_prune_command(other) and not connecthooks.is_prune(other), other
+
+
+def test_connect_wires_each_stop_hook_to_the_event_it_answers_and_none_of_them_to_the_other(on):
+    """J315: with the gates on, `hook stop` is on Stop only, the subagent gates on SubagentStart/SubagentStop and the
+    parent's notice on the Agent tool's PostToolUse; capture (a no-op for a subagent's payload) is on both stops, and a
+    second run changes nothing."""
+    policy(on, '[gates]\nskills = "on"\nlearn = "on"\nreply = "on"\n')
+    go()
+    s = on.settings()
+
+    def at(event):
+        return [(g.get("matcher", ""), h["command"]) for g in s["hooks"].get(event, []) for h in g["hooks"]]
+
+    assert ("", "shapa hook stop --harness claude") in at("Stop")
+    assert ("", "shapa hook subagent-stop --harness claude") in at("SubagentStop")
+    assert ("", "shapa hook subagent-start --harness claude") in at("SubagentStart")
+    assert ("Agent|Task", "shapa hook subagent-notice --harness claude") in at("PostToolUse")
+    for event, commands in s["hooks"].items():
+        for group in commands:
+            for h in group["hooks"]:
+                c = h["command"]
+                assert ("hook stop" in c) <= (event == "Stop"), (event, c)
+                assert ("hook subagent-stop" in c) <= (event == "SubagentStop"), (event, c)
+                assert ("hook subagent-notice" in c) <= (event == "PostToolUse"), (event, c)
+    first = on.snapshot()
+    go()
+    assert on.snapshot() == first

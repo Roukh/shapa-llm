@@ -809,8 +809,8 @@ export class ShapaStore extends DurableObject<Env> {
     });
   }
 
-  workflows(cred: Cred, wiki: string): Out<workflows.WorkflowSummary[]> {
-    return this.act(cred, "workflows", wiki, (repo, d) => workflows.listWorkflows(repo, d, wiki));
+  workflows(cred: Cred, wiki: string, filter: workflows.WorkflowFilter = {}): Out<workflows.WorkflowSummary[]> {
+    return this.act(cred, "workflows", wiki, (repo, d) => workflows.listWorkflows(repo, d, wiki, filter));
   }
 
   workflow(cred: Cred, wiki: string, name: string, version?: number): Out<workflows.WorkflowVersion> {

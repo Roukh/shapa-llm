@@ -99,6 +99,12 @@ MAX_SCOPE_TAGS = 8  # tags of one scope family on one record: what a scope loads
 _SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _FOLDER_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 _WORKFLOW_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+#: Who a workflow is for (J316): ``role:orchestrator`` or ``role:subagent`` (both tags, or neither, for every role) and
+#: ``agent:NAME`` (a slug, as a service name) for one named agent. Both go on a workflow document only. ``workflow:NAME`` also
+#: goes on a rule, memory or issue that names the workflow it is feedback for (the way ``skill:NAME`` names a skill).
+ROLE_PREFIX = "role:"
+ROLES = ("orchestrator", "subagent")
+AGENT_PREFIX = "agent:"
 PROJECT_PREFIX = "project:"
 REPO_PREFIX = "repo:"
 #: ``serial:S<n>`` on a global ``agent_task``: the short code a builder types to start a session on it
@@ -151,7 +157,8 @@ LEARNING_TAG_PREFIXES = ("violations:", "revisions:", "repeats:", "serves:", "re
                          "evidence:", "learned-at:", "generalized-into:")
 SYSTEM_TAGS = (SKILL_TAG, FOCUS_TAG, NODE_TAG, WORKFLOW_TAG, *OWNER_TAGS, IDEA_TAG, DECISION_TAG, *LEARNING_TAGS)
 SYSTEM_TAG_PREFIXES = (STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", "rank:", PROJECT_PREFIX,
-                       REPO_PREFIX, SERIAL_PREFIX, WORKFLOW_PREFIX, ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, TYPE_PREFIX, *LEARNING_TAG_PREFIXES)
+                       REPO_PREFIX, SERIAL_PREFIX, WORKFLOW_PREFIX, ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, TYPE_PREFIX, ROLE_PREFIX, AGENT_PREFIX,
+                       *LEARNING_TAG_PREFIXES)
 #: Kept under its old names for the callers that import them.
 RESERVED_ROW_TAGS = LEARNING_TAGS
 RESERVED_ROW_TAG_PREFIXES = LEARNING_TAG_PREFIXES
@@ -998,7 +1005,8 @@ def check_scope_tags(tags, letter: str) -> None:
     digits, ``.``, ``_``, ``-`` joined by ``/``, no ``.`` or ``..`` name, at most 80 characters with the prefix); a
     record may carry several of each (at most :data:`MAX_SCOPE_TAGS` per family), only on a record that takes a stage
     (an ``action:`` also goes on a ledger job or task: the action it is, read by the scope hook while it is claimed);
-    ``workflow:NAME`` a slug beside ``workflow``, one per record. Raises :class:`LedgerError`."""
+    ``workflow:NAME`` a slug, one per record, on a workflow document or on a rule, memory or issue that names it;
+    ``role:orchestrator|subagent`` and ``agent:NAME`` (a slug) on a workflow document only. Raises :class:`LedgerError`."""
     tags = list(tags)
     acts = {t for t in tags if t.startswith(ACTION_PREFIX)}
     svcs = {t for t in tags if t.startswith(SERVICE_PREFIX)}
@@ -1028,8 +1036,20 @@ def check_scope_tags(tags, letter: str) -> None:
         # a claimed job or task names the action it is, so the hook that sees it can load that action's records
         raise LedgerError("an action, service or folder scope applies to rules, memories, skill versions and workflows only "
                           "(and an action to a job or task)")
-    if named and not (letter == DOC_KIND and WORKFLOW_TAG in tags):
-        raise LedgerError("a workflow:NAME tag goes on a workflow document only")
+    roles = {t for t in tags if t.startswith(ROLE_PREFIX)}
+    agents = {t for t in tags if t.startswith(AGENT_PREFIX)}
+    if named and not (letter in ("R", "M", "I") or (letter == DOC_KIND and WORKFLOW_TAG in tags)):
+        raise LedgerError("a workflow:NAME tag goes on a workflow document, or on a rule, memory or issue that names it")
+    if (roles or agents) and not (letter == DOC_KIND and WORKFLOW_TAG in tags):
+        raise LedgerError("a role:NAME or agent:NAME tag goes on a workflow document only")
+    for t in sorted(roles):
+        if t[len(ROLE_PREFIX):] not in ROLES:
+            raise LedgerError(f"invalid role tag {t[:40]!r}: role:{'|'.join(ROLES)}")
+    for t in sorted(agents):
+        if len(t) > 80 or not _SERVICE_RE.fullmatch(t[len(AGENT_PREFIX):]):
+            raise LedgerError(f"invalid agent tag {t[:40]!r}: agent:NAME, a slug of a-z, 0-9, . _ and -, up to 64")
+    if len(agents) > MAX_SCOPE_TAGS:
+        raise LedgerError(f"a record carries at most {MAX_SCOPE_TAGS} agent tags")
     for t in named:
         if not _WORKFLOW_NAME_RE.fullmatch(t[len(WORKFLOW_PREFIX):]):
             raise LedgerError(f"invalid workflow tag {t[:40]!r}: workflow:NAME, a slug of a-z, 0-9 and -, up to 64")
@@ -1102,7 +1122,7 @@ def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: st
         drop = [t for t in have if t.startswith(PROJECT_PREFIX) and t != mine[0]]
     if any(t.startswith((STAGE_PREFIX, PROPOSED_PREFIX)) for t in clean):
         check_stage_tags(have | set(clean), letter)
-    if any(t.startswith((ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, TYPE_PREFIX, WORKFLOW_PREFIX)) for t in raw):
+    if any(t.startswith((ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, TYPE_PREFIX, WORKFLOW_PREFIX, ROLE_PREFIX, AGENT_PREFIX)) for t in raw):
         check_scope_tags(have | set(raw), letter)
     insert = [t for t in clean if t not in have]
     if len((have - set(drop)) | set(insert)) > MAX_TAGS:
@@ -1270,20 +1290,21 @@ def add_row(conn: sqlite3.Connection, kind: str, summary: str, body: str = "", *
             if target and target != row_id:
                 conn.execute("INSERT OR IGNORE INTO links(src, dst, rel) VALUES (?, ?, 'about')",
                              (row_id, target))
-    _after_row_named_skill(conn, row_id)
+    _file_lessons(conn, row_id)
     return row_id, created
 
 
-def _after_row_named_skill(conn: sqlite3.Connection, row_id: str) -> None:
-    """A memory, rule or issue that names a skill (a ``skill:NAME`` tag, or an
-    ``about`` link to a skill version) files a pending new version of it.
+def _file_lessons(conn: sqlite3.Connection, row_id: str) -> None:
+    """A memory, rule or issue that names a skill or a workflow (a ``skill:NAME`` or ``workflow:NAME`` tag, or an
+    ``about`` link to a version) files a pending new version of it.
     Never activates, and never lets the skill record break a row write."""
-    try:
-        from shapa import skills
+    from shapa import skills, workflow
 
-        skills.lesson_from_row(conn, row_id)
-    except Exception:
-        pass
+    for module in (skills, workflow):
+        try:
+            module.lesson_from_row(conn, row_id)
+        except Exception:
+            pass
 
 
 def update_row(conn: sqlite3.Connection, row_id: str, *, summary: str | None = None,
@@ -1781,7 +1802,7 @@ def tag(conn: sqlite3.Connection, target: str, tags, *, privileged: bool = False
         if insert or drop:
             sync_project_link(conn, target)
     if kind_of(target) in MRI_KINDS:
-        _after_row_named_skill(conn, target)
+        _file_lessons(conn, target)
 
 
 def _stored(conn: sqlite3.Connection, record_id: str) -> bool:
@@ -1822,7 +1843,7 @@ def link(conn: sqlite3.Connection, src: str, dst: str, rel: str, *, privileged: 
             raise LedgerError(f"{dst} is baseline (stage 0): only the local CLI may supersede it")
         conn.execute("INSERT OR IGNORE INTO links(src, dst, rel) VALUES (?, ?, ?)", (src, dst, rel))
     if rel == "about" and kind_of(src) in MRI_KINDS:
-        _after_row_named_skill(conn, src)
+        _file_lessons(conn, src)
 
 
 def links_of(conn: sqlite3.Connection, node_id: str) -> list[tuple[str, str, str]]:

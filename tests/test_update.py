@@ -395,13 +395,15 @@ def test_upgrade_reaches_the_wikis_the_operator_made_and_names_the_ones_it_refus
     assert refusal.startswith("skipped") and "bootstrap" in refusal and "--trust" in refusal
 
 
-def test_trust_flag_admits_one_named_wiki_for_this_run_only(tmp_path, checkout, capsys, recorded_upgrades):
+def test_trust_flag_admits_the_named_wiki_and_is_kept_in_the_registry_for_later_runs(tmp_path, checkout, capsys, recorded_upgrades):
     visited = wiki(tmp_path, "cloned", "bootstrap")
+    other = wiki(tmp_path, "other", "bootstrap")
     assert run_main(make_ctx(checkout), "--yes", "--local", "--json", "--trust", str(visited)) == 0
-    assert str(visited) in [p for p, _ in recorded_upgrades]
+    assert str(visited) in [p for p, _ in recorded_upgrades] and str(other) not in [p for p, _ in recorded_upgrades]
+    assert any(d.startswith("trusted " + str(visited)) and "registry" in d for d in report(capsys)["steps"][2]["details"])
     recorded_upgrades.clear()
-    assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 0
-    assert str(visited) not in [p for p, _ in recorded_upgrades]
+    assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 0            # no flag this time
+    assert str(visited) in [p for p, _ in recorded_upgrades] and str(other) not in [p for p, _ in recorded_upgrades]
 
 
 def test_a_symlinked_registry_entry_is_refused_even_when_it_says_init(tmp_path, checkout, capsys, recorded_upgrades):

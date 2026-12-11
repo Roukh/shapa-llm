@@ -42,7 +42,7 @@ describe("scopes: tag validation", () => {
   it("refuses an action outside the list, a bad service, a lookalike and the old segment vocabulary as engine tag only by its shape", async () => {
     const { token, w } = await setup();
     const bad: string[][] = [["action:cooking"], ["action:"], ["action:Build"], ["action:writing"], ["service:"], ["service:API"], ["service:a b"], ["service:a/b"], ["service:-x"],
-      ["Action:build"], ["action​:build"], ["ａction:build"], ["Service:api"], ["Folder:src"], ["folder​:src"], ["Workflow"], ["workflow:release"]];
+      ["Action:build"], ["action​:build"], ["ａction:build"], ["Service:api"], ["Folder:src"], ["folder​:src"], ["Workflow"]];
     for (const tags of bad) {
       const r = await create(token, w, { type: "rule", summary: `bad ${JSON.stringify(tags).length}`, tags });
       expect(r.status, JSON.stringify(tags)).toBe(400);

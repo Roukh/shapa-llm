@@ -1,0 +1,28 @@
+{
+  "about": "Does a workflow carrying these tags fit this role, agent and scope? The local engine's workflow.applies and the Worker's workflowApplies are both replayed through these cases (tests/test_workflow_segments.py, hosted/test/workflow-segments.test.ts).",
+  "cases": [
+    { "name": "a workflow with no segment tag fits everyone", "tags": ["workflow", "workflow:a", "v:1", "status:active"], "applies": true },
+    { "name": "a workflow with no segment tag fits a named role", "tags": ["workflow", "workflow:a"], "role": "subagent", "agent": "builder", "applies": true },
+    { "name": "a role-bound workflow fits its role", "tags": ["workflow", "workflow:a", "role:orchestrator"], "role": "orchestrator", "applies": true },
+    { "name": "a role-bound workflow does not fit the other role", "tags": ["workflow", "workflow:a", "role:orchestrator"], "role": "subagent", "applies": false },
+    { "name": "a role-bound workflow does not fit a caller that names no role", "tags": ["workflow", "workflow:a", "role:subagent"], "applies": false },
+    { "name": "a workflow for both roles fits either", "tags": ["workflow", "workflow:a", "role:subagent", "role:orchestrator"], "role": "orchestrator", "applies": true },
+    { "name": "an agent-bound workflow fits that agent", "tags": ["workflow", "workflow:a", "agent:builder"], "agent": "builder", "applies": true },
+    { "name": "an agent-bound workflow does not fit another agent", "tags": ["workflow", "workflow:a", "agent:builder"], "agent": "reviewer", "applies": false },
+    { "name": "an agent-bound workflow does not fit a caller that names no agent", "tags": ["workflow", "workflow:a", "agent:builder"], "applies": false },
+    { "name": "role and agent must both fit", "tags": ["workflow", "workflow:a", "role:subagent", "agent:builder"], "role": "orchestrator", "agent": "builder", "applies": false },
+    { "name": "a service-bound workflow fits an active service", "tags": ["workflow", "workflow:a", "service:hosted"], "services": ["hosted", "api"], "applies": true },
+    { "name": "a service-bound workflow does not fit another service", "tags": ["workflow", "workflow:a", "service:hosted"], "services": ["web"], "applies": false },
+    { "name": "a service-bound workflow does not fit a caller with no service", "tags": ["workflow", "workflow:a", "service:hosted"], "applies": false },
+    { "name": "a folder-bound workflow fits an active folder", "tags": ["workflow", "workflow:a", "folder:hosted/src"], "folders": ["hosted", "hosted/src"], "applies": true },
+    { "name": "a folder-bound workflow does not fit a parent folder alone", "tags": ["workflow", "workflow:a", "folder:hosted/src"], "folders": ["hosted"], "applies": false },
+    { "name": "an action-bound workflow fits its action", "tags": ["workflow", "workflow:a", "action:deploy"], "actions": ["deploy"], "applies": true },
+    { "name": "an action-bound workflow does not fit another action", "tags": ["workflow", "workflow:a", "action:deploy"], "actions": ["build"], "applies": false },
+    { "name": "any of a family's tags is enough", "tags": ["workflow", "workflow:a", "service:hosted", "service:web"], "services": ["web"], "applies": true },
+    { "name": "every family the workflow is bound in must fit", "tags": ["workflow", "workflow:a", "service:hosted", "action:deploy"], "services": ["hosted"], "actions": ["build"], "applies": false },
+    { "name": "a family the workflow carries no tag in does not limit it", "tags": ["workflow", "workflow:a", "service:hosted"], "services": ["hosted"], "actions": ["build"], "folders": ["x"], "applies": true },
+    { "name": "role, agent and scope together", "tags": ["workflow", "workflow:a", "role:subagent", "agent:builder", "service:hosted", "action:build"], "role": "subagent", "agent": "builder", "services": ["hosted"], "actions": ["build"], "applies": true },
+    { "name": "a malformed role tag binds nothing", "tags": ["workflow", "workflow:a", "role:boss"], "applies": true },
+    { "name": "a malformed agent tag binds nothing", "tags": ["workflow", "workflow:a", "agent:Not A Slug"], "applies": true }
+  ]
+}

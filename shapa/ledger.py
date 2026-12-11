@@ -965,8 +965,13 @@ def record_correction(prompt: str, *, cwd=None, session: str = "",
         if before:
             body += f"\nAgent before: {before}"
         first = re.split(r"(?<=[.!?])\s+", text.strip(), maxsplit=1)[0]
-        rid, created = db.add_row(conn, "I", first, body, tags=["correction"] + ([] if strong else ["soft"]),
-                                  about=claimed, source="correction" if hook else "correction:manual",
+        from shapa import workflow
+
+        # a correction that writes `workflow:NAME` for a workflow that exists is feedback for it: linked to it, so a pending
+        # version is filed (a record carries one workflow tag at most, and the correction must be filed whatever it names)
+        rid, created = db.add_row(conn, "I", first, body,
+                                  tags=["correction"] + ([] if strong else ["soft"]),
+                                  about=claimed + workflow.named_in(conn, text), source="correction" if hook else "correction:manual",
                                   session=(session or "")[:8], now=now)
     except Exception:
         return None  # a locked or unwritable database never stalls the prompt

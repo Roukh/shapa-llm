@@ -589,6 +589,12 @@ def tool_workflow(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     from shapa import db, workflow
 
     action = str(args.get("action") or ("show" if args.get("name") else "list")).strip()
+
+    def one(key: str) -> str | None:
+        v = args.get(key)
+        v = v[0] if isinstance(v, list) and v else v
+        return str(v) if v not in (None, "", []) else None
+
     if action in ("list", "show"):
         out: list[Any] = []
         taken: set[str] = set()
@@ -598,7 +604,8 @@ def tool_workflow(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
             conn = db.connect(wr.path)
             try:
                 if action == "list":
-                    mine = [s for s in workflow.summaries(conn) if wr.kind == "global" or s["name"] not in taken]
+                    mine = [s for s in workflow.summaries(conn) if (wr.kind == "global" or s["name"] not in taken)
+                            and workflow._listed(s, wr.kind, one("role"), one("agent"), str(args.get("segment") or "") or None)]
                     out += [{**s, "scope": wr.kind} for s in mine]
                     if wr.kind == "global":
                         taken |= {s["name"] for s in mine}
@@ -629,8 +636,15 @@ def tool_workflow(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
         return {"error": f"{root} has no database - run `shapa upgrade {root}`"}
     try:
         try:
+            def many(key: str) -> list[str]:
+                v = args.get(key)
+                return [str(x) for x in v] if isinstance(v, list) else [str(v)] if v not in (None, "") else []
+
             v = workflow.add_version(conn, str(args.get("name") or ""), str(args.get("body") or ""),
-                                     new=action == "add", active=False, source="mcp")
+                                     new=action == "add", active=False, source="mcp",
+                                     segment=workflow.segment_tags(roles=many("role"), agents=many("agent"),
+                                                                   actions=many("action_scope"), services=many("service"),
+                                                                   folders=many("folder")))
         except (db.LedgerError, ValueError, TypeError) as exc:
             return {"error": str(exc)}
         return workflow.as_dict(v)
@@ -651,9 +665,10 @@ def tool_scope(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
         page = int(args.get("page") or 1)
     except (TypeError, ValueError):
         return {"error": "page is a number, 1 upward"}
-    scopes = scope.Scopes(many("action"), many("service"), many("folder"), args.get("unscoped") is True, many("type"))
+    scopes = scope.Scopes(many("action"), many("service"), many("folder"), args.get("unscoped") is True, many("type"),
+                          str(args.get("role") or "") or None, str(args.get("agent") or "") or None)
     if not scope.valid(scopes):
-        return {"error": f"name at least one scope: action (one of {', '.join(scope.db.ACTIONS)}), service, folder or type, or unscoped: true"}
+        return {"error": f"name at least one scope: action (one of {', '.join(scope.db.ACTIONS)}), service, folder or type, a role or an agent, or unscoped: true"}
     return scope.load(config.wiki_roots(args.get("root") or cwd), scopes, page)
 
 
@@ -1175,7 +1190,9 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Workflows: checklists agents follow, stored as versioned records, global or per repo. action `list` "
             "(default) and `show` {name, version?} read them; `add` {name, body} and `update` {name, body} "
-            "write a PENDING version (they need `scope`; the body is a markdown checklist, `- [ ] step`). "
+            "write a PENDING version (they need `scope`; the body is a markdown checklist, `- [ ] step`) for a segment: "
+            "`role` (orchestrator, subagent), `agent`, `action_scope`, `service`, `folder`; `list` filters by `role`, `agent` "
+            "and `segment` (global, repo, service:NAME, folder:PATH). "
             "Nothing here activates a version: the operator does, with `shapa workflow activate`."
         ),
         "inputSchema": {
@@ -1184,6 +1201,12 @@ TOOLS: list[dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["list", "show", "add", "update"]},
                 "scope": {"type": "string", "enum": ["global", "repo"]},
                 "name": {"type": "string"}, "body": {"type": "string"}, "version": {"type": "integer"},
+                "role": {"type": ["string", "array"], "items": {"type": "string", "enum": ["orchestrator", "subagent"]}},
+                "agent": {"type": ["string", "array"], "items": {"type": "string"}},
+                "action_scope": {"type": ["string", "array"], "items": {"type": "string"}},
+                "service": {"type": ["string", "array"], "items": {"type": "string"}},
+                "folder": {"type": ["string", "array"], "items": {"type": "string"}},
+                "segment": {"type": "string"},
                 "root": {"type": "string"},
             },
         },
@@ -1208,6 +1231,7 @@ TOOLS: list[dict[str, Any]] = [
                 "folder": {"type": ["string", "array"], "items": {"type": "string"}},
                 "type": {"type": ["string", "array"], "items": {"type": "string"}},
                 "unscoped": {"type": "boolean"},
+                "role": {"type": "string", "enum": ["orchestrator", "subagent"]}, "agent": {"type": "string"},
                 "page": {"type": "integer"}, "root": {"type": "string"},
             },
         },

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import sys
 
-EVENTS = ("subagent-start", "subagent-stop", "stop", "subagent-load", "subagent-end", "orchestrator-load")
+EVENTS = ("subagent-start", "subagent-stop", "stop", "subagent-notice", "subagent-load", "subagent-end", "orchestrator-load")
 #: The segment starts (``gates/subagentload.py``): context a subagent or the orchestrator is given, not a gate; each takes ``--part K``.
 LOAD_EVENTS = ("subagent-load", "subagent-end", "orchestrator-load")
 PARTED = ("subagent-load", "orchestrator-load")
@@ -30,10 +30,16 @@ def gate_values(cwd) -> dict:
 
 
 def respond(event: str, payload: dict, part: int = 1) -> dict:
+    from shapa import hookpayload
     if event in LOAD_EVENTS:
         from shapa.gates import subagentload
 
         return subagentload.respond(event, payload, part)
+    if event == "subagent-notice":  # PostToolUse of the Agent tool: the parent is told what a finished subagent left for it
+        from shapa.gates import subagent
+        return subagent.on_notice(payload)
+    if event == "stop" and hookpayload.is_subagent(payload):
+        return {}  # the turn's gates are the parent's: whatever is said here is read by the subagent and replaces its report
     cwd = payload.get("cwd")
     values = gate_values(cwd if isinstance(cwd, str) and cwd else None)
     if event in ("subagent-start", "subagent-stop"):
