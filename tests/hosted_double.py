@@ -76,6 +76,7 @@ class HostedDouble:
         self.events = []       # the audit log: dicts as the Worker lists them
         self.reverify_bodies = []  # the places the re-verification requests named ("" when none)
         self.codes_seen = []   # the one-time codes the step-up routes were sent
+        self.profile_bodies = []   # the profile bodies the profile route was sent
 
     # -- transport ---------------------------------------------------------------------
     def transport(self, method, url, headers, body, timeout):
@@ -139,7 +140,7 @@ class HostedDouble:
     def admin(self, method, path, body, headers=None):
         headers = headers or {}
         if (path == "/admin/devices" and method == "POST") or path == "/admin/revoke-all" \
-                or re.fullmatch(r"/admin/devices/[^/]+/reverify", path):
+                or re.fullmatch(r"/admin/devices/[^/]+/(reverify|profile)", path):
             refused = self.step_up(headers)
             if refused:
                 return refused
@@ -174,6 +175,24 @@ class HostedDouble:
             d["verified"] = True
             d["pending_place"] = ""
             return 200, {"device": {"id": d["id"], "verify_expires": "2099-01-15T00:00:00Z"}}
+        m = re.fullmatch(r"/admin/devices/([^/]+)/profile", path)
+        if m and method == "PUT":
+            from shapa import profiles
+
+            d = self.devices.get(m.group(1))
+            if d is None:
+                return 404, self.err("not_found", "no such device")
+            spec = json.loads(body)["profile"]
+            self.profile_bodies.append(dict(spec) if spec else spec)
+            if spec is None:
+                d["profile"] = None
+            else:
+                try:
+                    name = spec.pop("name")
+                    d["profile"] = profiles.resolve(name, spec)
+                except profiles.ProfileError as e:
+                    return 400, self.err("invalid", str(e))
+            return 200, {"device": {k: v for k, v in d.items() if k != "token"}}
         m = re.fullmatch(r"/admin/clients/(.+)", path)
         if m and method == "DELETE":
             return 200, {"revoked": [i for i, d in self.devices.items() if d.get("client_id") == m.group(1)]}
@@ -184,7 +203,7 @@ class HostedDouble:
             did = f"d{len(self.devices) + 1}"
             token = f"shp_{did}_" + "s3cr3t" * 6
             self.devices[did] = {"id": did, "name": req["name"], "scopes": req["scopes"],
-                                 "wikis": req.get("wikis"), "reach": req.get("reach", "full"),
+                                 "wikis": req.get("wikis"), "reach": req.get("reach", "full"), "profile": req.get("profile"),
                                  "token": token, "revoked": False}
             return 200, {"id": did, "token": token, "reach": self.devices[did]["reach"]}
         if path == "/admin/devices" and method == "GET":

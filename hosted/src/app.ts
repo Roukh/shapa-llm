@@ -11,7 +11,7 @@ import { getKit } from "./kit.js";
 import { ApiError, unwrap } from "./errors.js";
 import { currentMeta } from "./meta.js";
 import { dropGrants, resolveBearer } from "./oauth.js";
-import { DeviceOut, ErrorBody, EventOut, LIMITS, SCOPES, WIKI_KEY_RE } from "./records.js";
+import { DeviceOut, ErrorBody, EventOut, LIMITS, ProfileSpec, SCOPES, WIKI_KEY_RE } from "./records.js";
 import { TOTP_HEADER, otpauthUri } from "./totp.js";
 
 function tooBig(c: { json: (b: unknown, s: 413) => Response }): Response {
@@ -44,7 +44,10 @@ const DeviceCreate = z.object({
   scopes: z.array(z.enum(SCOPES)).min(1).max(3),
   wikis: z.array(z.string().regex(WIKI_KEY_RE)).max(100).nullable().default(null),
   reach: z.enum(["full", "baseline"]).default("full").describe("full: everything the device's scopes allow. baseline: an explicit limit to the stage-0 baseline, for an agent that should read little: it reads stage 0 and writes rules (stage 0 included), notes, tasks, ideas, decisions and files, edits issues and skills, deletes with a survivor."),
+  profile: ProfileSpec.optional().describe("An optional narrowing of the device (a built-in profile). None by default: a device has the reach its credential gives it."),
 }).openapi("DeviceCreate");
+
+const ProfilePut = z.object({ profile: ProfileSpec.nullable() }).strict().openapi("DeviceProfile");
 
 /** The place the owner confirmed, as the device list shows it (`country|network`): a device that waits for a new place to be
  *  approved is verified again only when the request names exactly that place. */
@@ -90,8 +93,25 @@ function registerAdmin(app: App): void {
       const b = c.req.valid("json");
       await stepUp(c);
       const secret = randomToken();
-      const d = await unwrap(store(c.env).createDevice({ name: b.name, scopes: b.scopes, wikis: b.wikis, source: "token", tokenHash: await sha256Hex(secret), reach: b.reach }, currentMeta()));
+      const d = await unwrap(store(c.env).createDevice({ name: b.name, scopes: b.scopes, wikis: b.wikis, source: "token", tokenHash: await sha256Hex(secret), reach: b.reach, ...(b.profile ? { profile: b.profile } : {}) }, currentMeta()));
       return c.json({ id: d.id, token: `shp_${d.id}_${secret}`, name: d.name, scopes: d.scopes, wikis: d.wikis, reach: d.reach }, 201);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "put", path: "/admin/devices/{id}/profile", tags, security, summary: "Narrow a device with a profile, or lift it with null (the owner key and a one-time code, header X-Shapa-Totp)",
+      request: {
+        params: z.object({ id: z.string().regex(/^[0-9a-f]{16}$/).openapi({ param: { name: "id", in: "path" } }) }),
+        body: { content: { "application/json": { schema: ProfilePut } }, required: true },
+      },
+      responses: { 200: j(z.object({ device: DeviceOut }), "The device with its profile"), 404: j(ErrorBody, "Unknown device"), 409: j(ErrorBody, "The device is revoked"), ...errs },
+    }),
+    async (c) => {
+      const { id } = c.req.valid("param");
+      const { profile } = c.req.valid("json");
+      await stepUp(c);
+      return c.json({ device: await unwrap(store(c.env).setProfile(id, profile, currentMeta())) }, 200);
     },
   );
 

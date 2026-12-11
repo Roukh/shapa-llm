@@ -7,7 +7,10 @@
     shapa remote status [--check] [--json]   (--check exits 0 logged in, 1 logged out or unreachable, 2 token not readable here)
     shapa remote devices [--revoke ID | --revoke-all | --reverify ID | --delete-client ID]
     shapa remote devices --mint NAME --env-file PATH --env-var VAR [--reach baseline|full]
-                         [--wikis KEYS] [--scopes read,write]
+                         [--wikis KEYS] [--scopes read,write] [--profile NAME [PROFILE FLAGS]]
+    shapa remote devices --profile NAME|none --device ID [--tools-allow T,T] [--tools-deny T,T]
+                         [--kinds K,K] [--profile-wikis W,W] [--writes-per-hour N]
+    shapa remote devices --profiles        (the built-in profiles, from this install: no server call)
     shapa remote reverify                  (this machine's device: owner key + a one-time code)
     shapa remote totp enroll | confirm | status
     shapa remote events [--limit N] [--device ID] [--json]
@@ -41,7 +44,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-from shapa import db, remotesync, sync, syncstate
+from shapa import db, profiles, remotesync, sync, syncstate
 from shapa.remotehttp import Client, RemoteError, check_url, clean_text
 
 OWNER_KEY_ENV = "SHAPA_OWNER_KEY"
@@ -345,6 +348,77 @@ def _write_env_file(path: Path, var: str, token: str) -> None:
     syncstate.atomic_write(path, _set_env_line(existing, var, token), 0o600)
 
 
+_PROFILE_FLAGS = (("tools_allow", "tools_allow"), ("tools_deny", "tools_deny"), ("kinds", "kinds"),
+                  ("profile_wikis", "wikis"), ("writes_per_hour", "writes_per_hour"))
+
+
+def _names(text: str) -> list[str]:
+    return [t for t in re.split(r"[,\s]+", text) if t]
+
+
+def _profile_spec(args) -> dict | None:
+    """The profile the operator asked for as the Worker takes it (``{name, ...overrides}``), checked here first with the same
+    rules the Worker applies again; ``None`` when no profile flag was given. A profile only narrows a device: a device that
+    is given none keeps the reach its credential has."""
+    overrides: dict = {}
+    for attr, field in _PROFILE_FLAGS:
+        value = getattr(args, attr, None)
+        if value is None:
+            continue
+        if field == "writes_per_hour":
+            overrides[field] = None if str(value) == "none" else value
+        elif field in ("tools_allow", "kinds", "wikis") and value == "all":
+            overrides[field] = None
+        else:
+            overrides[field] = _names(value)
+    if args.profile is None:
+        if overrides:
+            raise UsageError("--tools-allow, --tools-deny, --kinds, --profile-wikis and --writes-per-hour go with --profile NAME")
+        return None
+    if args.profile == "none":
+        if overrides:
+            raise UsageError("--profile none lifts the profile: it takes no other profile flag")
+        return {"name": "none"}
+    try:
+        profiles.resolve(args.profile, overrides)
+    except profiles.ProfileError as e:
+        raise UsageError(str(e)) from None
+    return {"name": args.profile, **overrides}
+
+
+def _describe_profile(p: dict) -> str:
+    def lst(v):
+        return "all" if v is None else (",".join(str(x) for x in v) or "none")
+    cap = "unlimited" if p.get("writes_per_hour") is None else str(p["writes_per_hour"])
+    return (f"profile {clean_text(p.get('name', '?'), 32)}: tools {lst(p.get('tools_allow'))}"
+            f" minus {lst(p.get('tools_deny')) if p.get('tools_deny') else 'none'}, kinds {lst(p.get('kinds'))},"
+            f" wikis {lst(p.get('wikis'))}, writes/hour {cap}")
+
+
+def cmd_profile(args, admin: Client, spec: dict) -> int:
+    """Narrow one device with a profile, or lift it (owner key and a one-time code, like every change of a device's access)."""
+    if not args.device or not _ID_RE.match(args.device):
+        raise UsageError("--profile needs --device ID (the id `shapa remote devices` lists)")
+    body = {"profile": None if spec["name"] == "none" else spec}
+    out = admin.request("PUT", f"/admin/devices/{args.device}/profile", body, timeout=15, headers=_step_up())
+    device = out.get("device") if isinstance(out.get("device"), dict) else {}
+    p = device.get("profile")
+    if isinstance(p, dict):
+        print(f"{clean_text(args.device, 64)}  {_describe_profile(p)}")
+    else:
+        print(f"{clean_text(args.device, 64)}  no profile: the device has the reach its credential gives it")
+    return 0
+
+
+def cmd_profiles() -> int:
+    print("built-in profiles (a profile only narrows a device; none is set unless you set it):")
+    for name in sorted(profiles.PRESETS):
+        print(f"  {_describe_profile({'name': name, **profiles.PRESETS[name]})}")
+    print(f"tools: {', '.join(profiles.TOOLS)}")
+    print(f"kinds: {', '.join(profiles.KINDS)}")
+    return 0
+
+
 def cmd_mint(args, admin: Client) -> int:
     """Mint a device token and put it in an env file; the token is printed nowhere."""
     name, var = args.mint, args.env_var
@@ -363,6 +437,11 @@ def cmd_mint(args, admin: Client) -> int:
             raise UsageError("--wikis is a comma list of wiki keys, or `all`")
     path = _check_env_file(Path(args.env_file))  # before the server is asked: no token without a place for it
     body = {"name": name, "scopes": scopes, "reach": args.reach, "wikis": wikis}
+    spec = _profile_spec(args)
+    if spec is not None:
+        if spec["name"] == "none":
+            raise UsageError("--profile none lifts a profile: a minted device has none to lift")
+        body["profile"] = spec
     minted = admin.request("POST", "/admin/devices", body, timeout=15, headers=_step_up())
     token, device_id = minted.get("token"), minted.get("id")
     if not (isinstance(token, str) and _TOKEN_RE.match(token) and isinstance(device_id, str)
@@ -382,6 +461,8 @@ def cmd_mint(args, admin: Client) -> int:
 
 
 def cmd_devices(args) -> int:
+    if args.profiles:
+        return cmd_profiles()
     creds = syncstate.load_credentials()
     url = check_url(args.url) if args.url else (creds.url if creds else None)
     if url is None:
@@ -391,6 +472,11 @@ def cmd_devices(args) -> int:
     admin = Client(url, _owner_key(), transport=TRANSPORT)
     if args.mint is not None:
         return cmd_mint(args, admin)
+    spec = _profile_spec(args)
+    if spec is not None:
+        return cmd_profile(args, admin, spec)
+    if args.device:
+        raise UsageError("--device goes with --profile")
     if args.revoke:
         if not _ID_RE.match(args.revoke):
             raise UsageError("not a device id")
@@ -421,8 +507,10 @@ def cmd_devices(args) -> int:
             reach = f" {clean_text(d['reach'], 10)}" if d.get("reach") in REACHES else ""
             until = f" verified until {clean_text(d['verify_expires'], 25)}" if d.get("verify_expires") else \
                 ("" if d.get("revoked") else " NOT VERIFIED")
+            prof = d.get("profile")
+            narrowed = f" profile {clean_text(prof['name'], 32)}" if isinstance(prof, dict) and isinstance(prof.get("name"), str) else ""
             print(f"{clean_text(d.get('id', '?'), 64)}  {clean_text(d.get('name', ''), 60)}  "
-                  f"{scopes}{reach}{state}{until}")
+                  f"{scopes}{reach}{narrowed}{state}{until}")
     return 0
 
 
@@ -606,6 +694,22 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --mint: the file that gets VAR=<token> (mode 0600; not a symlink, "
                          "not tracked by git; other lines are kept)")
     dv.add_argument("--env-var", default=None, metavar="VAR", help="with --mint: the variable name")
+    dv.add_argument("--profile", default=None, metavar="NAME",
+                    help="narrow a device with a built-in profile (--profiles lists them), or `none` to lift it; "
+                         "with --device ID, or with --mint. Needs a one-time code. A device has none unless you set it")
+    dv.add_argument("--device", default=None, metavar="ID", help="with --profile: the device")
+    dv.add_argument("--profiles", action="store_true", help="list the built-in profiles (no server call)")
+    dv.add_argument("--tools-allow", dest="tools_allow", default=None, metavar="T,T",
+                    help="with --profile: replace its allowed tools (`all` for every tool)")
+    dv.add_argument("--tools-deny", dest="tools_deny", default=None, metavar="T,T",
+                    help="with --profile: replace its denied tools")
+    dv.add_argument("--kinds", default=None, metavar="K,K",
+                    help="with --profile: replace the record kinds it may write (`all` for every kind)")
+    dv.add_argument("--profile-wikis", dest="profile_wikis", default=None, metavar="W,W",
+                    help="with --profile: the wikis it may use, inside the device's own (`all`: no further limit)")
+    dv.add_argument("--writes-per-hour", dest="writes_per_hour", default=None, metavar="N",
+                    type=lambda v: v if v == "none" else int(v),
+                    help="with --profile: writes an hour (0 none, `none` unlimited)")
     sub.add_parser("reverify", help="verify this machine's device again (owner key and a one-time code)")
     tp = sub.add_parser("totp", help="the second factor: enroll, confirm, status (needs the owner key)")
     tp.add_argument("action", choices=("enroll", "confirm", "status"))

@@ -655,7 +655,20 @@ export const DeviceOut = z.object({
   client_id: z.string().describe("The OAuth client a grant came from (empty for a token)."),
   lapsed: z.boolean().describe("A request from a new place withdrew the trust: refused until the owner verifies the device again."),
   pending_place: z.string().describe("That new place as `country|network` (empty when none waits): the next verification must name it to accept it."),
+  profile: z.object({
+    name: z.string(), tools_allow: z.array(z.string()).nullable(), tools_deny: z.array(z.string()), kinds: z.array(z.string()).nullable(),
+    wikis: z.array(z.string()).nullable(), writes_per_hour: z.number().int().nullable(),
+  }).nullable().describe("The owner's narrowing of this device (null: none, the default)."),
 }).openapi("Device");
+/** What the owner sends to narrow a device: the name of a built-in profile and the fields that replace its own (`shapa remote devices --profile`). */
+export const ProfileSpec = z.object({
+  name: z.string().min(1).max(32),
+  tools_allow: z.array(z.string().max(40)).max(64).nullable().optional(),
+  tools_deny: z.array(z.string().max(40)).max(64).optional(),
+  kinds: z.array(z.string().max(40)).max(16).nullable().optional(),
+  wikis: z.array(z.string().max(64)).max(100).nullable().optional(),
+  writes_per_hour: z.number().int().nullable().optional(),
+}).strict().openapi("ProfileSpec");
 export const EventOut = z.object({
   id: z.number().int(), ts: z.string(), device: z.string(), event: z.string(), ip: z.string(), country: z.string(), asn: z.string(), ua: z.string(), detail: z.string(),
 }).openapi("DeviceEvent");

@@ -37,7 +37,7 @@ export async function freshTotp(steps = 0): Promise<string> {
 }
 
 /** Admin calls that grant or widen access need a one-time code as well as the owner key. */
-const STEP_UP = [/^POST \/admin\/devices$/, /^POST \/admin\/devices\/[0-9a-f]{16}\/reverify$/, /^POST \/admin\/revoke-all$/];
+const STEP_UP = [/^POST \/admin\/devices$/, /^PUT \/admin\/devices\/[0-9a-f]{16}\/profile$/,/^POST \/admin\/devices\/[0-9a-f]{16}\/reverify$/, /^POST \/admin\/revoke-all$/];
 
 /** Call the real Worker (and its Durable Object) like a client would. */
 export function call(path: string, init: RequestInit = {}): Promise<Response> {

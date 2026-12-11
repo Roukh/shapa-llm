@@ -26,6 +26,7 @@ import * as projectApi from "./projectapi.js";
 import * as tagApi from "./tagapi.js";
 import * as tasks from "./tasks.js";
 import { denyBaseline } from "./reach.js";
+import { type Profile, TOOL_NAMES, fromSpec, narrowWikis, profileKinds, toolAllowed } from "./profiles.js";
 import { type CreateIn, type Kind, type PatchIn, type RecordWire, type Scope, type SyncResponseOut, nowIso } from "./records.js";
 import { Repo } from "./repo.js";
 import { migrate } from "./schema.js";
@@ -40,6 +41,9 @@ export interface Cred {
   device: string;
   secretHash?: string;
   meta?: ReqMeta;
+  /** The MCP tool this call is (set only by mcp.ts, which is trusted code, never read from a request). A REST route has none and
+   *  is judged under the nearest tool's name (the `op` each store method passes to `act`). */
+  tool?: string;
 }
 
 export const STORE_NAME = "main";
@@ -129,17 +133,39 @@ export class ShapaStore extends DurableObject<Env> {
     return { ok: true, d };
   }
 
+  /** The device's profile, for the MCP server to list only the tools it offers (null: none). A pure read: the call itself is judged again by `act`. */
+  toolPolicy(cred: Cred): Out<Profile | null> {
+    const a = this.authenticate(cred);
+    return a.ok ? { ok: true, value: a.value.profile } : a;
+  }
+
   private authenticate(cred: Cred): Out<Device> {
     const g = this.ctx.storage.transactionSync(() => this.gate(cred));
     return g.ok ? { ok: true, value: g.d } : { ok: false, code: g.code, message: g.message };
   }
 
-  /** One operation as one device, in one transaction, through that device's view of the store. */
-  private act<T>(cred: Cred, fn: (repo: Repo, d: Device) => T): Out<T> {
-    const a = this.authenticate(cred);
-    if (!a.ok) return a;
-    const d = a.value;
-    return this.tx(() => fn(this.root.view(d.reach), d));
+  /** The device as this call may use it, or the refusal. The device's profile (the owner's narrowing, never a default) is
+   *  applied here, once, for every operation: a tool it may not call is refused, its wiki list is cut to the profile's, and the
+   *  kinds it may write are held by the view (`Repo.restrict`). The refusal is data: it must not roll back its own log line. */
+  private admit(d: Device, tool: string): Gate {
+    const p = d.profile;
+    if (!toolAllowed(p, tool)) {
+      return { ok: false, code: "forbidden", message: `this device's profile ${JSON.stringify(p!.name)} does not allow the tool ${JSON.stringify(tool)}` };
+    }
+    return { ok: true, d: p === null ? d : { ...d, wikis: narrowWikis(d.wikis, p) } };
+  }
+
+  /** One operation as one device, in one transaction, through that device's view of the store. `op` is the tool this store
+   *  method is when no MCP tool named it: what a profile's tool lists are matched against. */
+  private act<T>(cred: Cred, op: string, fn: (repo: Repo, d: Device) => T): Out<T> {
+    const tool = cred.tool !== undefined && TOOL_NAMES.includes(cred.tool) ? cred.tool : op;
+    const g = this.ctx.storage.transactionSync(() => {
+      const a = this.gate(cred);
+      return a.ok ? this.admit(a.d, tool) : a;
+    });
+    if (!g.ok) return { ok: false, code: g.code, message: g.message, ...(g.headers ? { headers: g.headers } : {}) };
+    const d = g.d;
+    return this.tx(() => fn(this.root.view(d.reach).restrict(profileKinds(d.profile), d.profile?.name ?? ""), d));
   }
 
   // --- identity and devices -----------------------------------------------------------------
@@ -156,16 +182,33 @@ export class ShapaStore extends DurableObject<Env> {
 
   /** A new device, through the admin API (a token) or the consent page (an OAuth grant): the caller has already passed the
    *  owner key and a one-time code. */
-  createDevice(a: { name: string; scopes: Scope[]; wikis: string[] | null; source: "token" | "oauth"; tokenHash: string; reach?: Reach; clientId?: string }, meta: ReqMeta = NO_META): Out<Device> {
+  createDevice(a: { name: string; scopes: Scope[]; wikis: string[] | null; source: "token" | "oauth"; tokenHash: string; reach?: Reach; clientId?: string; profile?: unknown }, meta: ReqMeta = NO_META): Out<Device> {
     return this.tx(() => {
+      const profile = a.profile === undefined || a.profile === null ? null : fromSpec(a.profile);
+      if (typeof profile === "string") fail("invalid", profile);
       if (!validDeviceName(a.name)) fail("invalid", "name must be 1-64 characters, no control characters, no surrounding spaces");
       if (!validScopes(a.scopes)) fail("invalid", "scopes must be a non-empty list of read, write, delete");
       if (!scopesCoherent(a.scopes)) fail("invalid", "write needs read, and delete needs read and write");
       if (!validWikis(a.wikis)) fail("invalid", "wikis must be null or a list of wiki keys");
       if (a.reach !== undefined && a.reach !== "full" && a.reach !== "baseline") fail("invalid", "reach must be full or baseline");
-      const d = this.devices.create(a);
-      this.events.add(a.source === "oauth" ? "grant" : "mint", d.id, meta, `${d.name} reach ${d.reach} scopes ${d.scopes.join(",")}${a.clientId ? ` client ${a.clientId.slice(0, 40)}` : ""}`);
+      const d = this.devices.create({ ...a, profile });
+      this.events.add(a.source === "oauth" ? "grant" : "mint", d.id, meta, `${d.name} reach ${d.reach} scopes ${d.scopes.join(",")}${profile ? ` profile ${profile.name}` : ""}${a.clientId ? ` client ${a.clientId.slice(0, 40)}` : ""}`);
       return d;
+    });
+  }
+
+  /** The owner narrows a device (a built-in profile, with fields of its own laid over it) or, with null, lifts the narrowing
+   *  (owner key and a one-time code were checked by the route). Takes effect on the device's next call: every call re-reads the row. */
+  setProfile(id: string, spec: unknown, meta: ReqMeta = NO_META): Out<DeviceListing> {
+    return this.tx(() => {
+      const d = this.devices.get(id);
+      if (!d) fail("not_found", `no device ${id}`);
+      if (d.revoked) fail("conflict", `device ${id} is revoked`);
+      const p = spec === null ? null : fromSpec(spec);
+      if (typeof p === "string") fail("invalid", p);
+      this.devices.setProfile(id, p);
+      this.events.add("profile", id, meta, `${d.name}: ${p === null ? "profile cleared" : `profile ${p.name} (${p.tools_allow === null ? "all tools" : `${p.tools_allow.length} tools`}, deny ${p.tools_deny.length}, kinds ${p.kinds === null ? "all" : p.kinds.length}, wikis ${p.wikis === null ? "all" : p.wikis.length}, writes/h ${p.writes_per_hour ?? "unlimited"})`}`);
+      return this.listing(this.devices.get(id)!);
     });
   }
 
@@ -467,17 +510,17 @@ export class ShapaStore extends DurableObject<Env> {
   // --- wikis ----------------------------------------------------------------------------------
 
   wikis(cred: Cred): Out<WikiInfo[]> {
-    return this.act(cred, (repo, d) => listWikis(repo, d));
+    return this.act(cred, "wikis", (repo, d) => listWikis(repo, d));
   }
 
   putWiki(cred: Cred, key: string, body: { name: string; kind: "global" | "repo"; origin: string }): Out<{ wiki: WikiInfo; created: boolean }> {
-    return this.act(cred, (repo, d) => putWiki(repo, d, key, body));
+    return this.act(cred, "wiki_put", (repo, d) => putWiki(repo, d, key, body));
   }
 
   // --- read -----------------------------------------------------------------------------------
 
   instructions(cred: Cred, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string }): Out<{ text: string }> {
-    return this.act(cred, (repo, d) => {
+    return this.act(cred, "session_start", (repo, d) => {
       const out = composeInstructions(repo, d, opts);
       // Each reload is logged for the owner (`shapa remote events`): which device, why, and every rule it loaded with its revision.
       // A device that reloads in a loop logs the first RELOAD_LOG_PER_MINUTE lines of each minute, so it cannot fill the log.
@@ -492,84 +535,84 @@ export class ShapaStore extends DurableObject<Env> {
 
   /** The northstar, the fires with their tree, and the candidates for the next free slot. */
   focus(cred: Cred, wiki: string): Out<focus.FocusView> {
-    return this.act(cred, (repo, d) => focus.getFocus(repo, d, wiki));
+    return this.act(cred, "focus", (repo, d) => focus.getFocus(repo, d, wiki));
   }
 
   setFocus(cred: Cred, wiki: string, body: Parameters<typeof focus.setFocus>[3]): Out<focus.FocusView> {
-    return this.act(cred, (repo, d) => {
+    return this.act(cred, "focus_set", (repo, d) => {
       denyBaseline(d, "this device does not set the focus");
       return focus.setFocus(repo, d, wiki, body);
     });
   }
 
   promoteFocus(cred: Cred, wiki: string, body: Parameters<typeof focus.promote>[3]): Out<focus.FocusView> {
-    return this.act(cred, (repo, d) => {
+    return this.act(cred, "focus_set", (repo, d) => {
       denyBaseline(d, "this device does not set the focus");
       return focus.promote(repo, d, wiki, body);
     });
   }
 
   skills(cred: Cred, wiki: string): Out<skills.SkillSummary[]> {
-    return this.act(cred, (repo, d) => skills.listSkills(repo, d, wiki));
+    return this.act(cred, "skills", (repo, d) => skills.listSkills(repo, d, wiki));
   }
 
   /** The skills of a wiki as one page of a size-bounded listing (the MCP `skills` tool). */
   skillsPage(cred: Cred, wiki: string, page: number): Out<skills.SkillPage> {
-    return this.act(cred, (repo, d) => skills.listPage(skills.listSkills(repo, d, wiki), page));
+    return this.act(cred, "skills", (repo, d) => skills.listPage(skills.listSkills(repo, d, wiki), page));
   }
 
   skill(cred: Cred, wiki: string, name: string, version?: number): Out<skills.SkillVersion> {
-    return this.act(cred, (repo, d) => skills.getSkill(repo, d, wiki, name, version));
+    return this.act(cred, "skill", (repo, d) => skills.getSkill(repo, d, wiki, name, version));
   }
 
   /** The records tagged for an action, service or folder, in full, one page at a time. Every device, through its own view. */
   scopeLoad(cred: Cred, wiki: string | undefined, scopes: scopeload.Scopes, page = 1): Out<scopeload.ScopeLoad> {
-    return this.act(cred, (repo, d) => scopeload.loadScope(repo, d, wiki, scopes, page));
+    return this.act(cred, "scope_load", (repo, d) => scopeload.loadScope(repo, d, wiki, scopes, page));
   }
 
   workflows(cred: Cred, wiki: string): Out<workflows.WorkflowSummary[]> {
-    return this.act(cred, (repo, d) => workflows.listWorkflows(repo, d, wiki));
+    return this.act(cred, "workflows", (repo, d) => workflows.listWorkflows(repo, d, wiki));
   }
 
   workflow(cred: Cred, wiki: string, name: string, version?: number): Out<workflows.WorkflowVersion> {
-    return this.act(cred, (repo, d) => workflows.getWorkflow(repo, d, wiki, name, version));
+    return this.act(cred, "workflow", (repo, d) => workflows.getWorkflow(repo, d, wiki, name, version));
   }
 
   /** A NEW workflow as a pending version 1; never an agent device, never active (the operator activates it). */
   createWorkflow(cred: Cred, wiki: string, body: { name: unknown; body: unknown }): Out<workflows.WorkflowVersion> {
-    return this.act(cred, (repo, d) => workflows.createWorkflow(repo, d, wiki, body));
+    return this.act(cred, "workflow_create", (repo, d) => workflows.createWorkflow(repo, d, wiki, body));
   }
 
   /** At most six active skills that fit a task text (BM25 over name and description). Every device. */
   skillMatch(cred: Cred, text: string, wiki?: string): Out<SkillMatch[]> {
-    return this.act(cred, (repo, d) => skills.matchTask(repo, d, text, wiki));
+    return this.act(cred, "skill_match", (repo, d) => skills.matchTask(repo, d, text, wiki));
   }
 
   /** The bundle of one serial (S plus digits): its agent task, repo, rules, skills, and the northstar and fires for the
    *  session only. Read-only: the focus record is never touched. Every device; a baseline one reads what its view shows. */
   serial(cred: Cred, serial: string): Out<{ text: string; resolved: boolean }> {
-    return this.act(cred, (repo, d) => serialBundle(repo, d, serial));
+    return this.act(cred, "serial", (repo, d) => serialBundle(repo, d, serial));
   }
 
   search(cred: Cred, q: { query: string; k: number; wiki?: string; types?: string[]; tags?: string[] }): Out<ReturnType<typeof search>> {
-    return this.act(cred, (repo, d) => search(repo, d, q));
+    return this.act(cred, "search", (repo, d) => search(repo, d, q));
   }
 
   get(cred: Cred, ref: string, wiki?: string): Out<ReturnType<typeof getAcross>> {
-    return this.act(cred, (repo, d) => getAcross(repo, d, ref, wiki));
+    return this.act(cred, "get", (repo, d) => getAcross(repo, d, ref, wiki));
   }
 
   list(cred: Cred, wiki: string, f: { kind?: Kind; status?: string; tag?: string; after: number; limit: number }): Out<{ records: RecordWire[]; next: number | null }> {
-    return this.act(cred, (repo, d) => ledger.listRecords(repo, d, wiki, f));
+    return this.act(cred, "list", (repo, d) => ledger.listRecords(repo, d, wiki, f));
   }
 
   record(cred: Cred, wiki: string, ref: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.getRecord(repo, d, wiki, ref));
+    return this.act(cred, "record", (repo, d) => ledger.getRecord(repo, d, wiki, ref));
   }
 
   /** Live features with their jobs and tasks, for one wiki or every wiki the device may use. */
   ledger(cred: Cred, wiki?: string): Out<{ wiki: string; features: ledger.LedgerNode[] }[]> {
-    return this.act(cred, (repo, d) => {
+    return this.act(cred, "ledger_list", (repo, d) => {
       if (!d.scopes.includes("read")) fail("forbidden", "this device lacks the read scope");
       if (wiki !== undefined) {
         needWiki(d, wiki);
@@ -585,66 +628,66 @@ export class ShapaStore extends DurableObject<Env> {
   // --- tags, relations, tasks, projects ---------------------------------------------------------
 
   tags(cred: Cred, q: { wiki?: string; system?: boolean; prefix?: string; limit?: number }): Out<ReturnType<typeof tagApi.getTags>> {
-    return this.act(cred, (repo, d) => tagApi.getTags(repo, d, q));
+    return this.act(cred, "tags", (repo, d) => tagApi.getTags(repo, d, q));
   }
 
   related(cred: Cred, wiki: string, ref: string, limit?: number): Out<ReturnType<typeof tagApi.related>> {
-    return this.act(cred, (repo, d) => tagApi.related(repo, d, wiki, ref, limit));
+    return this.act(cred, "related", (repo, d) => tagApi.related(repo, d, wiki, ref, limit));
   }
 
   tasks(cred: Cred, q: tasks.TaskQueryIn): Out<ReturnType<typeof tasks.listTasks>> {
-    return this.act(cred, (repo, d) => tasks.listTasks(repo, d, q));
+    return this.act(cred, "tasks", (repo, d) => tasks.listTasks(repo, d, q));
   }
 
   projects(cred: Cred, wiki: string): Out<ReturnType<typeof projectApi.listProjects>> {
-    return this.act(cred, (repo, d) => projectApi.listProjects(repo, d, wiki));
+    return this.act(cred, "projects", (repo, d) => projectApi.listProjects(repo, d, wiki));
   }
 
   project(cred: Cred, key: string, wiki: string): Out<projectApi.ProjectOut> {
-    return this.act(cred, (repo, d) => projectApi.showProject(repo, d, key, wiki));
+    return this.act(cred, "project", (repo, d) => projectApi.showProject(repo, d, key, wiki));
   }
 
   projectNew(cred: Cred, key: string, wiki: string, title?: string): Out<ReturnType<typeof projectApi.newProject>> {
-    return this.act(cred, (repo, d) => projectApi.newProject(repo, d, key, wiki, title));
+    return this.act(cred, "project_new", (repo, d) => projectApi.newProject(repo, d, key, wiki, title));
   }
 
   projectAdd(cred: Cred, key: string, wiki: string, section: string, text: string): Out<ReturnType<typeof projectApi.addItem>> {
-    return this.act(cred, (repo, d) => projectApi.addItem(repo, d, key, wiki, section, text));
+    return this.act(cred, "project_add", (repo, d) => projectApi.addItem(repo, d, key, wiki, section, text));
   }
 
   // --- write ----------------------------------------------------------------------------------
 
   create(cred: Cred, wiki: string, body: CreateIn): Out<ledger.Created> {
-    return this.act(cred, (repo, d) => ledger.createRecord(repo, d, wiki, body));
+    return this.act(cred, "save", (repo, d) => ledger.createRecord(repo, d, wiki, body));
   }
 
   patch(cred: Cred, wiki: string, ref: string, patch: PatchIn): Out<ledger.Patched> {
-    return this.act(cred, (repo, d) => ledger.patchRecord(repo, d, wiki, ref, patch));
+    return this.act(cred, "update", (repo, d) => ledger.patchRecord(repo, d, wiki, ref, patch));
   }
 
   claim(cred: Cred, wiki: string, ref: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.claim(repo, d, wiki, ref));
+    return this.act(cred, "ledger_set", (repo, d) => ledger.claim(repo, d, wiki, ref));
   }
 
   release(cred: Cred, wiki: string, ref: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.release(repo, d, wiki, ref));
+    return this.act(cred, "ledger_set", (repo, d) => ledger.release(repo, d, wiki, ref));
   }
 
   close(cred: Cred, wiki: string, ref: string, reason: string, gitRef?: string): Out<{ record: RecordWire; closed: string[] }> {
-    return this.act(cred, (repo, d) => ledger.close(repo, d, wiki, ref, reason, gitRef));
+    return this.act(cred, "ledger_set", (repo, d) => ledger.close(repo, d, wiki, ref, reason, gitRef));
   }
 
   remove(cred: Cred, wiki: string, ref: string, survivor?: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.deleteRecord(repo, d, wiki, ref, survivor));
+    return this.act(cred, "delete", (repo, d) => ledger.deleteRecord(repo, d, wiki, ref, survivor));
   }
 
   /** The MCP `delete` tool: no delete scope needed. An agent (baseline) device names a survivor and may delete what it can
    *  read; a full device deletes only a record it wrote. */
   removeOwn(cred: Cred, wiki: string, ref: string, survivor?: string): Out<RecordWire> {
-    return this.act(cred, (repo, d) => ledger.deleteOwn(repo, d, wiki, ref, survivor));
+    return this.act(cred, "delete", (repo, d) => ledger.deleteOwn(repo, d, wiki, ref, survivor));
   }
 
   sync(cred: Cred, wiki: string, req: Parameters<typeof sync>[3]): Out<SyncResponseOut> {
-    return this.act(cred, (repo, d) => sync(repo, d, wiki, req));
+    return this.act(cred, "sync", (repo, d) => sync(repo, d, wiki, req));
   }
 }

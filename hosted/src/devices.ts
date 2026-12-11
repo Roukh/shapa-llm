@@ -5,6 +5,7 @@
 import { ApiError } from "./errors.js";
 import { SCOPES, WIKI_KEY_RE, nowIso, type Scope } from "./records.js";
 import { PLACES_MAX } from "./verify.js";
+import { checkProfile, type Profile } from "./profiles.js";
 
 /** What a device may read and write (hosted-reach.md, "Reach"): `full` is every device that passed the owner key and
  *  the second factor, an OAuth grant included; `baseline` is an explicit per-device setting (the consent page's box, or
@@ -29,6 +30,22 @@ export interface Device {
   lapsed: boolean;
   /** That new place (`country|asn`), which the owner's next verification must name to accept it. Empty when none waits. */
   pending_place: string;
+  /** The owner's narrowing of this device (null: none, which is the default: every authenticated device has the reach its credential gives it). */
+  profile: Profile | null;
+}
+
+/** What a stored profile that no longer reads back as a profile means: nothing at all is allowed (a damaged row never widens a device). */
+const BROKEN_PROFILE: Profile = { name: "invalid", tools_allow: [], tools_deny: [], kinds: [], wikis: [], writes_per_hour: 0 };
+
+function profileOf(raw: unknown): Profile | null {
+  const text = String(raw ?? "");
+  if (text === "") return null;
+  try {
+    const p = checkProfile(JSON.parse(text));
+    return typeof p === "string" ? BROKEN_PROFILE : p;
+  } catch {
+    return BROKEN_PROFILE;
+  }
 }
 
 export const FAIL_LIMIT = 5;
@@ -86,6 +103,7 @@ function fromRow(r: Row): Device {
     client_id: r["client_id"] as string,
     lapsed: Number(r["lapsed"]) === 1,
     pending_place: String(r["pending_place"] ?? ""),
+    profile: profileOf(r["profile"]),
   };
 }
 
@@ -95,16 +113,23 @@ export class Devices {
   /** A new device. It is created verified: a device only comes into being through the owner key and a second factor, at
    *  the consent page or at the admin mint. Its known places start empty and are learned from its first use (the place
    *  the owner consented from is not where a chat provider's servers call from). */
-  create(d: { name: string; scopes: Scope[]; wikis: string[] | null; source: "token" | "oauth"; tokenHash: string; reach?: Reach; clientId?: string }): Device {
+  create(d: { name: string; scopes: Scope[]; wikis: string[] | null; source: "token" | "oauth"; tokenHash: string; reach?: Reach; clientId?: string; profile?: Profile | null }): Device {
     const id = randomHex(8);
     const scopes = SCOPES.filter((s) => d.scopes.includes(s));
     const now = nowIso();
     this.sql.exec(
-      `INSERT INTO devices (id, name, scopes, wikis, token_hash, source, reach, created, verified_at, client_id, places) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO devices (id, name, scopes, wikis, token_hash, source, reach, created, verified_at, client_id, places, profile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, d.name, JSON.stringify(scopes), d.wikis === null ? null : JSON.stringify([...new Set(d.wikis)]), d.tokenHash, d.source,
-      d.reach ?? "full", now, now, d.clientId ?? "", "[]",
+      d.reach ?? "full", now, now, d.clientId ?? "", "[]", d.profile ? JSON.stringify(d.profile) : "",
     );
     return this.get(id)!;
+  }
+
+  /** Set (or with null clear) the owner's narrowing of a device. False for an unknown id. */
+  setProfile(id: string, profile: Profile | null): boolean {
+    if (!this.get(id)) return false;
+    this.sql.exec(`UPDATE devices SET profile = ? WHERE id = ?`, profile ? JSON.stringify(profile) : "", id);
+    return true;
   }
 
   /** Stamp a device as verified now. The place that forced the check (`pending_place`) is accepted: the owner is saying it was them. */

@@ -107,6 +107,8 @@ const COLUMNS: string[] = [
   `ALTER TABLE totp ADD COLUMN locked_until INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE totp ADD COLUMN day_start INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE totp ADD COLUMN day_fails INTEGER NOT NULL DEFAULT 0`,
+  // The owner's narrowing of one device (profiles.ts): the profile as JSON, empty for none.
+  `ALTER TABLE devices ADD COLUMN profile TEXT NOT NULL DEFAULT ''`,
 ];
 /** Meta key: set once the devices stored before verification existed were graded (see `gradeOnce`). */
 export const VERIFY_KEY = "verify_v1";
