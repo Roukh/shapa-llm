@@ -8,6 +8,14 @@ URL, JSON, base64, hex and reversed forms, 8-character runs, split across writes
 or lines). It passes stop signals on to CMD's whole process group, and exits with
 CMD's own exit code (2 on refusal).
 
+It starts only programs on an allowlist (``ENV_RUN_ALLOWED``: dev and test runners such as npm, node,
+pytest, uv, cargo, go, make; the operator extends it, until F39 reads ``[env] run`` from shapa.toml),
+resolved to an absolute path outside the repository and its working directory, and never a wrapper
+or indirection form (``env``, a shell, ``script``, ``setsid``, ``git``, ``cp``, ``cat``, ``dd``,
+``base64``, ...), nor an allowed runner told to launch one (``npm exec -- sh``). A program that runs
+the repo's own scripts (``npm run``, ``make``) runs whatever those scripts say: that is the threat
+model below.
+
 What it does to keep CMD from printing around the filter: CMD runs in its own session with
 no controlling terminal; its stdin is empty (``--stdin`` pumps shapa's own stdin through a
 pipe), its stdout and stderr are pipes the redactor owns, and it inherits no other
@@ -93,7 +101,7 @@ PROCESS_WRAPPERS = {
 XARGS_VALUE_OPTIONS = {"-a", "-d", "-E", "-e", "-I", "-i", "-J", "-L", "-l", "-n", "-P", "-R", "-S", "-s"}
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 PYTHON_FAMILY = {"python", "ipython", "jupyter"}
-PYTHON_CODE_MODULES = {"code", "codeop", "pdb", "timeit", "IPython", "ptpython", "bpython", "idlelib"}
+PYTHON_CODE_MODULES = {"code", "codeop", "pdb", "pydoc", "timeit", "IPython", "ptpython", "bpython", "idlelib"}
 HELP_FLAGS = {"--version", "-V", "-v", "--help", "-h"}
 AWK_NAMES = {"awk", "gawk", "mawk", "nawk", "original-awk", "goawk"}
 STDIN_PATH = re.compile(r"/dev/(?:stdin|fd/\d+)|/proc/(?:self|thread-self|\d+)/fd/\d+")
@@ -101,15 +109,42 @@ STDIN_PATH = re.compile(r"/dev/(?:stdin|fd/\d+)|/proc/(?:self|thread-self|\d+)/f
 # Paths into a process's own memory and descriptors. Any of them reads an environment that holds the
 # secrets (`/proc/self/environ`) or writes past the pipes the redactor owns (`/proc/<pid>/fd/1`).
 PROCESS_PATH = re.compile(
-    r"/proc/[^/]+/(?:environ|mem|fd|fdinfo|task|root|map_files)(?:/|$)"
+    r"/proc/(?:self|thread-self|\d+)(?:/|$)"  # any per-process directory, so `-C /proc/self` and `cwd` too
+    r"|/proc/[^/]+/(?:environ|mem|fd|fdinfo|task|root|map_files)(?:/|$)"
     r"|/dev/(?:fd|stdin|stdout|stderr)(?:/|$)")
 _EMBEDDED_PATH = re.compile(r"/(?:proc|dev)/.*", re.S)
+_MAX_LINK_HOPS = 40
+
+
+def _link_reason(path: str) -> bool:
+    """Whether a symlink on the way to ``path`` (a component or a hop of its chain) leads into a process's
+    own memory or descriptors. ``realpath`` follows `/proc/<pid>/fd/1` on to whatever it holds, so the
+    resolved path looks ordinary: each link's own target is read instead."""
+    parts = Path(path).parts
+    current = Path(parts[0]) if parts else Path("/")
+    for part in parts[1:]:
+        current = current / part
+        hops = 0
+        while hops < _MAX_LINK_HOPS:
+            try:
+                if not current.is_symlink():
+                    break
+                target = os.readlink(current)
+            except (OSError, ValueError):
+                break
+            target = posixpath.normpath(target if os.path.isabs(target) else str(current.parent / target))
+            if PROCESS_PATH.match(target):
+                return True
+            current = Path(target)
+            hops += 1
+    return False
 
 
 def process_path_reason(arg: str, workdir: Path) -> str | None:
     """Why an argument names a process's memory or descriptors, else None: by its text (embedded in an
-    option such as ``--output=/proc/self/environ`` or ``of=...``, ``..`` and ``//`` folded) and by where
-    the path resolves to, so a symlink to one is refused too."""
+    option such as ``--output=/proc/self/environ`` or ``of=...``, ``..`` and ``//`` folded), by each
+    symlink on the way (a link to `/proc/<pid>/fd/1` is refused though it resolves to a plain file), and
+    by where the path resolves to."""
     candidates = {arg}
     for piece in re.split(r"[=:,]", arg):
         candidates.add(piece)
@@ -119,13 +154,75 @@ def process_path_reason(arg: str, workdir: Path) -> str | None:
                 return f"{arg} reaches a process's own memory or descriptors"
         if not candidate:
             continue
+        full = candidate if os.path.isabs(candidate) else str(workdir / candidate)
         try:
-            resolved = os.path.realpath(candidate if os.path.isabs(candidate) else workdir / candidate)
+            resolved = os.path.realpath(full)
         except (OSError, ValueError):
             continue
-        if PROCESS_PATH.match(resolved):
+        if PROCESS_PATH.match(resolved) or _link_reason(os.path.abspath(full)):
             return f"{arg} resolves to a process's own memory or descriptors"
     return None
+
+
+# TODO(F39): read `[env] run = [...]` from the layered shapa.toml policy (operator-owned) instead of this
+# constant. Until then it is the one place the operator extends the list.
+ENV_RUN_ALLOWED = frozenset({
+    "npm", "npx", "pnpm", "yarn", "bun", "bunx", "node", "deno", "next", "vite", "pytest", "uv", "uvx",
+    "cargo", "go", "make", "wrangler", "python",
+})
+#: Programs that launch another program, run a shell string or copy bytes anywhere: never started, and
+#: refused too when an allowed runner is told to launch one (`npm exec -- sh`).
+WRAPPER_PROGRAMS = frozenset({
+    "env", "sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh", "script", "setsid", "nohup",
+    "timeout", "xargs", "git", "busybox", "toybox", "perl", "ruby", "php", "lua", "awk", "gawk", "mawk", "nawk",
+    "jq", "sed", "cp", "mv", "ln", "cat", "od", "xxd", "hexdump", "base32", "base64", "dd", "tee", "find", "sudo",
+    "doas", "nice", "ionice", "stdbuf", "strace", "ltrace", "flock", "chrt", "taskset", "time", "exec", "command",
+    "builtin", "unbuffer", "expect", "socat", "nc", "ncat", "gdb", "vim", "vi", "nvim", "emacs", "sqlite3",
+})
+
+
+def resolve_program(name: str, workdir: Path, path_env: str, root: Path | None = None) -> str | None:
+    """The absolute path of the program ``name`` names, or None when none outside the repository's writable
+    tree (the repo root and the working directory) can be found. A program inside the repo is whatever an
+    agent put there; a PATH entry inside it is skipped for the next one."""
+    guarded = [Path(os.path.realpath(p)) for p in (root or envsecrets.repo_root(workdir), workdir)]
+
+    def outside(path: str) -> bool:
+        return not any(g == Path(os.path.realpath(path)) or g in Path(os.path.realpath(path)).parents
+                       or g in Path(os.path.abspath(path)).parents for g in guarded)
+
+    def usable(path: str) -> bool:
+        return os.path.isfile(path) and os.access(path, os.X_OK) and outside(path)
+
+    if os.path.sep in name:
+        candidate = os.path.abspath(name if os.path.isabs(name) else str(workdir / name))
+        return candidate if usable(candidate) else None
+    for entry in path_env.split(os.pathsep):
+        if not os.path.isabs(entry):
+            continue  # an empty or relative entry is the working directory
+        candidate = os.path.join(entry, name)
+        if usable(candidate):
+            return candidate
+    return None
+
+
+def program_reason(cmd: list[str], workdir: Path, path_env: str) -> tuple[str | None, str | None]:
+    """(the absolute path to start, None) or (None, why CMD is refused)."""
+    name = Path(cmd[0]).name
+    key = _normalize(name)
+    if name in WRAPPER_PROGRAMS or key in WRAPPER_PROGRAMS:
+        return None, f"{name} is a wrapper or indirection form"
+    if key not in ENV_RUN_ALLOWED:
+        return None, f"{name} is not on the allowlist"
+    for arg in cmd[1:]:
+        if not arg.startswith("-") and (Path(arg).name in WRAPPER_PROGRAMS or arg in WRAPPER_PROGRAMS):
+            return None, f"{name} was told to launch {arg}, a wrapper or indirection form"
+    if key == "make" and any(a == "--eval" or a.startswith("--eval=") for a in cmd[1:]):
+        return None, "make --eval runs a makefile line given on the command line"
+    resolved = resolve_program(cmd[0], workdir, path_env)
+    if resolved is None:
+        return None, f"{name} is not found outside the repository and its working directory"
+    return resolved, None
 _MAX_UNWRAP = 12
 
 
@@ -593,6 +690,13 @@ def main(argv: list[str] | None = None) -> int:
     if not workdir.is_dir():
         print(f"shapa env run: --cwd is not a directory: {workdir}", file=sys.stderr)
         return 2
+    resolved, why = program_reason(cmd, workdir, os.environ.get("PATH", os.defpath))
+    if why:
+        print(f"shapa env run: refusing: {why}. It starts only the programs on its allowlist "
+              f"({', '.join(sorted(ENV_RUN_ALLOWED))}), each from outside the repository; the operator extends "
+              "ENV_RUN_ALLOWED in shapa/envrun.py (until the [env] run list of the shapa.toml policy exists).",
+              file=sys.stderr)
+        return 2
     if is_inline_code_form(cmd):
         print(f"shapa env run: refusing an inline-code interpreter form ({cmd[0]}); "
               "write the code to a file and pass that file instead.", file=sys.stderr)
@@ -609,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"shapa env run: refusing a command argument that names a process's memory or "
                   f"descriptors ({reason}).", file=sys.stderr)
             return 2
+    cmd = [resolved, *cmd[1:]]
     isolation = namespace_prefix(workdir=workdir)
     if isolation is None:
         if args.strict:

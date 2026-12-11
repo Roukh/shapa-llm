@@ -201,8 +201,18 @@ def repo(tmp_path):
     return root
 
 
+# A test of `env run` needs programs a default policy does not list (printenv, pwd, ...): they join the
+# allowlist inside the process under test, never through anything an agent could set.
+RUN_WITH_TEST_PROGRAMS = (
+    "import sys; from shapa import envrun; "
+    "envrun.ENV_RUN_ALLOWED = envrun.ENV_RUN_ALLOWED | {'printenv', 'pwd', 'echo', 'sleep', 'true', 'false'}; "
+    "sys.exit(envrun.main(sys.argv[1:]))")
+
+
 def shapa_env(*args, cwd=None, env=None, input=None, timeout=30):
-    return subprocess.run([PYTHON, "-m", "shapa", "env", *args], cwd=cwd, capture_output=True, text=True,
+    argv = ([PYTHON, "-c", RUN_WITH_TEST_PROGRAMS, *args[1:]] if args[:1] == ("run",)
+            else [PYTHON, "-m", "shapa", "env", *args])
+    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
                           env={**os.environ, **(env or {})}, input=input, timeout=timeout, check=False)
 
 
@@ -231,7 +241,11 @@ class TestRun:
     def test_sh_c_printenv_is_refused(self, repo):
         done = shapa_env("run", "--", "sh", "-c", "printenv", cwd=repo)
         assert done.returncode == 2
-        assert "inline-code" in done.stderr and SECRET not in done.stdout + done.stderr
+        assert "wrapper" in done.stderr and SECRET not in done.stdout + done.stderr
+
+    def test_an_inline_interpreter_form_of_an_allowed_runner_is_refused(self, repo):
+        done = shapa_env("run", "--", PYTHON, "-c", "print(1)", cwd=repo)
+        assert done.returncode == 2 and "inline-code" in done.stderr
 
     def test_stderr_is_redacted_too(self, repo):
         script = repo / "e.py"
@@ -245,14 +259,17 @@ class TestRun:
         assert shapa_env("run", "--", PYTHON, str(script), cwd=repo).returncode == 7
 
     def test_missing_command_is_127(self, repo):
-        assert shapa_env("run", "--", "no-such-program-xyz", cwd=repo).returncode == 127
+        done = shapa_env("run", "--", "no-such-program-xyz", cwd=repo)  # not listed, so never looked for
+        assert done.returncode == 2 and "allowlist" in done.stderr
+        done = shapa_env("run", "--", "node-not-installed-here", cwd=repo)
+        assert done.returncode == 2
 
     def test_no_command_is_a_usage_error(self, repo):
         done = shapa_env("run", cwd=repo)
         assert done.returncode == 2 and "usage" in done.stderr
 
     def test_secret_file_argument_is_refused(self, repo):
-        done = shapa_env("run", "--", "cat", ".env", cwd=repo)
+        done = shapa_env("run", "--", PYTHON, ".env", cwd=repo)
         assert done.returncode == 2 and "secret file" in done.stderr
         assert SECRET not in done.stdout
 
@@ -392,7 +409,8 @@ class TestAliases:
             assert callable(getattr(__import__(module, fromlist=[attr]), attr))
 
     def test_envrun_alias_runs_the_old_command_line(self, repo):
-        code = "from shapa.envtool import envrun_alias; envrun_alias()"
+        code = ("from shapa import envrun; envrun.ENV_RUN_ALLOWED = envrun.ENV_RUN_ALLOWED | {'printenv'}; "
+                "from shapa.envtool import envrun_alias; envrun_alias()")
         done = subprocess.run([PYTHON, "-c", code, "--dir", str(repo), "--", "printenv", "FAKE_SECRET_123"],
                               capture_output=True, text=True, cwd=repo, check=False)
         assert done.returncode == 0 and done.stdout.strip() == REDACTED

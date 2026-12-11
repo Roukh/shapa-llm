@@ -18,6 +18,7 @@ import pytest
 
 from shapa import envredact, envrun, envsecrets, toolbrowser, toolpack, toolproxy, toolrea
 from shapa.envredact import REDACTED, Redactor
+from tests.test_env_run import RUN_WITH_TEST_PROGRAMS
 
 SECRET = "sk-fake-abcdefghijklmnopqrstuvwxyz0123456789"
 PYTHON = sys.executable
@@ -25,7 +26,9 @@ ASSETS = Path(toolpack.__file__).resolve().parent / "assets"
 
 
 def shapa(*args, cwd=None, env=None, input=None):
-    return subprocess.run([PYTHON, "-m", "shapa", *args], cwd=cwd, capture_output=True, text=True, input=input,
+    argv = ([PYTHON, "-c", RUN_WITH_TEST_PROGRAMS, *args[2:]] if args[:2] == ("env", "run")
+            else [PYTHON, "-m", "shapa", *args])
+    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, input=input,
                           env={**os.environ, **(env or {})}, timeout=60, check=False)
 
 

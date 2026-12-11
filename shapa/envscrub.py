@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import tempfile
 import time
@@ -58,32 +59,72 @@ def _read_parent(proc_root: Path, pid: int) -> int | None:
         return None
 
 
+#: Programs that give a process a pseudo-terminal it did not have: a process under one of them can pass the
+#: terminal checks whoever started it, so an operator cannot be told from an agent behind them.
+PTY_WRAPPERS = ("script", "expect", "unbuffer", "socat", "faketty", "ptyrun", "pty", "empty", "reptyr", "tmate")
+#: What an operator's terminal sits under: a login, a remote shell, a multiplexer or a terminal emulator.
+INTERACTIVE_ANCESTOR = re.compile(
+    r"sshd|login|getty|mosh|tmux|screen|zellij|term|konsole|alacritty|kitty|wezterm|foot|rxvt|ghostty|tilix|"
+    r"tabby|hyper|iterm|guake|yakuake|sakura|lxterminal|^st$|conhost|wsl|windowsterminal", re.I)
+
+
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def _harness_variable(proc_root: Path, pid: int) -> str | None:
+    try:
+        entries = (proc_root / str(pid) / "environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    names = {entry.split(b"=", 1)[0].decode("utf-8", "replace") for entry in entries if b"=" in entry}
+    return next((name for name in AGENT_ENV_VARS if name in names), None)
+
+
+def _session_leader(proc_root: Path, pid: int) -> int | None:
+    try:
+        stat = (proc_root / str(pid) / "stat").read_text()
+        return int(stat.rsplit(")", 1)[1].split()[3])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def ancestor_agent(proc_root: Path = Path("/proc"), pid: int | None = None) -> str | None:
-    """The name of an agent harness among this process's ancestors (by program name, or by a harness
-    variable in the ancestor's own environment, which this process cannot have unset), else None. Reads
-    only what the user's own processes show in /proc; a process it cannot read counts as no evidence."""
+    """Why the processes above this one look like an agent session, or are not an operator's terminal, else
+    None. Reads /proc as the user's own processes show it: a harness among the ancestors by program name or
+    by a variable in its environment (which this process cannot have unset), the environment of the session
+    leader, a pseudo-terminal wrapper (``script``, ``expect``, ...) anywhere above, and no login, remote
+    shell or terminal emulator above at all, which is what ``setsid -f`` leaves. Whatever cannot be shown to
+    be an operator's terminal is refused. With no /proc at all (not Linux) it has nothing to say and the
+    terminal checks decide."""
     pid = os.getpid() if pid is None else pid
-    seen = {pid}
+    if not (proc_root / str(pid)).is_dir():
+        return None
+    seen, ancestors = {pid}, []
     parent = _read_parent(proc_root, pid)
     for _ in range(MAX_ANCESTORS):
         if parent is None or parent <= 1 or parent in seen:
-            return None
+            break
         seen.add(parent)
-        try:
-            comm = (proc_root / str(parent) / "comm").read_text().strip().lower()
-        except OSError:
-            comm = ""
+        ancestors.append(parent)
+        parent = _read_parent(proc_root, parent)
+    leader = _session_leader(proc_root, pid)
+    for candidate in [*ancestors, *([leader] if leader and leader > 1 and leader not in seen else [])]:
+        comm = (_read(proc_root / str(candidate) / "comm") or "").lower()
         if comm in AGENT_PROCESS_NAMES:
             return f"an ancestor process is {comm}"
-        try:
-            names = {entry.split(b"=", 1)[0].decode("utf-8", "replace")
-                     for entry in (proc_root / str(parent) / "environ").read_bytes().split(b"\0") if b"=" in entry}
-        except OSError:
-            names = set()
-        for name in AGENT_ENV_VARS:
-            if name in names:
-                return f"an ancestor process has {name} set"
-        parent = _read_parent(proc_root, parent)
+        found = _harness_variable(proc_root, candidate)
+        if found:
+            return f"an ancestor or the session leader has {found} set"
+    names = [(_read(proc_root / str(a) / "comm") or "") for a in ancestors]
+    for name in names:
+        if name.lower() in PTY_WRAPPERS:
+            return f"an ancestor process is {name}, which gives a process a terminal of its own"
+    if not any(INTERACTIVE_ANCESTOR.search(name) for name in names):
+        return "no login, remote shell or terminal emulator was found above this process, so it cannot be shown to be an operator's terminal"
     return None
 
 

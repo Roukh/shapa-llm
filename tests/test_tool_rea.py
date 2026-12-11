@@ -144,6 +144,12 @@ class TestPack:
             toolpack.load(env)
 
 
+@pytest.fixture(autouse=True)
+def fake_npm_dir_is_a_system_dir(tmp_path, monkeypatch):
+    """npm is found in the system directories only: the fake one lives in one of them."""
+    monkeypatch.setattr(toolpack, "SYSTEM_PATH", (str(tmp_path / "bin"), *toolpack.SYSTEM_PATH))
+
+
 class TestInstall:
     def test_install_runs_npm_ci_with_scripts_off_under_its_own_prefix(self, env, tmp_path):
         npm = make_fake_npm(tmp_path / "bin")
@@ -178,9 +184,10 @@ class TestInstall:
         assert problems and "fake failure" in problems[0]
         assert not toolpack.installed("rea", env)
 
-    def test_no_npm_is_reported_not_raised(self, env, tmp_path):
+    def test_no_npm_is_reported_not_raised(self, env, tmp_path, monkeypatch):
+        monkeypatch.setattr(toolpack, "SYSTEM_PATH", (str(tmp_path / "empty"),))
         env["PATH"] = str(tmp_path / "empty")
-        assert "npm is not on PATH" in toolpack.install("rea", env)[0]
+        assert "npm was not found" in toolpack.install("rea", env)[0]
 
     def test_a_symlinked_prefix_is_not_installed_through(self, env, tmp_path):
         npm = make_fake_npm(tmp_path / "bin")

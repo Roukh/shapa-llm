@@ -35,6 +35,7 @@ FORMAT = 1
 NAME_RE = re.compile(r"^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$")
 TOOL_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+SYSTEM_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
 REGISTRY = "https://registry.npmjs.org/"
 INTEGRITY_RE = re.compile(r"^sha(?:512|384|256)-[A-Za-z0-9+/]+={0,2}$")
 MAX_LOCK_BYTES = 20 * 1024 * 1024
@@ -242,10 +243,17 @@ def installed(name: str, environ=None) -> bool:
         return False
 
 
+def find_npm() -> str | None:
+    """npm from the system directories only: the caller's PATH may start with a directory the caller writes,
+    and the program found runs outside any sandbox with the right to write the prefix the launchers run."""
+    return shutil.which("npm", path=os.pathsep.join(SYSTEM_PATH))
+
+
 def install_environ(environ) -> dict[str, str]:
-    """What npm runs with: the search path, the real home and the proxy settings, and none of the caller's
-    ``npm_config_*`` (a registry or script shell of the caller's), ``NODE_OPTIONS`` or ``LD_*``."""
-    env = {name: environ[name] for name in ("PATH", "HOME", "LANG", "TERM") if environ.get(name)}
+    """What npm runs with: the system search path, the real home and the proxy settings, and none of the
+    caller's ``npm_config_*`` (a registry or script shell of the caller's), ``NODE_OPTIONS`` or ``LD_*``."""
+    env = {name: environ[name] for name in ("HOME", "LANG", "TERM") if environ.get(name)}
+    env["PATH"] = os.pathsep.join(SYSTEM_PATH)  # npm's own `#!/usr/bin/env node` finds node here too
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
         if os.environ.get(name):  # A proxy is how some machines reach the registry; the hash covers the bytes.
             env[name] = os.environ[name]
@@ -270,9 +278,10 @@ def install(name: str, environ=None, check: bool = False, run=subprocess.run) ->
         return problems
     if check:
         return [f"{package} {version} is not installed in {target}; run `shapa tool install {name}`"]
-    npm = shutil.which("npm", path=environ.get("PATH", os.defpath))
+    npm = find_npm()
     if npm is None:
-        return ["npm is not on PATH, so the tool was not installed"]
+        return [f"npm was not found in {', '.join(SYSTEM_PATH)} (the caller's PATH is not searched), so the tool "
+                "was not installed"]
     if target.is_symlink():
         return [f"{target} is a symlink; not installing through it"]
     target.mkdir(parents=True, exist_ok=True)

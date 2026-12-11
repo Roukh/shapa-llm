@@ -73,22 +73,25 @@ class TestProcessPathsAreRefused:
         ["dd", "of=/proc/self/fd/1"],
         ["cat", "/proc/self/root/proc/self/environ"],
     ])
-    def test_each_is_refused_before_anything_runs(self, repo, cmd, capsys):
-        assert refuses(repo, *cmd) == 2
+    def test_each_is_refused_before_anything_runs(self, repo, cmd, capsys, monkeypatch):
+        monkeypatch.setattr(envrun, "resolve_program", lambda *a, **k: "/usr/bin/true")  # the argument is under test
+        assert refuses(repo, "make", *cmd[1:]) == 2
         assert "process" in capsys.readouterr().err
 
-    def test_a_symlink_to_one_is_refused_like_the_path_itself(self, repo, capsys):
+    def test_a_symlink_to_one_is_refused_like_the_path_itself(self, repo, capsys, monkeypatch):
+        monkeypatch.setattr(envrun, "resolve_program", lambda *a, **k: "/usr/bin/true")
         (repo / "notes.txt").symlink_to("/proc/self/environ")
-        assert refuses(repo, "cat", "notes.txt") == 2
+        assert refuses(repo, "make", "notes.txt") == 2
         assert "process" in capsys.readouterr().err
 
-    @pytest.mark.parametrize("arg", ["/proc/cpuinfo", "/proc/self/status", "/proc/meminfo", "/devices/fd/1",
+    @pytest.mark.parametrize("arg", ["/proc/cpuinfo", "/proc/meminfo", "/devices/fd/1",
                                      "proc/self/environ.txt-not-under-proc", "/dev/null", "/dev/urandom"])
     def test_ordinary_proc_and_dev_paths_are_not_refused(self, repo, arg):
         assert envrun.process_path_reason(arg, repo) is None
 
-    def test_a_refusal_never_prints_a_value(self, repo, capsys):
-        refuses(repo, "cat", "/proc/self/environ")
+    def test_a_refusal_never_prints_a_value(self, repo, capsys, monkeypatch):
+        monkeypatch.setattr(envrun, "resolve_program", lambda *a, **k: "/usr/bin/true")
+        refuses(repo, "make", "/proc/self/environ")
         out = capsys.readouterr()
         assert SECRET not in out.out + out.err
 
@@ -156,17 +159,19 @@ class TestNamespace:
 
     def test_strict_refuses_without_a_namespace_and_the_default_warns(self, repo, monkeypatch, capsys):
         monkeypatch.setattr(envrun, "namespace_prefix", lambda **k: None)
+        monkeypatch.setattr(envrun, "resolve_program", lambda *a, **k: shutil.which("echo"))
         base = ["--cwd", str(repo), "--env-file", str(repo / "fake.vars")]
-        assert envrun.main([*base, "--strict", "--", "echo", "hi"]) == 2
+        assert envrun.main([*base, "--strict", "--", "make", "hi"]) == 2
         err = capsys.readouterr().err
         assert "PID namespace" in err
-        assert envrun.main([*base, "--", "echo", "hi"]) == 0
+        assert envrun.main([*base, "--", "make", "hi"]) == 0
         captured = capsys.readouterr()
         assert "hi" in captured.out and "PID namespace" in captured.err
 
     def test_with_a_namespace_nothing_warns(self, repo, monkeypatch, capsys):
         monkeypatch.setattr(envrun, "namespace_prefix", lambda **k: ["env"])
-        assert envrun.main(["--cwd", str(repo), "--env-file", str(repo / "fake.vars"), "--", "echo", "hi"]) == 0
+        monkeypatch.setattr(envrun, "resolve_program", lambda *a, **k: shutil.which("echo"))
+        assert envrun.main(["--cwd", str(repo), "--env-file", str(repo / "fake.vars"), "--", "make", "hi"]) == 0
         assert "PID namespace" not in capsys.readouterr().err
 
     def test_the_threat_model_is_stated_in_the_docstring(self):
@@ -228,12 +233,14 @@ class TestInlineForms:
 # S2: env scrub from an agent session behind a pseudo-terminal
 # ---------------------------------------------------------------------------
 
-def fake_proc(root: Path, chain, environs=None):
-    """A /proc with the processes in ``chain`` = [(pid, ppid, comm)], child first."""
+def fake_proc(root: Path, chain, environs=None, sessions=None):
+    """A /proc with the processes in ``chain`` = [(pid, ppid, comm)], child first; ``sessions`` maps a pid to
+    its session leader (default: pid 1)."""
     for pid, ppid, comm in chain:
         directory = root / str(pid)
         directory.mkdir(parents=True)
-        (directory / "stat").write_text(f"{pid} ({comm}) S {ppid} 1 1 0 0\n")
+        sid = (sessions or {}).get(pid, 1)
+        (directory / "stat").write_text(f"{pid} ({comm}) S {ppid} 1 {sid} 0 0\n")
         (directory / "comm").write_text(comm + "\n")
         values = (environs or {}).get(pid, {})
         (directory / "environ").write_bytes(b"\0".join(f"{k}={v}".encode() for k, v in values.items()))
@@ -263,7 +270,8 @@ class TestScrubDetectsTheAgentByItsAncestors:
 
     def test_a_loop_in_the_table_ends(self, tmp_path):
         proc = fake_proc(tmp_path / "proc", [(30, 20, "a"), (20, 30, "b")])
-        assert envscrub.agent_refusal({}, True, True, proc_root=proc, pid=30) is None
+        reason = envscrub.agent_refusal({}, True, True, proc_root=proc, pid=30)
+        assert reason and "terminal" in reason  # it ends, and nothing shows a login terminal
 
     def test_an_unreadable_proc_is_not_an_agent(self, tmp_path):
         assert envscrub.agent_refusal({}, True, True, proc_root=tmp_path / "none", pid=30) is None
@@ -509,3 +517,168 @@ class TestBrowserEnvironment:
         seen = []
         assert toolbrowser.main(["open", "http://localhost:3000"], None, execve=lambda *a: seen.append(a)) == 1
         assert not seen and "not installed" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Re-check of 51f50ee: an allowlist instead of more patterns
+# ---------------------------------------------------------------------------
+
+class TestOnlyListedRunnersStart:
+    @pytest.mark.parametrize("cmd", [
+        ["env", "-C", "/proc/self", "base32", "-w0", "environ"],
+        ["env", "-C", "/proc/self", "cp", "environ", "link"],
+        ["git", "-c", "alias.z=!printenv FAKE_API_KEY | sed s/./&|/g", "z"],
+        ["env", "sh", "-c", "printenv"], ["sh", "script.sh"], ["bash", "script.sh"], ["zsh", "x"], ["dash", "x"],
+        ["script", "-qec", "x", "/dev/null"], ["setsid", "-f", "x"], ["nohup", "x"], ["timeout", "5", "x"],
+        ["xargs", "x"], ["busybox", "sh"], ["perl", "x.pl"], ["ruby", "x.rb"], ["awk", "-f", "x.awk"],
+        ["sed", "--sandbox", "p"], ["cp", "a", "b"], ["cat", "a"], ["od", "a"], ["xxd", "a"], ["base32", "a"],
+        ["base64", "a"], ["dd", "if=a"], ["tee", "a"], ["printenv"], ["echo", "hi"], ["docker", "run", "img"],
+    ])
+    def test_an_unlisted_program_or_a_wrapper_is_refused_and_the_allowlist_is_named(self, repo, cmd, capsys):
+        assert refuses(repo, *cmd) == 2
+        err = capsys.readouterr().err
+        assert "allowlist" in err and "ENV_RUN_ALLOWED" in err
+
+    @pytest.mark.parametrize("runner", ["npm", "npx", "pnpm", "yarn", "bun", "node", "deno", "next", "vite", "pytest",
+                                        "uv", "cargo", "go", "make", "wrangler"])
+    def test_the_default_runners_are_listed(self, runner):
+        assert runner in envrun.ENV_RUN_ALLOWED
+
+    @pytest.mark.parametrize("wrapper", ["env", "sh", "bash", "zsh", "dash", "script", "setsid", "nohup", "timeout",
+                                         "xargs", "git", "busybox", "perl", "ruby", "awk", "sed", "cp", "cat", "od",
+                                         "xxd", "base32", "base64", "dd", "tee"])
+    def test_no_wrapper_is_on_the_list(self, wrapper):
+        assert wrapper not in envrun.ENV_RUN_ALLOWED
+
+    @pytest.mark.parametrize("args", [
+        ["exec", "--", "sh"], ["exec", "env"], ["exec", "/bin/bash", "-c", "x"], ["run", "--", "env", "x"],
+    ])
+    def test_an_allowed_runner_is_refused_when_it_is_told_to_launch_a_wrapper(self, repo, args, capsys):
+        assert refuses(repo, "npm", *args) == 2
+        assert "wrapper" in capsys.readouterr().err
+
+    def test_make_is_refused_its_eval_flag_and_a_runner_with_a_proc_directory(self, repo):
+        assert refuses(repo, "make", "--eval=$(shell printenv)") == 2
+        assert refuses(repo, "make", "-C", "/proc/self") == 2
+        assert refuses(repo, "make", "-C", f"/proc/{os.getpid()}") == 2
+        assert refuses(repo, "make", "-C", "/proc/self/cwd") == 2
+
+    def test_a_program_in_the_repo_is_never_launched(self, repo, capsys):
+        (repo / "npm").write_text("#!/bin/sh\nprintenv\n")
+        (repo / "npm").chmod(0o755)
+        assert refuses(repo, "./npm", "run", "x") == 2
+        assert "outside the repository" in capsys.readouterr().err
+        (repo / "bin").mkdir()
+        (repo / "bin" / "node").write_text("#!/bin/sh\nprintenv\n")
+        (repo / "bin" / "node").chmod(0o755)
+        assert refuses(repo, str(repo / "bin" / "node"), "x.js") == 2
+
+    def test_a_planted_program_earlier_on_the_path_is_skipped_for_the_real_one(self, repo, tmp_path, monkeypatch):
+        (repo / "bin").mkdir()
+        planted = repo / "bin" / "node"
+        planted.write_text("#!/bin/sh\necho PLANTED\n")
+        planted.chmod(0o755)
+        real = tmp_path / "system"
+        real.mkdir()
+        (real / "node").write_text("#!/bin/sh\necho REAL\n")
+        (real / "node").chmod(0o755)
+        found = envrun.resolve_program("node", repo, f"{repo / 'bin'}:{real}")
+        assert found == str(real / "node")
+        assert envrun.resolve_program("node", repo, str(repo / "bin")) is None
+
+    def test_an_allowed_runner_starts_by_its_absolute_path(self, repo, tmp_path, monkeypatch, capsys):
+        system = tmp_path / "system"
+        system.mkdir()
+        (system / "node").write_text("#!/bin/sh\necho started-$0\n")
+        (system / "node").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{system}:{os.environ['PATH']}")
+        monkeypatch.setattr(envrun, "namespace_prefix", lambda **k: ["env"])
+        assert refuses(repo, "node", "x.js") == 0
+        assert f"started-{system}/node" in capsys.readouterr().out
+
+    def test_the_proc_refusals_stay_and_cover_a_process_directory_and_a_link_to_a_descriptor(self, repo):
+        for arg in ("/proc/self", "/proc/self/", f"/proc/{os.getpid()}", "/proc/thread-self", "/proc/self/cwd",
+                    "/proc/self/status"):
+            assert envrun.process_path_reason(arg, repo), arg
+        (repo / "gp-link").symlink_to(f"/proc/{os.getpid()}/fd/1")
+        assert envrun.process_path_reason("gp-link", repo)
+        (repo / "dir-link").symlink_to("/proc/self")
+        assert envrun.process_path_reason("dir-link/environ", repo)
+        assert envrun.process_path_reason("/proc/cpuinfo", repo) is None
+
+
+class TestScrubWillNotConfirmAnUnprovenTerminal:
+    def chain(self, tmp_path, *links, environs=None, sessions=None):
+        return fake_proc(tmp_path / "proc", list(links), environs, sessions)
+
+    def test_a_setsid_detached_script_chain_is_refused(self, tmp_path):
+        proc = self.chain(tmp_path, (30, 25, "shapa"), (25, 20, "sh"), (20, 1, "script"))
+        reason = envscrub.agent_refusal({}, True, True, proc_root=proc, pid=30)
+        assert reason and "script" in reason
+
+    @pytest.mark.parametrize("wrapper", ["script", "expect", "unbuffer", "socat", "faketty", "ptyrun"])
+    def test_a_pty_wrapper_among_the_ancestors_is_refused(self, tmp_path, wrapper):
+        proc = self.chain(tmp_path, (30, 25, "shapa"), (25, 20, "bash"), (20, 10, wrapper), (10, 5, "sshd"))
+        assert envscrub.agent_refusal({}, True, True, proc_root=proc, pid=30)
+
+    def test_a_chain_that_ends_at_init_with_no_login_terminal_is_refused(self, tmp_path):
+        proc = self.chain(tmp_path, (30, 25, "shapa"), (25, 20, "bash"), (20, 1, "python3"))
+        reason = envscrub.agent_refusal({}, True, True, proc_root=proc, pid=30)
+        assert reason and "terminal" in reason
+
+    def test_the_session_leaders_environment_counts_even_when_it_is_not_an_ancestor(self, tmp_path):
+        proc = self.chain(tmp_path, (30, 25, "shapa"), (25, 20, "bash"), (20, 10, "kitty"), (40, 1, "bash"),
+                          environs={40: {"CLAUDECODE": "1"}}, sessions={30: 40})
+        reason = envscrub.agent_refusal({}, True, True, proc_root=proc, pid=30)
+        assert reason and "session leader" in reason
+
+    @pytest.mark.parametrize("terminal", ["sshd", "login", "kitty", "alacritty", "gnome-terminal-", "konsole", "tmux: server",
+                                          "wezterm-gui", "xterm", "ghostty", "mosh-server", "tilix", "foot"])
+    def test_an_operator_terminal_above_a_shell_passes(self, tmp_path, terminal):
+        proc = self.chain(tmp_path, (30, 25, "shapa"), (25, 20, "bash"), (20, 1, terminal))
+        assert envscrub.agent_refusal({}, True, True, proc_root=proc, pid=30) is None
+
+    def test_without_a_proc_the_ancestors_cannot_be_judged_and_the_terminal_checks_decide(self, tmp_path):
+        assert envscrub.agent_refusal({}, True, True, proc_root=tmp_path / "none", pid=30) is None
+
+
+class TestInstallRunsTheSystemNpm:
+    def fake(self, directory, marker):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "npm").write_text(f"#!/bin/sh\necho {marker}\n")
+        (directory / "npm").chmod(0o755)
+
+    def test_npm_is_found_in_the_system_directories_only(self, tmp_path, monkeypatch):
+        callers, system = tmp_path / "callers", tmp_path / "system"
+        self.fake(callers, "caller")
+        self.fake(system, "system")
+        monkeypatch.setattr(toolpack, "SYSTEM_PATH", (str(system),))
+        assert toolpack.find_npm() == str(system / "npm")
+        monkeypatch.setattr(toolpack, "SYSTEM_PATH", (str(tmp_path / "empty"),))
+        assert toolpack.find_npm() is None
+
+    def test_install_runs_that_npm_with_a_fixed_path(self, tmp_path, monkeypatch):
+        pack = tmp_path / "pack"
+        shutil.copytree(ASSETS, pack)
+        callers, system = tmp_path / "callers", tmp_path / "system"
+        self.fake(callers, "caller")
+        self.fake(system, "system")
+        monkeypatch.setattr(toolpack, "SYSTEM_PATH", (str(system),))
+        env = {"SHAPA_HOME": str(tmp_path / "h"), "SHAPA_TOOL_PACK": str(pack), "PATH": f"{callers}:{system}"}
+        seen = {}
+
+        def run(command, **kw):
+            seen.update(command=command, env=kw["env"])
+            return subprocess.CompletedProcess(command, 1, "", "stop here")
+
+        toolpack.install("rea", env, run=run)
+        assert seen["command"][0] == str(system / "npm")
+        assert seen["env"]["PATH"] == str(system)
+
+    def test_no_system_npm_says_where_it_looks(self, tmp_path, monkeypatch):
+        pack = tmp_path / "pack"
+        shutil.copytree(ASSETS, pack)
+        monkeypatch.setattr(toolpack, "SYSTEM_PATH", (str(tmp_path / "empty"),))
+        env = {"SHAPA_HOME": str(tmp_path / "h"), "SHAPA_TOOL_PACK": str(pack), "PATH": os.environ["PATH"]}
+        problem = toolpack.install("rea", env)[0]
+        assert "npm" in problem and str(tmp_path / "empty") in problem
