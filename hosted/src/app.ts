@@ -161,7 +161,7 @@ function registerAdmin(app: App): void {
   app.openapi(
     createRoute({
       method: "get", path: "/admin/totp", tags, security, summary: "Whether a second factor is enrolled",
-      responses: { 200: j(z.object({ enrolled: z.boolean(), pending: z.boolean(), key_configured: z.boolean(), enroll_open: z.boolean() }), "Status (never the seed); enroll_open is whether this running version holds the enrolment window open"), ...errs },
+      responses: { 200: j(z.object({ enrolled: z.boolean(), pending: z.boolean(), key_configured: z.boolean() }), "Status (never the seed)"), ...errs },
     }),
     async (c) => c.json(await unwrap(store(c.env).totpStatus()), 200),
   );

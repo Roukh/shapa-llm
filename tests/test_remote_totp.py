@@ -214,9 +214,10 @@ def test_a_malformed_place_from_the_server_is_refused_before_any_prompt(double, 
     assert double.reverify_bodies == []
 
 
-def test_a_first_enrolment_on_a_closed_window_says_how_to_open_it(double, logged_in, capsys, tty):
-    double.enroll_open = False
+def test_a_first_enrolment_needs_the_owner_key_alone_and_asks_for_no_code(double, logged_in, capsys, tty, monkeypatch):
+    monkeypatch.delenv("SHAPA_TOTP_CODE", raising=False)
+    monkeypatch.setattr(remote.getpass, "getpass", lambda *_a, **_k: pytest.fail("a first enrolment asks no code"))
+    monkeypatch.setattr(remote, "_totp_code", lambda prompt="": TOTP_CODE if "First" in prompt else pytest.fail(prompt))
     code, out, err = run(capsys, ["totp", "enroll"])
-    assert code == 1
-    assert "SHAPA_TOTP_ENROLL=open" in err
-    assert TOTP_SEED not in out + err
+    assert code == 0, err
+    assert double.codes_seen == [] and double.totp == {"enrolled": True, "pending": False}

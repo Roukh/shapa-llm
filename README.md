@@ -172,8 +172,8 @@ the new version; anywhere else it upgrades the uv tool. Then it:
 3. deploys the Worker, only on a machine with `hosted/` and Cloudflare credentials (`wrangler
    login`, or `CLOUDFLARE_API_TOKEN` in the environment): a missing `SHAPA_TOTP_KEY` is generated
    and sent to Wrangler on stdin, a missing `SHAPA_OWNER_KEY` is read from `$SHAPA_OWNER_KEY` or
-   a hidden prompt (never generated), and a server with no second factor gets the enrolment
-   window at your terminal (open, enrol, closed again, whatever happens in between);
+   a hidden prompt (never generated), and a server with no second factor gets an enrolment
+   at your terminal right after the deploy (it asks first);
 4. syncs the wikis that already sync, after the deploy (and not at all when the deploy failed,
    so a new CLI never talks to an old Worker), and runs `shapa doctor`.
 
@@ -182,7 +182,6 @@ Every command it starts gets the environment minus the secrets it does not use (
 reaches only the enrolment, the Cloudflare credentials only Wrangler), a child `shapa` runs with
 `-P` so a `shapa/` folder in the working directory is never imported, and the re-run into the new
 install is the `shapa` that `uv tool dir --bin` names, told of your confirmation by a one-time token.
-A Wrangler config that sets `SHAPA_TOTP_ENROLL` in its own `vars` is refused.
 On a VPS run the same command: it skips the Worker without credentials, and with no terminal it
 needs `--yes`. To deploy from CI instead, set the `CLOUDFLARE_API_TOKEN` and
 `CLOUDFLARE_ACCOUNT_ID` repository secrets: `.github/workflows/deploy-worker.yml` then tests and

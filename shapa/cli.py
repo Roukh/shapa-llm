@@ -115,7 +115,7 @@ commands:
                  and re-execute into it, rewire hooks and harness prompts,
                  upgrade every trusted registered wiki, deploy the Worker
                  when Cloudflare credentials are present (missing secrets,
-                 the second-factor enrolment window, always closed), sync
+                 the second-factor enrolment at your terminal), sync
                  wikis that already sync, then doctor; exit 0 only if
                  nothing failed
   ledger ...     the work ledger (format 4): features (a new capability:

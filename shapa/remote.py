@@ -21,8 +21,8 @@ authenticator app, asked with the owner key for every action that grants or
 widens access (login, mint, re-verify, revoke-all, a new enrolment): from
 ``$SHAPA_TOTP_CODE`` or a hidden prompt, never from argv. Its seed is made and
 kept by the server; ``totp enroll`` shows it once, on a terminal, and nowhere
-else, and the server accepts a first enrolment only while the Worker's owner has
-the variable ``SHAPA_TOTP_ENROLL=open`` set (``hosted/README.md``). ``reverify``
+else. A first enrolment needs the owner key alone; replacing an enrolled seed
+also needs a current code. ``reverify``
 of a device refused from a new place prints that place and asks to confirm it
 before the code is sent; the server accepts exactly that place. Nothing here is needed unless a remote is configured; the engine works
 unchanged without one.

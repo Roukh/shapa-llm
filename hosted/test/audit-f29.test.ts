@@ -16,12 +16,6 @@ const clearAttempts = () => sql((s) => {
   s.exec(`DELETE FROM attempts`);
   s.exec(`UPDATE totp SET strikes = 0, strike_ts = 0, locked_until = 0, day_start = 0, day_fails = 0`);
 });
-/** Open or close the enrolment window (the Worker variable SHAPA_TOTP_ENROLL) on the running store. */
-const setEnrol = (value: string | undefined) => runInDurableObject(stub(), (instance) => {
-  const e = (instance as unknown as { env: Record<string, string | undefined> }).env;
-  if (value === undefined) delete e["SHAPA_TOTP_ENROLL"];
-  else e["SHAPA_TOTP_ENROLL"] = value;
-});
 let ipN = 100;
 const ip = () => `203.0.113.${(++ipN % 250) + 1}`;
 const events = async (device?: string) =>
@@ -153,50 +147,24 @@ describe("M2: the consent page names the app and where access goes, and a new re
   });
 });
 
-describe("M3: the second factor is enrolled only inside a window the Worker's owner opens", () => {
-  it("refuses a first enrolment with the owner key alone, whatever the variable says short of open", async () => {
+describe("M3: a first enrolment needs the owner key alone; an enrolled seed is replaced only with a current code", () => {
+  it("enrols with the owner key alone and no variable set, and the status answer carries no window field", async () => {
     await sql((s) => s.exec(`DELETE FROM totp`));
-    for (const v of [undefined, "", "closed", "1", "true", "OPEN", "open "]) {
-      await setEnrol(v);
-      const r = await send("POST", "/admin/totp/enroll", { token: OWNER });
-      expect(r.status, String(v)).toBe(403);
-      expect(r.body.error.message).toMatch(/SHAPA_TOTP_ENROLL=open/);
-    }
-    expect(await sql((s) => s.exec(`SELECT * FROM totp`).toArray())).toHaveLength(0);
-    await setEnrol("open");
-    expect((await send("POST", "/admin/totp/enroll", { token: OWNER })).status).toBe(200);
-    await setEnrol(undefined);
-  });
-
-  it("reports the window in the status answer, true only for exactly open, so `shapa update` can wait for the rollout", async () => {
-    for (const v of [undefined, "", "closed", "1", "OPEN", "open "]) {
-      await setEnrol(v);
-      expect((await send("GET", "/admin/totp", { token: OWNER })).body.enroll_open, String(v)).toBe(false);
-    }
-    await setEnrol("open");
-    const r = await send("GET", "/admin/totp", { token: OWNER });
-    expect(r.body.enroll_open).toBe(true);
-    expect(Object.keys(r.body).sort()).toEqual(["enroll_open", "enrolled", "key_configured", "pending"]); // still no seed
+    const r = await send("POST", "/admin/totp/enroll", { token: OWNER });
+    expect(r.status).toBe(200);
+    const status = await send("GET", "/admin/totp", { token: OWNER });
+    expect(Object.keys(status.body).sort()).toEqual(["enrolled", "key_configured", "pending"]); // still no seed
     expect((await send("GET", "/admin/totp", {})).status).toBe(401);
-    await setEnrol(undefined);
+    expect((await send("POST", "/admin/totp/enroll", {})).status).toBe(401); // the owner key is still needed
   });
 
-  it("never overwrites a pending seed without the window, and confirming needs no window", async () => {
+  it("restarts a pending seed with the owner key alone, and confirming finishes with the last seed shown", async () => {
     await sql((s) => s.exec(`DELETE FROM totp`));
-    await setEnrol("open");
-    const first = await send("POST", "/admin/totp/enroll", { token: OWNER });
-    expect(first.status).toBe(200);
+    expect((await send("POST", "/admin/totp/enroll", { token: OWNER })).status).toBe(200);
     const sealed1 = (await totpRow())["pending"];
-    await setEnrol(undefined);
-    expect((await send("POST", "/admin/totp/enroll", { token: OWNER })).status).toBe(403);
-    expect((await totpRow())["pending"]).toBe(sealed1);
-    // with the window open it may be restarted
-    await setEnrol("open");
     const second = await send("POST", "/admin/totp/enroll", { token: OWNER });
-    await setEnrol(undefined);
     expect(second.status).toBe(200);
     expect((await totpRow())["pending"]).not.toBe(sealed1);
-    // the window is closed and the owner still finishes with the first code of the seed they were shown
     await clearAttempts();
     const seed = b32decode(second.body.secret);
     expect((await send("POST", "/admin/totp/confirm", { token: OWNER, body: { code: await totpCode(seed, stepOf(Date.now())) } })).status).toBe(200);
@@ -205,15 +173,45 @@ describe("M3: the second factor is enrolled only inside a window the Worker's ow
     await clearAttempts();
   });
 
-  it("does not let an open window replace a readable active seed without a current code", async () => {
+  it("does not let the owner key alone replace a readable active seed", async () => {
     await enrolTotp();
-    await setEnrol("open");
-    try {
-      expect((await send("POST", "/admin/totp/enroll", { token: OWNER })).status).toBe(401);
-      expect((await totpRow())["pending"]).toBe("");
-    } finally {
-      await setEnrol(undefined);
+    const before = await totpRow();
+    expect((await send("POST", "/admin/totp/enroll", { token: OWNER })).status).toBe(401);
+    expect((await send("POST", "/admin/totp/enroll", { token: OWNER, headers: { "x-shapa-totp": "000000" } })).status).toBe(401);
+    expect((await totpRow())["pending"]).toBe("");
+    expect((await totpRow())["seed"]).toBe(before["seed"]);
+    await clearAttempts();
+  });
+
+  it("replaces a readable active seed when a current code comes with it", async () => {
+    await enrolTotp();
+    await sql((s) => s.exec(`UPDATE totp SET last_step = 0`));
+    await clearAttempts();
+    const r = await send("POST", "/admin/totp/enroll", { token: OWNER, headers: { "x-shapa-totp": await codeAt() } });
+    expect(r.status).toBe(200);
+    expect((await totpRow())["pending"]).not.toBe("");
+    await enrolTotp(); // back to the RFC seed for the other tests
+    await sql((s) => s.exec(`UPDATE totp SET last_step = 0`));
+    await clearAttempts();
+  });
+
+  it("leaves one live pending seed after two racing first enrolments: a loser is refused or replaced, never both kept", async () => {
+    await sql((s) => s.exec(`DELETE FROM totp`));
+    const both = await Promise.all([send("POST", "/admin/totp/enroll", { token: OWNER }), send("POST", "/admin/totp/enroll", { token: OWNER })]);
+    expect(both.map((r) => r.status).every((s) => s === 200 || s === 409)).toBe(true);
+    const shown = both.filter((r) => r.status === 200).map((r) => r.body.secret as string);
+    expect(shown.length).toBeGreaterThan(0);
+    expect(await sql((s) => s.exec(`SELECT seed FROM totp`).toArray())).toEqual([{ seed: "" }]);
+    // only one of the seeds shown can finish the enrolment; the other was overwritten before its holder confirmed
+    await clearAttempts();
+    const outcomes: number[] = [];
+    for (const secret of shown) {
+      outcomes.push((await send("POST", "/admin/totp/confirm", { token: OWNER, body: { code: await totpCode(b32decode(secret), stepOf(Date.now())) } })).status);
+      await clearAttempts();
     }
+    expect(outcomes.filter((s) => s === 200)).toHaveLength(1);
+    await enrolTotp();
+    await sql((s) => s.exec(`UPDATE totp SET last_step = 0`));
     await clearAttempts();
   });
 });
