@@ -204,32 +204,32 @@ def repo(box, wiki_dir=".shapa"):
 
 def test_the_git_hooks_are_written_in_the_repo_connect_runs_in_and_removed_on_uninstall(on):
     r = repo(on)
-    go(cwd=r)
+    go(repo=r)
     for name in ("pre-commit", "post-commit"):
         hook = r / ".git" / "hooks" / name
         assert hook.is_file() and "shapa ledger hook" in hook.read_text() and os.access(hook, os.X_OK)
-    assert go(cwd=r, check=True)[1] == 0
-    connect.run(opts(uninstall=True, cwd=r))
+    assert go(repo=r, check=True)[1] == 0
+    connect.run(opts(uninstall=True, repo=r))
     assert not (r / ".git" / "hooks" / "pre-commit").exists()
 
 
 def test_a_repo_without_a_wiki_and_a_hook_of_someone_elses_are_left_alone(on):
     r = repo(on, wiki_dir=None)
-    go(cwd=r)
+    go(repo=r)
     assert not (r / ".git" / "hooks" / "pre-commit").exists()
     r2 = on.root / "proj2"
     subprocess.run(["git", "init", "-q", str(r2)], check=True, env=on.env())
     (r2 / ".shapa").mkdir()
     (r2 / ".shapa" / "AGENTS.md").write_text("# marker\n")
     (r2 / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\necho mine\n")
-    go(cwd=r2)
+    go(repo=r2)
     assert (r2 / ".git" / "hooks" / "pre-commit").read_text() == "#!/bin/sh\necho mine\n"
 
 
 def test_a_check_and_a_dry_run_write_no_hook(on):
     r = repo(on)
-    go(cwd=r, check=True)
-    go(cwd=r, dry_run=True)
+    go(repo=r, check=True)
+    go(repo=r, dry_run=True)
     assert not (r / ".git" / "hooks" / "pre-commit").exists()
 
 
@@ -237,6 +237,6 @@ def test_no_host_skips_every_extra(on):
     wiki(on, **{"response-style.md": "Be brief.\n"})
     library(on)
     r = repo(on)
-    go(cwd=r, no_host=True)
+    go(repo=r, no_host=True)
     assert not (on.claude / "output-styles").exists() and not (on.home / ".agents").exists() and not (r / ".git" / "hooks" / "pre-commit").exists()
     assert not (on.xdg / "git").exists()

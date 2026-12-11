@@ -10,8 +10,8 @@ Six steps, in order. Each is idempotent, each reports ``done``, ``skipped`` (wit
 1. ``cli``     reinstall the CLI: from this shapa-llm checkout (``uv tool install --force '.[semantic,mcp]'``)
                when run inside one or given ``--checkout``, else ``uv tool upgrade shapa``; then re-execute
                into the new install, so the remaining steps run the new code.
-2. ``harness`` rewire the hooks (the checkout's ``install.sh``, MCP and prompts left to the next line) and the
-               harness prompts (``shapa harness install``, which keeps each harness's stored mode).
+2. ``harness`` ``shapa connect``: rewire the hooks, sandbox and permissions from the compiled policy, the MCP servers,
+               the harness prompts (each harness keeps its stored mode) and the host extras, for every detected harness.
 3. ``wikis``   ``shapa upgrade`` every trusted registered wiki, a check first, then the mechanical changes.
 4. ``worker``  only with a ``hosted/`` directory, a Wrangler config and Cloudflare credentials: create a missing
                Worker secret, deploy, and when the server has no second factor, run
@@ -78,8 +78,6 @@ _SECRET_ENV = (OWNER_KEY, "SHAPA_TOTP_", "CLOUDFLARE_", "CF_API_", "SHAPA_MCP_TO
 WRANGLER_ENV = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL")
 MIN_SECRET = 32
 CONFIG_TIMEOUT = 900
-#: Hosts the hooks of these harnesses are wired for by ``install.sh`` (the others only need their prompt).
-HOOK_HARNESSES = (("claude", "claude-code"), ("codex", "codex"), ("opencode", "opencode"))
 _SECRET_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _WORKERS_DEV = re.compile(r"https://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.workers\.dev")
 
@@ -416,57 +414,39 @@ def read_prior(environ: dict) -> list[StepResult]:
     return out
 
 
-# --- 2. hooks and harness prompts ---------------------------------------------------------------------
+# --- 2. hooks, MCP servers and harness prompts: one `shapa connect` --------------------------------------------
 
 def step_harness(ctx: Ctx) -> StepResult:
-    from shapa import harness
+    from shapa import connect, harness
 
+    plan = ctx.opts.dry_run
+    checkout, _ = find_checkout(ctx)
+    settings = harness.config_root("claude-code") / "settings.json"
+    try:
+        no_commit = "commit --hook" not in settings.read_text(encoding="utf-8")  # a wiring the operator left out stays out
+    except OSError:
+        no_commit = False
+
+    def run_child(argv: list[str], timeout: int) -> tuple[int, str, str]:
+        proc = ctx.runner.run(argv, env=ctx.child_env(), timeout=timeout)
+        return proc.rc, proc.out, proc.err
+
+    opts = connect.Opts(dry_run=plan, no_auto_commit=no_commit, no_install=True, memory=str(config.global_root()),
+                        allow_repo_config=ctx.opts.allow_repo_config, repo=checkout, runner=run_child)
+    reports, status = connect.run(opts)  # a harness's stored prompt mode is kept: prompt_mode is None
     details: list[str] = []
     failed: list[str] = []
-    checkout, _ = find_checkout(ctx)
-    install_sh = checkout / "install.sh" if checkout else None
-    plan = ctx.opts.dry_run
-    hooked = False
-    if install_sh and install_sh.is_file() and ctx.which("bash") and ctx.which("jq"):
-        flags = ["--prompt-mode", "skip", "--no-mcp", "--no-obsidian", "--no-embeddings",
-                 "--memory", str(config.global_root())]
-        settings = harness.config_root("claude-code") / "settings.json"
-        try:
-            if "commit --hook" not in settings.read_text(encoding="utf-8"):
-                flags.append("--no-auto-commit")  # a wiring the operator left out stays out
-        except OSError:
-            pass
-        for short, full in HOOK_HARNESSES:
-            if not harness.detected(full):
-                continue
-            argv = ["bash", str(install_sh), "--harness", short, *flags]
-            hooked = True
-            if plan:
-                details.append(f"hooks: install.sh --harness {short} (cwd {checkout})")
-                continue
-            # cwd is the trusted checkout: install.sh registers its wiki
-            proc = ctx.runner.run(argv, cwd=checkout, env=ctx.child_env())
-            if proc.rc == 0:
-                details.append(f"hooks: install.sh --harness {short}")
-            else:
-                failed.append(f"hooks {short}: install.sh exited {proc.rc}: {ctx.tail(proc)}")
-    else:
-        details.append("hooks: skipped (needs the checkout's install.sh, bash and jq)")
-    try:
-        results = harness.install(None, None, dry_run=plan, allow_repo_config=ctx.opts.allow_repo_config)
-    except harness.HarnessError as exc:
-        failed.append(f"prompts: {ctx.clean(exc)}")
-        results = []
-    for r in results:
-        line = f"prompts {r.harness}: {r.action}" + (f" (mode {r.mode})" if r.mode else "")
+    for r in reports:
+        line = f"connect {r.harness}: {r.action}"
         if r.action == "refused":
             more = ctx.clean(r.hint) if r.hint else ("pass --allow-repo-config if that is intended"
                                                      if "git work tree" in r.reason else "")
             failed.append(f"{line}: {ctx.clean(r.reason)}" + (f" - {more}" if more else ""))
         else:
             details.append(line)
-    if not results and not hooked and not failed:
-        return _skip("harness", "no agent harness detected, and no checkout to wire hooks from")
+            details += [f"  {ctx.clean(n)}" for n in r.notes[:5]]
+    if not reports or (len(reports) == 1 and reports[0].action == "skipped"):
+        return _skip("harness", "no agent harness detected")
     if failed:
         return StepResult("harness", "failed", "; ".join(failed), details)
     return StepResult("harness", "planned" if plan else "done", details=details)

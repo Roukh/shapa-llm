@@ -149,7 +149,7 @@ class TestBrokenHarness(DoctorCase):
         code, out = self.run_doctor()
         self.assertEqual(code, 1)
         self.assertIn("does not resolve", out)
-        self.assertIn("re-run the installer", out)
+        self.assertIn("shapa connect", out)
 
 
     def test_guarded_hook_command_checks_the_shapa_segment(self):

@@ -5,9 +5,13 @@
 #   curl -fsSL https://raw.githubusercontent.com/Roukh/shapa-llm/main/bootstrap.sh | sh
 #
 # It (1) installs the `shapa` command from the public repo (pipx > uv > pip
-# --user, in that order) and (2) wires the Claude Code hooks + a default global
-# wiki by running the repo's install.sh. No git clone required; the memory
-# stays external to the tool. Re-running is idempotent.
+# --user, in that order) and (2) runs `shapa connect`, which wires every
+# detected agent harness (hooks, sandbox, MCP servers, prompt, skills) and
+# creates a default global wiki. No git clone, no jq; the memory stays external
+# to the tool. Re-running is idempotent, and `shapa connect --uninstall` puts
+# every file back. The same two steps without this script:
+#
+#   uvx --from 'shapa[semantic,mcp] @ git+https://github.com/Roukh/shapa-llm.git' shapa connect --all
 #
 # Extras (semantic search, MCP server): interactive by default (operator
 # decision, shapa-backend-spec.md §10.3) - asks whether to install `[semantic]`
@@ -17,20 +21,16 @@
 #
 #   curl -fsSL .../bootstrap.sh | sh -s -- --with-semantic   # or --with-mcp / --full
 #
-# MCP *registration* (wiring the shapa MCP server into a harness's own
-# config, as opposed to installing the `[mcp]` SDK extra above) is a
-# separate decision, forwarded to install.sh: --mcp/--no-mcp pin it,
-# --harness claude|codex|opencode|all (default claude) picks the harness(es).
-# Saying yes to "install MCP server support" at the interactive prompt also
-# wires it by default (pass --no-mcp after to install the extra without
-# wiring it). install.sh's own rule applies when neither is passed: prompt on
-# a TTY, skip + print the exact command otherwise.
+# MCP *registration* (the shapa MCP server in a harness's own config, as
+# opposed to installing the `[mcp]` SDK extra above) is on by default in
+# `shapa connect`; --no-mcp leaves it out. --harness claude|codex|opencode|
+# gemini|all picks the harness(es) (default: every detected one).
 #
 #   curl -fsSL .../bootstrap.sh | sh -s -- --with-mcp --harness codex
 #
-# shapa's own system prompt is added to each harness by install.sh (`shapa
-# harness install`, mode append). --prompt-mode replace|default|skip is forwarded
-# to it; replace swaps the harness's own prompt for shapa's.
+# shapa's own system prompt is added to each harness by `shapa connect` (mode
+# append). --prompt-mode replace|default|skip is forwarded to it; replace swaps
+# the harness's own prompt for shapa's.
 #
 # Env overrides:
 #   SHAPA_REF=main            git ref to install from
@@ -61,9 +61,9 @@ have curl    || die "curl is required."
 WITH_SEMANTIC=0
 WITH_MCP=0
 PROMPTED_OR_SKIPPED=0
-MCP_WIRE=""     # "" = defer to install.sh's own auto logic; "--mcp"/"--no-mcp" pins it
-HARNESS_ARG=""  # forwarded as install.sh's --harness (its own default: claude)
-PROMPT_ARG=""   # forwarded as install.sh's --prompt-mode (its own default: append)
+MCP_WIRE=""     # "--no-mcp" leaves the MCP registration out; anything else wires it
+HARNESS_ARG=""  # forwarded as connect's --harness (default: every detected harness)
+PROMPT_ARG=""   # forwarded as connect's --prompt-mode (default: append)
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -106,11 +106,6 @@ if [ "$PROMPTED_OR_SKIPPED" -eq 0 ]; then
   fi
 fi
 
-# Saying yes to the MCP extra (flag, env var, or the prompt above) also
-# wires it into install.sh by default - an explicit --mcp/--no-mcp always
-# wins over this inference, checked first in the arg loop.
-if [ "$WITH_MCP" -eq 1 ] && [ -z "$MCP_WIRE" ]; then MCP_WIRE="--mcp"; fi
-
 # Package spec: install from the git ref, folding in whatever extras were
 # chosen above (comma-joined - pip/pipx read `pkg[a,b] @ url` as one extras
 # list, not two separate installs).
@@ -145,8 +140,7 @@ have shapa || die "install finished but 'shapa' is not on PATH. Add your user
   bin dir to PATH (pipx: 'pipx ensurepath') and re-run, or use SHAPA_NO_HOOKS=1."
 
 # Every install/update ends by checking each known wiki against the newly
-# installed format (shapa-backend-spec.md §11). install.sh runs this itself;
-# the two early exits below skip install.sh, so they run it here.
+# installed format (shapa-backend-spec.md section 11).
 upgrade_check() {
   say "checking every known wiki against this shapa's format:"
   if shapa upgrade --all --check; then
@@ -156,39 +150,24 @@ upgrade_check() {
   fi
 }
 
-# --- 2. wire the Claude Code hooks + default wiki ---------------------------
+# --- 2. wire every detected harness, create the default wiki -----------------
 if [ "${SHAPA_NO_HOOKS:-0}" = "1" ]; then
-  say "tool installed; skipping hook wiring (SHAPA_NO_HOOKS=1)."
-  say "Wire later with: curl -fsSL ${RAW}/${REF}/install.sh | bash"
+  say "tool installed; skipping harness wiring (SHAPA_NO_HOOKS=1)."
+  say "Wire later with: shapa connect --all"
   upgrade_check
   exit 0
 fi
 
-if ! have jq; then
-  say "jq not found - it is required to wire hooks."
-  say "Install jq, then run: curl -fsSL ${RAW}/${REF}/install.sh | bash"
-  say "The 'shapa' tool itself is installed and usable now."
-  upgrade_check
-  exit 0
-fi
-
-say "wiring Claude Code hooks (install.sh)..."
-INSTALL_SH="$(mktemp)"
-trap 'rm -f "$INSTALL_SH"' EXIT
-curl -fsSL "${RAW}/${REF}/install.sh" -o "$INSTALL_SH"
-# Pass --memory/--mcp/--no-mcp/--harness only when set, preserving a path
-# that may contain spaces (set -- is the POSIX-sh-safe way to build an argv
-# list without arrays).
+say "wiring the detected agent harnesses (shapa connect)..."
+# Arguments are added only when set, keeping a path with spaces whole (set --
+# is the POSIX-sh way to build an argv list without arrays).
 set --
 [ -n "${SHAPA_MEMORY:-}" ] && set -- --memory "$SHAPA_MEMORY"
-[ -n "$MCP_WIRE" ] && set -- "$@" "$MCP_WIRE"
-[ -n "$HARNESS_ARG" ] && set -- "$@" --harness "$HARNESS_ARG"
+[ "$MCP_WIRE" = "--no-mcp" ] && set -- "$@" --no-mcp
+if [ -z "$HARNESS_ARG" ] || [ "$HARNESS_ARG" = "all" ]; then set -- "$@" --all; else set -- "$@" --harness "$HARNESS_ARG"; fi
 [ -n "$PROMPT_ARG" ] && set -- "$@" --prompt-mode "$PROMPT_ARG"
-# install.sh finds the pipx-installed `shapa` on PATH; no clone needed. This
-# unconditionally connects/inits the GLOBAL default wiki (§3) even when cwd
-# has its own repo-local wiki, closing the "resolves to a wiki that doesn't
-# exist on disk" gap the empirical probe found.
-bash "$INSTALL_SH" "$@"
+shapa connect "$@" || say "shapa connect reported a problem (see above); the tool is installed, fix it and run: shapa connect --all"
+upgrade_check
 
 cat <<EOF
 
@@ -196,4 +175,5 @@ shapa is installed and wired.
   - Global memory (LLM rules) lives at the default wiki; browse it in Obsidian.
   - In any project:  cd <repo> && shapa init   (creates ./shapa, auto-resolved
     for every session run inside that repo).
+  - Check or undo:   shapa connect --check   /   shapa connect --uninstall
 EOF

@@ -6,7 +6,7 @@ the start, so the rules have to be handed back by the harness's own events:
 * Claude Code: ``SessionStart`` with ``source`` ``compact`` (``shapa bootstrap`` answers it with the lean reload
   instead of the whole session start), ``UserPromptSubmit`` (a task starts: the first prompt of a session whose
   start was never delivered, a prompt after an idle gap, or a prompt after a rule changed) and ``SubagentStart``
-  (a subagent has its own empty context). Wired by ``install.sh`` as ``shapa reload --hook``.
+  (a subagent has its own empty context). Wired by ``shapa connect`` as ``shapa reload --hook``.
 * Cursor: ``sessionStart``, ``preCompact`` (marks the conversation; Cursor documents no event after a
   compaction and no context output on ``preCompact``) and ``postToolUse`` (injects the reload once a mark is
   pending, or a rule changed). ``shapa reload hooks cursor`` prints the ``hooks.json`` to merge by hand.

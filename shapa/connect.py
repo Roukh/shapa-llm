@@ -108,12 +108,13 @@ class Opts:
     dry_run: bool = False
     check: bool = False
     uninstall: bool = False
-    prompt_mode: str = harness.DEFAULT_MODE   # append | replace | default | skip
+    prompt_mode: str | None = None       # append | replace | default | skip; None keeps the stored mode of each harness
     shapa: str | None = None
     no_auto_commit: bool = False
     no_mcp: bool = False
     no_host: bool = False
     no_install: bool = False
+    no_wiki: bool = False
     relocate_gitconfig: bool = False
     legacy: list[str] = field(default_factory=list)
     mcp_servers: list[str] = field(default_factory=list)
@@ -121,7 +122,7 @@ class Opts:
     follow_symlinks: bool = False
     memory: str | None = None
     runner: Callable | None = None       # run(argv, timeout) -> (rc, stdout, stderr); tests inject one
-    cwd: Path | None = None
+    repo: Path | None = None             # the repository whose git hooks are wired (default: the current directory)
 
 
 @dataclass
@@ -230,7 +231,7 @@ class Ctx:
     def policy(self):
         if self._policy is None:
             from shapa import policy as policymod
-            self._policy = policymod.load(self.opts.cwd or home())
+            self._policy = policymod.load(home())
         return self._policy
 
     def run(self, argv: list[str], timeout: int = 10) -> tuple[int, str, str]:
@@ -294,7 +295,7 @@ def normalize(name: str) -> str:
 
 def repo_with_wiki(ctx: Ctx) -> Path | None:
     """The git work tree of the directory connect runs in, when it has a wiki of its own (``.shapa`` or ``shapa``)."""
-    here = Path(ctx.opts.cwd or Path.cwd()).resolve()
+    here = Path(ctx.opts.repo or Path.cwd()).resolve()
     for d in (here, *here.parents):
         if (d / ".git").exists():
             return d if any((d / w / "AGENTS.md").is_file() for w in config.WIKI_DIRNAMES) else None
@@ -623,6 +624,7 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
     except BaseException:
         _rollback_prompt(prompt_results, before_prompt, ctx)
         raise
+    _ensure_wiki(ctx, reports)
     changed = ctx.fs.changed()
     for verb, path in changed:
         owner = _owner(reports, path)
@@ -671,6 +673,25 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
     if opts.check and any(r.changes for r in reports):
         status = 1
     return reports, status
+
+
+def _ensure_wiki(ctx: Ctx, reports: list[Report]) -> None:
+    """A machine with no global wiki gets one (``shapa init --global``), which the hooks need to say anything; one that
+    has a wiki is left alone. An uninstall never removes a wiki: it is the operator data."""
+    if ctx.opts.no_wiki or not reports:
+        return
+    target = Path(ctx.opts.memory).expanduser() if ctx.opts.memory else config.global_root()
+    if (target / config.WIKI_MARKER).is_file() and (not ctx.opts.memory or config.global_root() == target):
+        return
+    reports[0].changes.append(f"create the global wiki at {target} (shapa init --global)")
+    if not ctx.plan:
+        argv = [*shlex.split(ctx.invocation), "init", "--global", str(target)]
+
+        def do() -> None:
+            rc, _, err = ctx.run(argv, 60)
+            if rc != 0:
+                raise RuntimeError(f"exit {rc}: {err.strip()[:120]}")
+        ctx.actions.append(Action("init the global wiki", do))
 
 
 def _settings_files(ctx: Ctx, names: list[str]) -> list[Path]:
@@ -812,7 +833,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="print the diff, write nothing")
     p.add_argument("--check", action="store_true", help="exit 1 when anything differs from what a run would write")
     p.add_argument("--uninstall", action="store_true", help="put back every file byte for byte, or take shapa's entries out")
-    p.add_argument("--prompt-mode", choices=("append", "replace", "default", "skip"), default=harness.DEFAULT_MODE)
+    p.add_argument("--prompt-mode", choices=("append", "replace", "default", "skip"), default=None,
+                   help="the system prompt: append (the default for a harness not wired before), replace, default or skip")
     p.add_argument("--shapa", help="the command hooks use to start shapa (default: shapa on PATH, else installed with uv)")
     p.add_argument("--no-auto-commit", action="store_true", help="wire no `shapa commit --hook`")
     p.add_argument("--no-mcp", action="store_true", help="register no MCP server")
@@ -822,6 +844,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--relocate-gitconfig", action="store_true", help="move ~/.gitconfig to ~/.config/git/config (undone by --uninstall)")
     p.add_argument("--legacy", action="append", default=[], metavar="TEXT", help="a hook command containing TEXT is removed")
     p.add_argument("--memory", help="the global wiki to connect (default: the current one)")
+    p.add_argument("--no-wiki", action="store_true", help="do not create a global wiki when there is none")
+    p.add_argument("--repo", help="the repository whose git hooks are wired (default: the current directory)")
     p.add_argument("--allow-repo-config", action="store_true")
     p.add_argument("--follow-symlinks", action="store_true")
     p.add_argument("--json", action="store_true")
@@ -835,7 +859,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(2)
     opts = Opts(harnesses=args.harness, dry_run=args.dry_run, check=args.check, uninstall=args.uninstall,
                 prompt_mode=args.prompt_mode, shapa=args.shapa, no_auto_commit=args.no_auto_commit, no_mcp=args.no_mcp,
-                no_host=args.no_host, no_install=args.no_install, relocate_gitconfig=args.relocate_gitconfig, legacy=args.legacy, mcp_servers=args.mcp_server,
+                no_host=args.no_host, no_install=args.no_install, relocate_gitconfig=args.relocate_gitconfig, no_wiki=args.no_wiki, repo=Path(args.repo) if args.repo else None, legacy=args.legacy, mcp_servers=args.mcp_server,
                 allow_repo_config=args.allow_repo_config, follow_symlinks=args.follow_symlinks, memory=args.memory)
     reports, status = run(opts)
     if args.json:

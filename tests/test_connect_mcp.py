@@ -214,7 +214,7 @@ def test_an_unknown_server_name_is_refused_with_the_choices(on):
 
 
 def test_a_server_from_connect_toml_is_wired_and_one_whose_program_is_missing_is_skipped_and_said(on):
-    on.shapa.mkdir()
+    on.shapa.mkdir(exist_ok=True)
     (on.shapa / "connect.toml").write_text(
         'mcp_servers = ["alpha", "beta"]\n[servers.alpha]\ncommand = ["alpha-mcp", "--x"]\nharnesses = ["codex"]\n'
         '[servers.beta]\ncommand = ["beta-mcp"]\nrequires = ["no-such-program-anywhere"]\n')
@@ -228,7 +228,7 @@ def test_a_server_from_connect_toml_is_wired_and_one_whose_program_is_missing_is
                                   '[servers.x]\ncommand = ["a"]\nharnesses = ["nope"]\n', '[servers."bad name"]\ncommand = ["a"]\n',
                                   '[servers.shapa]\ncommand = ["a"]\n', '[servers.x]\ncommand = ["a\\nb"]\n'])
 def test_a_bad_server_in_connect_toml_is_refused_and_nothing_is_written(on, text):
-    on.shapa.mkdir()
+    on.shapa.mkdir(exist_ok=True)
     (on.shapa / "connect.toml").write_text('mcp_servers = ["x"]\n' + text if not text.startswith("servers = ") else text)
     before = on.snapshot()
     reports, status = go("codex")

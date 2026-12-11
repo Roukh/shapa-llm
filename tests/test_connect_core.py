@@ -68,7 +68,7 @@ def go(**kw):
 def test_a_harness_is_detected_by_its_binary_or_its_config_folder(fake):
     reports, status = go()
     assert status == 0 and reports[0].action == "skipped"  # nothing detected: nothing is written
-    assert not fake.shapa.exists()
+    assert not connect.state_path().exists()
     fake.stub("codex")
     fake.claude.mkdir()
     reports, status = go()
@@ -93,7 +93,7 @@ def test_a_dry_run_shows_the_diff_and_writes_nothing_at_all(fake):
     reports, status = go(dry_run=True)
     assert status == 0 and reports[0].action == "wired"
     assert '+  "wired": "shapa"' in reports[0].diff and "settings.json" in reports[0].changes[0]
-    assert fake.snapshot() == before and not fake.shapa.exists()
+    assert fake.snapshot() == before and not connect.state_path().exists()
 
 
 def test_check_is_clean_only_when_a_run_would_write_nothing(fake):
@@ -114,7 +114,7 @@ def test_check_writes_nothing_even_when_it_finds_a_difference(fake):
     fake.claude.mkdir()
     before = fake.snapshot()
     go(check=True)
-    assert fake.snapshot() == before and not fake.shapa.exists()
+    assert fake.snapshot() == before and not connect.state_path().exists()
 
 
 def test_a_second_run_changes_nothing_and_leaves_the_state_byte_identical(fake):
@@ -160,7 +160,7 @@ def test_a_file_edited_since_is_not_restored_over_the_edit(fake):
 
 def test_uninstall_with_nothing_recorded_does_nothing(fake):
     reports, status = go(uninstall=True)
-    assert status == 0 and not fake.shapa.exists()
+    assert status == 0 and not connect.state_path().exists()
 
 
 def test_a_dry_run_uninstall_writes_nothing(fake):
@@ -187,7 +187,7 @@ def test_a_symlinked_config_refuses_that_harness_names_the_file_and_the_other_is
 
 def test_a_broken_connect_toml_is_an_error_not_a_default(fake):
     fake.claude.mkdir()
-    fake.shapa.mkdir()
+    fake.shapa.mkdir(exist_ok=True)
     (fake.shapa / "connect.toml").write_text("legacy_hooks = [\n")
     before = fake.snapshot()
     reports, status = go()
@@ -195,7 +195,7 @@ def test_a_broken_connect_toml_is_an_error_not_a_default(fake):
 
 
 def test_a_non_list_legacy_setting_is_refused(fake):
-    fake.shapa.mkdir()
+    fake.shapa.mkdir(exist_ok=True)
     (fake.shapa / "connect.toml").write_text('legacy_hooks = "x"\n')
     ctx = connect.Ctx(opts())
     ctx.conf = connect.load_conf()
@@ -206,7 +206,7 @@ def test_a_non_list_legacy_setting_is_refused(fake):
 def test_a_held_lock_is_a_refusal_with_a_way_out(fake, monkeypatch):
     monkeypatch.setattr(harness, "LOCK_WAIT", 0.2)
     fake.claude.mkdir()
-    fake.shapa.mkdir()
+    fake.shapa.mkdir(exist_ok=True)
     fh = open(fake.shapa / "connect.lock", "a+")
     fcntl.flock(fh, fcntl.LOCK_EX)
     try:

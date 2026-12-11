@@ -687,7 +687,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--check", action="store_true", help="Change nothing; exit 1 if any wiki is behind.")
     parser.add_argument("--json", action="store_true", help="Machine-readable report.")
     parser.add_argument("--print-skill", action="store_true", dest="print_skill",
-                        help="Print the bundled shapa-upgrade SKILL.md (used by install.sh).")
+                        help="Print the bundled shapa-upgrade SKILL.md (used by shapa connect).")
     parser.add_argument("--import-memri", default=None, metavar="FILE", dest="import_memri",
                         help="Opt-in: import a memri JSON export (array of rule/issue/memory/"
                              "persona rows) into PATH's memory log - PATH defaults to the "

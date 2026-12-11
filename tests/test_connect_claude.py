@@ -315,3 +315,26 @@ def test_connect_with_the_prompt_is_one_install_and_uninstalls_byte_for_byte(on)
     assert on.snapshot() == first  # a second run: no diff at all
     reports, status = connect.run(connect.Opts(harnesses=["claude"], no_host=True, no_install=True, uninstall=True))
     assert status == 0 and on.snapshot() == before
+
+
+def test_the_scope_hook_is_the_one_the_scope_module_names_once_for_the_tools_and_once_for_the_prompt(on):
+    from shapa import scope
+
+    go()
+    s = on.settings()
+    pre = [(g["matcher"], h["command"]) for g in s["hooks"]["PreToolUse"] for h in g["hooks"]]
+    assert (scope.HOOK_TOOLS, scope.HOOK_COMMAND) in pre and pre.count((scope.HOOK_TOOLS, scope.HOOK_COMMAND)) == 1
+    assert hook_commands(s, "UserPromptSubmit").count(scope.HOOK_COMMAND) == 1
+
+
+def test_the_prune_pattern_connect_removes_is_the_one_doctor_flags(on):
+    from shapa import status
+
+    forms = ["shapa maintain --prune", "/home/u/.local/bin/shapa maintain --prune", "python3 -m shapa maintain --prune",
+             "SHAPA_MEMORY=/x/wiki shapa maintain --prune", "shapa maintain --verbose --prune", "shapa capture ; shapa maintain --prune"]
+    lookalikes = ["shapa maintain --dry-run", "shapa maintain --prune --dry-run", "shapa maintain --pruned", "echo shapa maintain",
+                  "/opt/other/tool maintain --prune"]
+    for form in forms:
+        assert status.is_prune_command(form) and connecthooks.is_prune(form), form
+    for other in lookalikes:
+        assert not status.is_prune_command(other) and not connecthooks.is_prune(other), other

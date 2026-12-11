@@ -90,5 +90,7 @@ def box(tmp_path, monkeypatch):
     from shapa import config
 
     monkeypatch.setattr(config, "CONFIG_FILE", b.shapa / "config.json")  # computed at import from the real home
+    (b.shapa / "memory").mkdir(parents=True)  # a machine that already has its global wiki
+    (b.shapa / "memory" / "AGENTS.md").write_text("# marker\n")
     monkeypatch.chdir(tmp_path)
     return b
