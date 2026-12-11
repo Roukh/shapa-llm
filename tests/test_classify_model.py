@@ -113,17 +113,17 @@ def test_the_prompt_names_the_fixed_actions_and_the_real_services_and_folders_an
     assert "never" in prompt.lower() or "only" in prompt.lower()
 
 
-def test_it_is_bounded_in_calls_and_records_and_survives_a_failing_runner(repo, monkeypatch):
+def test_it_is_bounded_in_calls_and_survives_a_failing_runner(repo, monkeypatch):
     c = repo.conn(repo.wiki)
     for i in range(40):
         vague(c, f"Always check number {i} twice before you say a thing is done, and then once more")
     c.close()
     monkeypatch.setattr(classify, "MODEL_BATCH", 10)
-    monkeypatch.setattr(classify, "MODEL_MAX_RECORDS", 25)
+    monkeypatch.setattr(classify, "MODEL_MAX_CALLS", 3)
     fake = Fake("{}")
     rep = run(repo, fake)
-    assert len(fake.prompts) == 3 and rep.model["asked"] == 25 and rep.model["calls"] == 3      # 25 records, batches of 10
-    assert any("more than the model pass reads" in n for n in rep.notes)
+    assert len(fake.prompts) == 3 and rep.model["asked"] == 30 and rep.model["calls"] == 3      # 3 calls of 10 records
+    assert rep.model["remaining"] == 10 and any("model pass stopped after 3 calls" in n for n in rep.notes)
 
     def boom(prompt, timeout=None):
         raise OSError("claude is gone")
@@ -185,6 +185,7 @@ def test_a_record_the_model_left_unclear_is_not_asked_again_until_its_text_chang
 
 class _Done:
     stdout = '{"R1": {"action": "test"}}'
+    returncode = 0
 
 
 def _capture(monkeypatch):
@@ -222,6 +223,15 @@ def test_the_claude_call_has_every_tool_and_mcp_server_off_and_runs_clean(monkey
     assert not [k for k in env if any(w in k.upper() for w in ("TOKEN", "KEY", "SECRET", "PASSWORD"))]
     assert not any("sk-super-secret-value" in v for v in env.values())
     assert env["HOME"] == str(tmp_path) and "PATH" in env
+
+
+def test_a_call_that_exits_non_zero_is_a_failure_not_an_answer(monkeypatch):
+    class Failed:
+        stdout, returncode = "", 1
+
+    monkeypatch.setattr(classify.subprocess, "run", lambda argv, **kw: Failed())
+    with pytest.raises(classify.subprocess.SubprocessError):
+        classify.claude_runner("p", 5)
 
 
 def test_the_scratch_directory_is_removed_after_the_call(monkeypatch):
