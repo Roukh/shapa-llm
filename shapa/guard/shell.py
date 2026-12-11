@@ -25,6 +25,7 @@ from shapa.guard.event import PATCH_START, Event
 from shapa.guard.facts import Budget, Fact, inside
 from shapa.guard.files import analyze as _analyze_files
 from shapa.guard.packs import PackError
+from shapa.guard.scope import is_protected
 
 MAX_DEPTH = 6          # nested shell -c, eval, $( ) and find -exec levels
 MAX_SEGMENTS = 20000   # commands read in one call
@@ -529,6 +530,7 @@ class _Tables:
         self.wrappers = _table(tables, "process_wrappers")
         self.data_consumers = set(_table(tables, "heredoc_data")["names"])
         self.writers = _table(tables, "writers")
+        self.containers = set(_table(tables, "container_clis")["names"])
 
     def tool(self, word: str) -> str:
         name = Path(word).name
@@ -610,7 +612,8 @@ class _Scan:
             self.budget.check()
             self.facts.append(Fact("shell.write", {
                 "path": candidate, "raw": raw, "via": via, "create": create, "recursive": recursive,
-                "root_delete": bool(root_delete and candidate == path)}))
+                "root_delete": bool(root_delete and candidate == path),
+                "protected": is_protected(candidate, self.event.protected, ancestors=recursive or not create)}))
 
     # -- command lines -----------------------------------------------------------------------------------------
 
@@ -647,9 +650,13 @@ class _Scan:
         t = self.t
         effective, replace, via_xargs = cwd, set(), False
         while words:
+            self.budget.check()
             name = Path(words[0]).name
             if ASSIGNMENT_RE.match(words[0]):
-                words.pop(0)
+                count = 1  # a run of assignments is dropped in one slice, not one pop(0) each
+                while count < len(words) and ASSIGNMENT_RE.match(words[count]):
+                    count += 1
+                del words[:count]
             elif name in ("command", "env", "builtin"):
                 words.pop(0)
                 while words and words[0].startswith("-"):
@@ -834,8 +841,52 @@ class _Scan:
         if name == "find":
             self.find(args, effective, depth)
             return cwd
+        if name in t.containers:
+            self.container(args, effective)
+            return cwd
         self.writers(name, args, effective, replace)
         return cwd
+
+    def container(self, args: list, cwd) -> None:
+        """A bind mount (-v SRC:DST, --volume, --mount type=bind,source=SRC) gives the container the same reach
+        as the agent has on SRC, so a host SRC is written like any other path."""
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            index += 1
+            volume = mount = None
+            if arg in ("-v", "--volume"):
+                volume = args[index] if index < len(args) else None
+                index += 1
+            elif arg.startswith("--volume="):
+                volume = arg.split("=", 1)[1]
+            elif arg == "--mount":
+                mount = args[index] if index < len(args) else None
+                index += 1
+            elif arg.startswith("--mount="):
+                mount = arg.split("=", 1)[1]
+            elif arg.startswith("-v") and len(arg) > 2 and arg[2] != "=":
+                volume = arg[2:]
+            elif is_short(arg) and arg[1:].isalpha() and arg.endswith("v"):  # a cluster such as -itv SRC:DST
+                volume = args[index] if index < len(args) else None
+                index += 1
+            if volume is not None:
+                self.bind_source(volume.split(":")[0] if ":" in volume else None, volume, cwd)
+            if mount is not None:
+                fields = {}
+                for part in mount.split(","):
+                    key, _, value = part.partition("=")
+                    fields[key.strip()] = value
+                if _dynamic(mount):
+                    self.dynamic(mount[:80], "a docker mount", "shell expansion")
+                elif fields.get("type", "volume") == "bind":
+                    self.bind_source(fields.get("source") or fields.get("src"), mount, cwd)
+
+    def bind_source(self, source, whole: str, cwd) -> None:
+        if _dynamic(whole):
+            return self.dynamic(whole[:80], "a docker mount", "shell expansion")
+        if source and (source.startswith(("/", "./", "../", "~")) or re.match(r"^[A-Za-z]:[\\/]", source)):
+            self.write(source, cwd, "a docker bind mount", create=True)
 
     def change_dir(self, name: str, args: list, cwd, cdpath: bool):
         if name == "popd" or "-" in args:

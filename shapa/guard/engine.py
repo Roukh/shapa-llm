@@ -51,7 +51,7 @@ def _evaluate(event: Event, loaded: packmod.PackSet, budget: Budget) -> Decision
             hits = [fact.attrs for fact in found if fact.kind == rule.fact and _matches(rule, event, fact)]
         if not hits:
             continue
-        verdict = Decision(rule.decision, packmod.render_reason(rule, {"root": event.roots[0], **hits[0]}), rule.id)
+        verdict = Decision(rule.decision, packmod.render_reason(rule, {"root": event.roots[0], "roots": ", ".join(event.roots), **hits[0]}), rule.id)
         if verdict.verdict == DENY:
             return verdict
         winner = winner or verdict

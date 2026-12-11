@@ -10,7 +10,7 @@ kind = ["write", "shell"]
 fact = "file.write"
 outside_roots = "path"
 decision = "deny"
-reason = "Write outside the allowed workspace: {path}. An agent writes only inside the directory its session was launched in ({root}); to work elsewhere, the operator launches a session there."
+reason = "Write outside the allowed workspace: {path}. An agent writes only inside the directory its session was launched in and the roots the operator granted ({roots}); to work elsewhere, the operator launches a session there."
 
 [[rule]]
 id = "core.patch-unreadable"
@@ -18,3 +18,11 @@ kind = ["write", "shell"]
 fact = "file.patch_unreadable"
 decision = "deny"
 reason = "The patch cannot be checked: {detail}, so what it touches cannot be verified."
+
+[[rule]]
+id = "core.protected-path"
+kind = ["write", "shell"]
+fact = "file.write"
+where = { protected = [true] }
+decision = "deny"
+reason = "{path} holds the operator's guard policy or the pointer to the global wiki; only the operator edits it."

@@ -104,10 +104,10 @@ def test_unknown_harness_is_malformed():
 
 def test_roots_are_the_launch_directory(tmp_path, monkeypatch):
     got = ev.normalize("claude", claude("Bash", {"command": "ls"}, tmp_path / "sub"))
-    assert got.roots == (str(tmp_path / "sub"),)
+    assert got.roots[0] == str(tmp_path / "sub")
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
     got = ev.normalize("claude", claude("Bash", {"command": "ls"}, tmp_path / "sub"))
-    assert got.roots == (str(tmp_path),)
+    assert got.roots[0] == str(tmp_path)
 
 
 # --- decide ----------------------------------------------------------------------------------

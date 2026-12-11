@@ -91,10 +91,10 @@ def test_the_directory_a_shell_tool_names_is_where_the_command_runs(world):
 def test_a_pinned_launch_directory_survives_a_cd_in_an_earlier_call(world, monkeypatch):
     root, outside = world
     payload = {"tool_name": "Write", "tool_input": {"file_path": "x"}, "cwd": str(outside)}
-    assert ev.normalize("codex", payload).roots == (str(outside),)           # unpinned: the call's own directory
+    assert ev.normalize("codex", payload).roots[0] == str(outside)           # unpinned: the call's own directory
     monkeypatch.setenv("SHAPA_PROJECT_DIR", str(root))
     pinned = ev.normalize("codex", payload)
-    assert pinned.roots == (str(root),) and engine.decide(pinned).verdict == ev.DENY
+    assert pinned.roots[0] == str(root) and engine.decide(pinned).verdict == ev.DENY
 
 
 def test_sed_and_awk_programs_too_long_to_read_are_refused_quickly(world):

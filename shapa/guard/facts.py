@@ -15,9 +15,9 @@ from pathlib import Path
 
 #: fact kind -> its attributes. Paths are resolved (symlinks followed, ``..`` folded) before they get here.
 KNOWN: dict[str, tuple[str, ...]] = {
-    "file.write": ("path", "raw", "via"),
+    "file.write": ("path", "raw", "via", "protected"),
     "file.patch_unreadable": ("detail",),
-    "shell.write": ("path", "raw", "via", "create", "recursive", "root_delete"),
+    "shell.write": ("path", "raw", "via", "create", "recursive", "root_delete", "protected"),
     "shell.dynamic_write": ("raw", "via", "why"),
     "shell.dynamic_command": ("raw",),
     "shell.inline_code": ("interpreter", "flag"),

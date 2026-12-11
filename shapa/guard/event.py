@@ -13,10 +13,13 @@ kind needs (a shell call with no command, a write with no path) is *malformed*, 
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
+
+from shapa.guard import scope
 
 ALLOW, DENY, ASK = "allow", "deny", "ask"
 KINDS = ("shell", "write", "read", "search", "web", "mcp", "other")
@@ -45,6 +48,7 @@ class Event:
     paths: tuple[str, ...] = ()  # write kind, as sent
     patch: str | None = None     # write kind: an apply_patch envelope
     session: str = ""
+    protected: tuple[str, ...] = ()  # files no write may touch, resolved
 
 
 # Tool name (lower case) -> kind, per harness. Lower case because OpenCode names tools in lower case and the
@@ -144,6 +148,15 @@ def default_roots(cwd: str) -> tuple[str, ...]:
 
 
 def normalize(harness: str, payload) -> Event:
+    """The event a payload describes, with the roots a write may land in and the files no write may touch."""
+    event = _normalize(harness, payload)
+    try:
+        return dataclasses.replace(event, roots=scope.write_roots(event.roots), protected=scope.protected_paths())
+    except scope.PolicyError as error:
+        raise Malformed(str(error)) from None
+
+
+def _normalize(harness: str, payload) -> Event:
     if harness not in HARNESSES:
         raise Malformed(f"unknown harness {harness!r}")
     if not isinstance(payload, dict):

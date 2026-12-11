@@ -141,6 +141,10 @@ positionals = 0
 value_options = ["-u", "-C"]
 positionals = 0
 
+# Container CLIs: a bind mount gives the container the same read and write reach as the agent has on that host path.
+[tables.container_clis]
+names = ["docker", "podman", "docker-compose", "nerdctl"]
+
 # Commands whose heredoc or here-string is plain input: its lines are data, not commands. Any other command's
 # heredoc body is read as a script (an unknown consumer might run it). An unquoted body still has its $( ) and
 # backtick spans checked.
@@ -204,7 +208,15 @@ kind = ["shell"]
 fact = "shell.write"
 outside_roots = "path"
 decision = "deny"
-reason = "Write outside the allowed workspace: {path} ({via}). An agent writes only inside the directory its session was launched in ({root}); to work elsewhere, the operator launches a session there."
+reason = "Write outside the allowed workspace: {path} ({via}). An agent writes only inside the directory its session was launched in and the roots the operator granted ({roots}); to work elsewhere, the operator launches a session there."
+
+[[rule]]
+id = "shell.protected-path"
+kind = ["shell"]
+fact = "shell.write"
+where = { protected = [true] }
+decision = "deny"
+reason = "{path} ({via}) holds the operator's guard policy or the pointer to the global wiki, or a directory that does; only the operator edits it."
 
 [[rule]]
 id = "shell.delete-workspace-root"
