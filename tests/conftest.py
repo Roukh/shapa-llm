@@ -17,6 +17,7 @@ suite.
 import atexit
 import os
 import shutil
+import sys
 import tempfile
 
 import pytest
@@ -24,6 +25,11 @@ import pytest
 _REGISTRY_DIR = tempfile.mkdtemp(prefix="shapa-test-registry-")
 os.environ["SHAPA_REGISTRY"] = os.path.join(_REGISTRY_DIR, "wikis.json")
 atexit.register(shutil.rmtree, _REGISTRY_DIR, True)
+
+# A test that starts `python -m shapa` must run THIS checkout's code: in a worktree that shares a venv with
+# another checkout, the interpreter would otherwise import the other tree's install.
+_CHECKOUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ["PYTHONPATH"] = os.pathsep.join(p for p in (_CHECKOUT, os.environ.get("PYTHONPATH")) if p)
 
 _GIT_GLOBAL_DIR = tempfile.mkdtemp(prefix="shapa-test-git-global-")
 _GIT_GLOBAL_CONFIG = os.path.join(_GIT_GLOBAL_DIR, ".gitconfig")
@@ -80,6 +86,20 @@ def no_agent_above(monkeypatch):
     from shapa import policycmd
 
     monkeypatch.setattr(policycmd, "agent_above", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def dumpable_again():
+    """`shapa env run` makes its own process non-dumpable (shapa/envrun.py), and a test that calls it in-process
+    would leave the whole pytest process so: /proc/<pid>/environ and cmdline then read as root's, and the lifecycle
+    reaper's snapshot of this very process comes back empty."""
+    yield
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            ctypes.CDLL(None, use_errno=True).prctl(4, 1, 0, 0, 0)  # PR_SET_DUMPABLE
+        except (OSError, AttributeError):
+            pass
 
 
 @pytest.fixture(autouse=True)

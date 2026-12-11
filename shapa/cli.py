@@ -232,6 +232,17 @@ commands:
                  agent-started processes, sweep clears transcripts, caches
                  and rebuildable output daily (first run only reports); none
                  goes outside its root or touches a wiki (all take --dry-run)
+  env run|keys|ignore|scrub
+                 run a program with the repo's secret files in its environment,
+                 its output redacted (`env run [--env-file PATH] -- CMD...`);
+                 list the variable names only (`env keys`); keep secret files
+                 out of git (`env ignore`); operator-only transcript redaction
+                 (`env scrub`). `envrun` and `envkeys` are kept as aliases
+  tool install|status|rea|browser
+                 pinned third-party tools, their pins in a tool pack outside
+                 this repo: `rea` (binary analysis in a bubblewrap sandbox
+                 with a public-only proxy) and `browser` (a launcher with a
+                 pinned config, safe environment and a verb policy)
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)
@@ -604,6 +615,14 @@ def main(argv: list[str] | None = None) -> None:
 
         (partition.main_map if cmd == "map" else partition.main_partition)(rest)
         return
+    if cmd == "env":
+        from shapa import envtool
+
+        sys.exit(envtool.main(rest))
+    if cmd == "tool":
+        from shapa import tool
+
+        sys.exit(tool.main(rest))
     if cmd == "remote":
         from shapa import remote
 
