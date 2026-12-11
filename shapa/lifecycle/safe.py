@@ -99,9 +99,10 @@ def clean_chain(root: Path, path: Path) -> None:
             raise Refused(f"{walk} is a symlink")
 
 
-def guard(entry: Path, base: Path, root: Path) -> None:
+def guard(entry: Path, base: Path, root: Path, scan_wiki: bool = True) -> None:
     """Raise Refused unless `entry` is a direct child of `base`, `base` lies inside `root` through no symlink,
-    a symlink entry points back inside `root`, and nothing in `entry` is a wiki."""
+    a symlink entry points back inside `root`, and nothing in `entry` is a wiki (`scan_wiki` False checks the
+    entry's own name only: for rebuildable trees too large to scan)."""
     if entry.name in ("", ".", "..") or os.sep in entry.name:
         raise Refused(f"bad name {entry.name!r}")
     if entry.parent != base:
@@ -117,8 +118,19 @@ def guard(entry: Path, base: Path, root: Path) -> None:
         target = real(entry)
         if target != root and root not in target.parents:
             raise Refused(f"{entry} is a symlink leaving {root}")
-    elif holds_wiki(entry):
+    elif entry.name in WIKI_MARKS or (scan_wiki and holds_wiki(entry)):
         raise Refused(f"{entry} holds a wiki")
+
+
+def remove(entry: Path, base: Path, root: Path) -> None:
+    """Delete `entry` for good (a file, a symlink as a link, or a tree without following links) after
+    :func:`guard`. For disk sweeps, where moving to a trash would free nothing; the trees it removes are
+    rebuildable caches and transcripts, so only the entry's own name is checked for a wiki mark."""
+    guard(entry, base, root, scan_wiki=False)
+    if entry.is_symlink() or not entry.is_dir():
+        entry.unlink()
+    else:
+        shutil.rmtree(entry)
 
 
 def trash_dir(root: Path) -> Path:

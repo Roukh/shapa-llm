@@ -5,6 +5,7 @@ wiki's notes or ``shapa.db``. (``shapa maintain --prune`` is the operator's wiki
 
     shapa lifecycle prune --session-start|--stop|--session-end|--dry-run
     shapa lifecycle reap  --session-start|--stop|--session-end|--dry-run
+    shapa lifecycle sweep --session-start|--now|--dry-run|--apply
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from __future__ import annotations
 import importlib
 import sys
 
-COMMANDS = ("prune", "reap")
+COMMANDS = ("prune", "reap", "sweep")
 
 
 def main(argv: list[str]) -> None:

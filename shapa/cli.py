@@ -216,11 +216,12 @@ commands:
                  the standing rules come back at a task start and after a
                  context compaction (hooks of Claude Code and Cursor, MCP
                  tool `reload`); `log` lists each reload with its rule revs
-  lifecycle prune|reap
+  lifecycle prune|reap|sweep
                  hook-driven housekeeping: prune moves session scratch and
                  orphan dirs to a trash, reap stops this user's orphaned
-                 agent-started processes; neither goes outside its root or
-                 touches a wiki (both take --dry-run)
+                 agent-started processes, sweep clears transcripts, caches
+                 and rebuildable output daily (first run only reports); none
+                 goes outside its root or touches a wiki (all take --dry-run)
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)
