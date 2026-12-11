@@ -455,6 +455,14 @@ def _read_contradictions(explicit: dict, problems: list[str], where: str) -> Non
         problems.append(text)
 
 
+def check_layer(raw: dict, layer: str, path: str, base: str = "") -> list[str]:
+    """The problems the loader would find in *raw* as the file of *layer* (``shapa policy set`` asks before it
+    writes)."""
+    problems: list[str] = []
+    _read_values(raw, Layer(layer, path, base), problems)
+    return problems
+
+
 # --- merging -------------------------------------------------------------------------------------------
 
 class _State:

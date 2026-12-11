@@ -218,7 +218,7 @@ def _policy(raw: dict | None) -> tuple[list[str], list[str]]:
     return plain, tables
 
 
-def _carried(path: Path) -> dict:
+def carried_policy(path: Path) -> dict:
     """The policy keys of the file about to be rewritten. A file that cannot be read is never written over:
     the policy in it could not be kept."""
     raw = read_toml(path)
@@ -238,7 +238,7 @@ def dumps_global(cfg: dict, policy: dict | None = None) -> str:
     return "\n".join(out + tables) + "\n"
 
 
-def _write(path: Path, text: str) -> None:
+def write_file(path: Path, text: str) -> None:
     # A repo's wiki arrives with a clone: a symlink left at the temp name must never be written through.
     tmp = path.with_name(path.name + ".tmp")
     try:
@@ -250,12 +250,13 @@ def _write(path: Path, text: str) -> None:
         raise HierarchyError(f"cannot write {path} ({type(exc).__name__})") from None
 
 
-def save_global(root, cfg: dict) -> None:
+def save_global(root, cfg: dict, policy: dict | None = None) -> None:
+    """Write the global config. The policy sections of the file stay as they are unless *policy* replaces them."""
     problems = check(cfg)
     if problems:
         raise HierarchyError(problems[0])
     path = Path(root if root is not None else config.global_root()) / CONFIG_NAME
-    _write(path, dumps_global(cfg, _carried(path)))
+    write_file(path, dumps_global(cfg, carried_policy(path) if policy is None else policy))
 
 
 def load_repo(root) -> dict:
@@ -289,9 +290,15 @@ def dumps_repo(cfg: dict, policy: dict | None = None) -> str:
     return "\n".join(out + plain + tables) + "\n"
 
 
-def save_repo(root, cfg: dict) -> None:
+def save_repo(root, cfg: dict, policy: dict | None = None) -> None:
     path = Path(root) / CONFIG_NAME
-    _write(path, dumps_repo(cfg, _carried(path)))
+    write_file(path, dumps_repo(cfg, carried_policy(path) if policy is None else policy))
+
+
+def dumps_policy(policy: dict) -> str:
+    """A file that holds only policy (a service folder's ``.shapa.toml``)."""
+    plain, tables = _policy(policy)
+    return "\n".join(["# shapa policy: edited by `shapa policy set`.", *plain, *tables]) + "\n"
 
 
 def init_repo(root, global_root=None) -> bool:

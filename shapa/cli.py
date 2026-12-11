@@ -172,6 +172,11 @@ commands:
   hierarchy level|type|group|link|unlink|store|show|check
                  how repos nest: level names, repo types and the tree are data in
                  <global wiki>/shapa.toml (limits enforced on write and by check)
+  policy show|check|set
+                 the policy in shapa.toml (guard, sandbox, hooks, mcp, devices;
+                 global, repo and service folder layers, tighten only): show
+                 the effective values and where each came from, check it, and
+                 (the operator, at a terminal) set a key
   repo type|stage|access [VALUE]
                  this repo's type, read_stage (the lowest device stage that may
                  read it on the hosted store) and global_access (the highest
@@ -549,6 +554,11 @@ def main(argv: list[str] | None = None) -> None:
         from shapa import reload
 
         reload.main(rest)
+        return
+    if cmd == "policy":
+        from shapa import policycmd
+
+        policycmd.main(rest)
         return
     if cmd in ("hierarchy", "repo"):
         from shapa import hierarchy
