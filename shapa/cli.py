@@ -28,7 +28,7 @@ from shapa import __version__, config, registry
 
 _SUBMODULES = (
     "bootstrap", "fetch", "capture", "save", "maintain", "heartbeat", "score",
-    "validate", "serve", "mcp", "upgrade", "get", "status", "commit", "update",
+    "validate", "serve", "mcp", "upgrade", "get", "status", "commit", "update", "batch",
 )
 
 #: Docs shipped with the tool and installed into a wiki by ``shapa init``:
@@ -124,6 +124,18 @@ commands:
                  the second-factor enrolment at your terminal), sync
                  wikis that already sync, then doctor; exit 0 only if
                  nothing failed
+  batch FILE [--dry-run] [--stop-on-error] [--json]
+                 run a file of shapa commands, one per line, in this process
+                 (no shell, no expansion, no other program): how a sandboxed
+                 helper hands its wiki changes to the orchestrator. The whole
+                 file is checked before any line runs and refused if a line is
+                 not a plain `shapa ...` command, has a shell operator, a `$`
+                 or backtick outside single quotes, runs `batch`, or is the
+                 operator's (connect, update, policy set, harness install,
+                 remote devices|totp|wikis --delete, stage set, skill
+                 activate, --prune ...). A failing line is reported and the
+                 run goes on unless --stop-on-error. Exit 0 clean, 1 a line
+                 failed, 2 file refused; --dry-run only checks
   ledger ...     the work ledger (format 4): features (a new capability:
                  branch + PR), jobs (one commit, subject `J<n>:`; fixes
                  stand alone on a batch branch), tasks; claim, close,
