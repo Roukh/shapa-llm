@@ -99,8 +99,8 @@ def _install_hooks(s: str, h) -> dict:
     }
 
 
-def mcp_settings(sb: Sandbox, files_server: bool = False) -> dict:
-    servers = {"shapa": {"command": str(sb.launcher), "args": ["mcp"]}}
+def mcp_settings(sb: Sandbox, files_server: bool = False, extra: dict | None = None) -> dict:
+    servers = {"shapa": {"command": str(sb.launcher), "args": ["mcp"]}, **(extra or {})}
     if files_server:  # the stand-in file tool of the guard test (drivers/fsmcp.py)
         servers["files"] = {"command": sys.executable, "args": [str(Path(__file__).with_name("fsmcp.py"))]}
     return {"mcpServers": servers}
@@ -120,15 +120,15 @@ def build_command(sb: Sandbox, *, prompt: str | None, model: str, max_turns: int
                   hooks: bool, harness_prompt_file: Path | None, stream_input: bool,
                   slash_commands: bool = False, guard: bool = False, extra_hooks: dict[str, list[str]] | None = None,
                   extra_allow: tuple[str, ...] = (), allowed: list[str] | None = None,
-                  disallowed: list[str] | None = None) -> list[str]:
-    """``allowed`` replaces the default allow list, ``extra_allow`` adds to whichever list is used, ``disallowed``
+                  disallowed: list[str] | None = None, mcp_extra: dict | None = None) -> list[str]:
+    """``mcp_extra`` adds MCP servers by name (the hosted Worker of H1), each allowed whole. ``allowed`` replaces the default allow list, ``extra_allow`` adds to whichever list is used, ``disallowed``
     adds a deny list."""
     root = sb.root
     (root / "settings.json").write_text(json.dumps(hook_settings(sb, hooks, extra_hooks, guard)), encoding="utf-8")
-    (root / "mcp.json").write_text(json.dumps(mcp_settings(sb, files_server=guard)), encoding="utf-8")
+    (root / "mcp.json").write_text(json.dumps(mcp_settings(sb, files_server=guard, extra=mcp_extra)), encoding="utf-8")
     allowed = [*(allowed if allowed is not None else [
         "Read", "Write", "Edit", "Glob", "Grep", "mcp__shapa", *(["mcp__files"] if guard else []),
-        "Bash(shapa:*)", "Bash(git:*)", "Bash(python3:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(mkdir:*)",
+        *(f"mcp__{n}" for n in (mcp_extra or {})), "Bash(shapa:*)", "Bash(git:*)", "Bash(python3:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(mkdir:*)",
         "Bash(mv:*)", "Bash(pytest:*)", "Bash(python3 -m pytest:*)"]), *extra_allow]
     cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-hook-events",
            "--setting-sources", "project", *([] if slash_commands else ["--disable-slash-commands"]),
@@ -173,7 +173,7 @@ def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, ou
                 max_budget: float = 1.5, timeout: int = 900, init_only: bool = False,
                 slash_commands: bool = False, guard: bool = False, extra_hooks: dict[str, list[str]] | None = None,
                 extra_allow: tuple[str, ...] = (), allowed: list[str] | None = None,
-                disallowed: list[str] | None = None) -> Run:
+                disallowed: list[str] | None = None, mcp_extra: dict | None = None) -> Run:
     """Run one session: the first prompt, then each further prompt after the previous turn's result."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if init_only:
@@ -185,7 +185,7 @@ def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, ou
     cmd = build_command(sb, prompt=prompts[0] if prompts else None, model=model, max_turns=max_turns,
                         max_budget=max_budget, hooks=hooks, harness_prompt_file=hp, stream_input=multi,
                         slash_commands=slash_commands, guard=guard, extra_hooks=extra_hooks, extra_allow=extra_allow,
-                        allowed=allowed, disallowed=disallowed)
+                        allowed=allowed, disallowed=disallowed, mcp_extra=mcp_extra)
     started = time.time()
     with open(err_path, "w", encoding="utf-8") as err:
         proc = subprocess.Popen(cmd, cwd=str(sb.project_dir(project)), env=session_env(sb), stdin=subprocess.PIPE,
