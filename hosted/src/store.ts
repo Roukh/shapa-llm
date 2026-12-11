@@ -26,7 +26,7 @@ import * as projectApi from "./projectapi.js";
 import * as tagApi from "./tagapi.js";
 import * as tasks from "./tasks.js";
 import { denyBaseline } from "./reach.js";
-import { type Profile, TOOL_NAMES, fromSpec, narrowWikis, profileKinds, toolAllowed } from "./profiles.js";
+import { type Profile, TOOL_NAMES, fromSpec, isWriteTool, narrowWikis, profileKinds, toolAllowed } from "./profiles.js";
 import { type CreateIn, type Kind, type PatchIn, type RecordWire, type Scope, type SyncResponseOut, nowIso } from "./records.js";
 import { Repo } from "./repo.js";
 import { migrate } from "./schema.js";
@@ -68,6 +68,8 @@ type Gate = { ok: true; d: Device } | { ok: false; code: ErrorCode; message: str
 export type DeviceListing = Device & { verify_expires: string | null };
 
 const RELOAD_LOG_PER_MINUTE = 30;
+/** The window of a profile's `writes_per_hour`: a sliding hour. */
+const WRITE_WINDOW_MS = 3_600_000;
 
 export class ShapaStore extends DurableObject<Env> {
   /** The unfiltered store. Operations never read it directly: they take the view of the device they serve (`act`). */
@@ -152,7 +154,34 @@ export class ShapaStore extends DurableObject<Env> {
     if (!toolAllowed(p, tool)) {
       return { ok: false, code: "forbidden", message: `this device's profile ${JSON.stringify(p!.name)} does not allow the tool ${JSON.stringify(tool)}` };
     }
+    if (p !== null && p.writes_per_hour !== null && isWriteTool(tool)) {
+      const wait = this.takeWrite(d.id, p.writes_per_hour);
+      if (wait > 0) {
+        return {
+          ok: false, code: "rate_limited", headers: { "Retry-After": String(wait) },
+          message: p.writes_per_hour === 0
+            ? `this device's profile ${JSON.stringify(p.name)} allows no writes`
+            : `this device's profile ${JSON.stringify(p.name)} allows ${p.writes_per_hour} writes an hour and they are used: try again in ${wait} seconds`,
+        };
+      }
+    }
     return { ok: true, d: p === null ? d : { ...d, wikis: narrowWikis(d.wikis, p) } };
+  }
+
+  /** Count one write attempt of this device against its hourly cap, in the transaction that admits it (so a burst of parallel
+   *  calls is counted one by one: the Durable Object runs this synchronously). Returns 0 when the attempt is counted, else the
+   *  seconds until the oldest write of the hour falls out of it. An attempt counts when it is made, whether the write then
+   *  succeeds or is refused for another reason, so a flood of failing writes spends the quota too. A refused attempt writes no row. */
+  private takeWrite(device: string, cap: number): number {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    sql.exec(`DELETE FROM write_log WHERE device = ? AND ts <= ?`, device, now - WRITE_WINDOW_MS);
+    if (cap === 0) return WRITE_WINDOW_MS / 1000;
+    const rows = sql.exec(`SELECT ts FROM write_log WHERE device = ? ORDER BY ts LIMIT 1`, device).toArray();
+    const used = Number(sql.exec(`SELECT COUNT(*) AS n FROM write_log WHERE device = ?`, device).one()["n"]);
+    if (used >= cap) return Math.max(1, Math.ceil((Number(rows[0]?.["ts"] ?? now) + WRITE_WINDOW_MS - now) / 1000));
+    sql.exec(`INSERT INTO write_log (device, ts) VALUES (?, ?)`, device, now);
+    return 0;
   }
 
   /** One operation as one device, in one transaction, through that device's view of the store. `op` is the tool this store
@@ -334,6 +363,7 @@ export class ShapaStore extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.events.prune();
       this.ctx.storage.sql.exec(`DELETE FROM refresh_seen WHERE ts < ?`, Date.now() - (REFRESH_MAX_AGE_S + 86_400) * 1000);
+      this.ctx.storage.sql.exec(`DELETE FROM write_log WHERE ts <= ?`, Date.now() - WRITE_WINDOW_MS);
       for (const d of this.devices.live()) {
         const at = Date.parse(d.verified_at);
         if (Date.now() - (Number.isFinite(at) ? at : Date.parse(d.created)) > PURGE_AFTER_DAYS * DAY_MS) {
