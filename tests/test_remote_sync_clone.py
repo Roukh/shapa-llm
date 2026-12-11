@@ -72,7 +72,7 @@ def test_a_clone_made_from_a_local_path_is_a_clone_even_when_it_is_not_nested(lo
 
 
 def test_a_local_path_origin_is_never_an_origin_to_send(wikis, tmp_path):
-    for url in ("/home/someone/projects/shapa-llm", "../shapa-llm", "./shapa-llm", "file:///home/someone/shapa-llm"):
+    for url in ("/home/user/projects/shapa-llm", "../shapa-llm", "./shapa-llm", "file:///home/user/shapa-llm"):
         (wikis.repo / ".git" / "config").write_text(f'[remote "origin"]\n\turl = {url}\n', encoding="utf-8")
         assert remotesync.git_origin(wikis.wiki) == "", url
     (wikis.repo / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:Roukh/shapa-llm.git\n', encoding="utf-8")
