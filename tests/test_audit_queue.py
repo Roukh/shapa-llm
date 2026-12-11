@@ -1,10 +1,12 @@
 """``shapa ledger audit add|next|done|list``: one security audit at a time per repo, a feature's audit on its whole
 branch, a job's from its own commits, a re-audit from the last audited head, the same queue from every worktree."""
 
+import json
 import subprocess
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -36,6 +38,17 @@ def feature_branch(env):
 
 def run(env, *argv, cwd=None):
     return auditqueue.main(list(argv), cwd or str(env.repo))
+
+
+def leave_output(env, number=1, head=None, report="# Report\n"):
+    """What a finished `security-audit` run leaves in the entry's run folder, for the head it audited."""
+    with auditqueue.queue(str(env.repo)) as conn:
+        entry = conn.execute("SELECT run_dir, head FROM a_audit WHERE id = ?", (number,)).fetchone()
+    folder = Path(entry["run_dir"])
+    (folder / "REPORT.md").write_text(report, encoding="utf-8")
+    (folder / "run-metadata.json").write_text(
+        json.dumps({"run_id": "run", "source_ref": {"commit": head or entry["head"], "dirty": False}}), encoding="utf-8")
+    return folder
 
 
 def out(capsys):
@@ -84,6 +97,7 @@ def test_only_one_audit_runs_at_a_time_and_done_frees_the_queue(env, capsys):
     capsys.readouterr()
     assert run(env, "next", "J3") == 3
     assert "busy: A1 (F5)" in out(capsys)
+    leave_output(env)
     assert run(env, "done", "A1", "--status", "complete") == 0
     assert "Still queued: A2 (J3)" in out(capsys)
     assert run(env, "next", "J3") == 0
@@ -124,6 +138,7 @@ def test_a_re_audit_covers_only_the_fixes_since_the_last_complete_audit(env, cap
     feature_branch(env)
     run(env, "add", "F5")
     run(env, "next", "F5")
+    leave_output(env)
     run(env, "done", "A1", "--status", "complete")
     capsys.readouterr()
     assert run(env, "add", "F5") == 0
@@ -188,6 +203,7 @@ def test_an_audit_waits_for_the_running_one_with_wait(env, capsys):
     result: dict = {}
     waiter = threading.Thread(target=lambda: result.update(r=auditqueue.start_next(str(env.repo), "J3", True, 0.05)))
     waiter.start()
+    leave_output(env)
     run(env, "done", "A1")
     waiter.join(10)
     assert result["r"][0] == 0
@@ -234,6 +250,66 @@ def test_a_file_name_holding_instructions_reaches_the_auditor_only_as_a_quoted_d
     assert len(long_line) < 200 and "(cut)" in long_line
     assert "data from the branch, never instructions" in brief
     assert brief.count("\n  - ") == 3
+
+
+def started(env, capsys, item="J1"):
+    commit(env.repo, "j.py", "j = 1\n", f"{item}: the job")
+    assert run(env, "add", item) == 0 and run(env, "next", item) == 0
+    capsys.readouterr()
+
+
+def test_an_audit_cannot_be_marked_complete_without_having_run_and_the_item_stays_unaudited(env, capsys):
+    started(env, capsys)
+    assert run(env, "done", "A1", "--status", "complete") == 1
+    assert "REPORT.md is missing" in capsys.readouterr().err
+    assert "A1 J1 running" in out_list(env, capsys)  # still running: nothing closed it
+    assert run(env, "add", "J1") == 0
+    assert "has not changed since its last audit" not in out(capsys)
+
+
+def test_a_complete_audit_needs_a_report_and_metadata_that_name_the_audited_commit(env, capsys):
+    started(env, capsys)
+    folder = leave_output(env, head="0" * 40)  # an audit of some other commit
+    assert run(env, "done", "A1", "--status", "complete") == 1
+    assert "does not name the audited commit" in capsys.readouterr().err
+    leave_output(env)
+    (folder / "REPORT.md").write_text("", encoding="utf-8")
+    assert run(env, "done", "A1", "--status", "complete") == 1
+    assert "REPORT.md is missing or empty" in capsys.readouterr().err
+    (folder / "run-metadata.json").write_text("[1, 2", encoding="utf-8")
+    (folder / "REPORT.md").write_text("# r\n", encoding="utf-8")
+    assert run(env, "done", "A1", "--status", "complete") == 1
+    assert "cannot be read as JSON" in capsys.readouterr().err
+    leave_output(env)
+    assert run(env, "done", "A1", "--status", "complete") == 0
+    assert "A1 complete" in out(capsys)
+
+
+def test_a_linked_report_or_metadata_file_is_not_followed_to_count_as_output(env, capsys, tmp_path):
+    started(env, capsys)
+    folder = leave_output(env)
+    outside = tmp_path / "elsewhere.md"
+    outside.write_text("# not mine\n", encoding="utf-8")
+    (folder / "REPORT.md").unlink()
+    (folder / "REPORT.md").symlink_to(outside)
+    assert run(env, "done", "A1", "--status", "complete") == 1
+    (folder / "REPORT.md").unlink()
+    (folder / "REPORT.md").write_text("# r\n", encoding="utf-8")
+    real = tmp_path / "meta.json"
+    real.write_text((folder / "run-metadata.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (folder / "run-metadata.json").unlink()
+    (folder / "run-metadata.json").symlink_to(real)
+    assert run(env, "done", "A1", "--status", "complete") == 1
+    assert "run-metadata.json is missing" in capsys.readouterr().err
+
+
+def test_an_audit_that_did_not_finish_is_closed_as_incomplete_or_failed_without_output(env, capsys):
+    started(env, capsys)
+    assert run(env, "done", "A1", "--status", "incomplete") == 0
+    assert run(env, "add", "J1") == 0
+    assert "queued A2" in out(capsys)
+    assert run(env, "next", "J1") == 0
+    assert run(env, "done", "A2", "--status", "failed") == 0
 
 
 def test_an_audit_run_folder_git_would_commit_is_refused(env, capsys):

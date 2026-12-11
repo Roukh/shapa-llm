@@ -18,6 +18,8 @@ start. Losing the index loses the queue, not the audits. Runs are written under 
     next ITEM [--wait] [--poll SECONDS]     start ITEM's audit when none is running and print the brief:
                                             exit 0 started, 3 busy, 4 nothing queued for ITEM
     done ID [--status complete|incomplete|failed]
+                                            complete needs the run folder's REPORT.md and a run-metadata.json
+                                            whose source_ref names the audited commit; otherwise refused
     list
 
 A running entry older than :data:`STALE_HOURS` is marked stale, so a dead auditor never blocks the queue. Each
@@ -29,7 +31,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import re
+import stat
 import sqlite3
 import subprocess
 import sys
@@ -42,6 +46,7 @@ POLL_SECONDS = 30
 KEEP_FINISHED = 50
 MAX_PENDING = 100
 LISTED_FILES = 40
+ARTIFACT_MAX = 1024 * 1024  # bytes of run-metadata.json read
 NAME_CAP = 120  # characters of one file name that reach the brief
 ITEM_LOG_DEPTH = 500
 GIT_TIMEOUT_S = 20
@@ -306,11 +311,56 @@ def brief(entry, files: list[str]) -> str:
             "regression test." + (file_block(files) if entry["base"] else ""))
 
 
+def _regular(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode)
+
+
+def output_problem(run_dir: str | None, head: str | None) -> str | None:
+    """Why a run folder is not the output of a finished audit of *head*, or None. The audit skill leaves REPORT.md and
+    a run-metadata.json whose source_ref names the commit it reviewed; a folder without them, or naming another
+    commit, is an audit that did not run (or ran on something else), and a link is never followed."""
+    if not run_dir or not head:
+        return "the entry has no run folder or no audited commit"
+    folder = Path(run_dir)
+    try:
+        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+            return f"{run_dir} is not a directory"
+    except OSError:
+        return f"{run_dir} does not exist"
+    report, meta = folder / "REPORT.md", folder / "run-metadata.json"
+    if not _regular(report) or os.lstat(report).st_size == 0:
+        return "REPORT.md is missing or empty"
+    if not _regular(meta):
+        return "run-metadata.json is missing"
+    try:
+        descriptor = os.open(meta, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as handle:
+            raw = handle.read(ARTIFACT_MAX + 1)
+        data = json.loads(raw.decode("utf-8")) if len(raw) <= ARTIFACT_MAX else None
+    except (OSError, ValueError):
+        return "run-metadata.json cannot be read as JSON"
+    named = json.dumps(data.get("source_ref")) if isinstance(data, dict) else ""
+    if head[:12] not in named:
+        return f"run-metadata.json does not name the audited commit {head[:12]} in source_ref"
+    return None
+
+
 def done(conn, entry_id: str, status: str) -> tuple[int, str]:
     if not ID_RE.match(entry_id):
         raise AuditError(f"{entry_id!r} is not an audit id (A3)")
     number = int(entry_id[1:])
     with transaction(conn):
+        if status == "complete":  # only an audit that left its output can close an item as audited
+            entry = conn.execute("SELECT run_dir, head FROM a_audit WHERE id=? AND state='running'", (number,)).fetchone()
+            problem = output_problem(entry["run_dir"], entry["head"]) if entry else None
+            if problem:
+                raise AuditError(f"{entry_id} is not marked complete: {problem}. A finished audit leaves REPORT.md and "
+                                 "run-metadata.json (source_ref) in its output directory; if the audit did not finish, "
+                                 "use --status incomplete or failed.")
         changed = conn.execute("UPDATE a_audit SET state=?, finished=? WHERE id=? AND state='running'",
                                (status, _now().isoformat(), number)).rowcount
         if not changed:
