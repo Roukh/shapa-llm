@@ -303,6 +303,7 @@ class Policy:
     violations: tuple[Violation, ...]
     allow_loosen: tuple[str, ...] = ()
     configured: bool = False  # some layer file holds policy keys: the operator has opted in
+    root: str = ""            # the repo root the write roots are relative to
 
     @property
     def preset(self) -> str:
@@ -555,19 +556,60 @@ def _floor_device_presets(state: _State) -> None:
 
 # --- finding the layers ----------------------------------------------------------------------------------
 
-def _layers(cwd: Path, problems: list[str]) -> list[Layer]:
+def _wiki_at(folder: Path) -> Path | None:
+    """The wiki folder directly in *folder* (``.shapa`` before the legacy ``shapa``), marker file present."""
+    for dirname in config.WIKI_DIRNAMES:
+        try:
+            if (folder / dirname / config.WIKI_MARKER).is_file():
+                return folder / dirname
+        except OSError:
+            continue
+    return None
+
+
+def _repo_wiki(here: Path, problems: list[str]) -> tuple[Path | None, Path]:
+    """The repo's wiki and the repo root for a session in *here*.
+
+    The root is the git top level, not the nearest folder that holds a wiki marker: a marker is one file an agent
+    can write anywhere, and the nearest one would take the repo layer (and every service layer above it) out of
+    the policy without a word. A wiki folder below the top level, or one that is a symbolic link, is a problem
+    (the policy then fails closed). Without git the nearest marker is all there is to go on."""
+    top = config._git_toplevel(here)
+    if top is None:
+        wiki = config.discover(here)
+        return wiki, (wiki.parent if wiki is not None else here)
+    folders = [d for d in (here, *here.parents) if d != top and top in d.parents]
+    for folder in folders:
+        for dirname in config.WIKI_DIRNAMES:
+            candidate = folder / dirname
+            if _wiki_at(folder) is not None or candidate.is_symlink():
+                problems.append(f"{candidate}: a wiki folder inside the repo below its root ({top}); a repo has one "
+                                "wiki, at its top, so this one is ignored and the policy cannot be trusted")
+                break
+    for dirname in config.WIKI_DIRNAMES:
+        if (top / dirname).is_symlink():
+            problems.append(f"{top / dirname} is a symbolic link, which is not followed: the repo wiki must be "
+                            "a folder in the checkout")
+    at_top = _wiki_at(top)
+    if at_top is not None:
+        return at_top.resolve(), top
+    wiki = config.discover(top)  # a wiki above the checkout (the global one, or a parent folder's)
+    return wiki, (wiki.parent if wiki is not None else top)
+
+
+def _layers(cwd: Path, problems: list[str]) -> tuple[list[Layer], Path]:
+    """The layer files for a session in *cwd* and the repo root they are relative to."""
     found: list[Layer] = []
     global_file = Path(config.global_root()) / hierarchy.CONFIG_NAME
     if os.path.lexists(global_file):
         found.append(Layer("global", str(global_file)))
-    wiki = config.discover(cwd)
+    wiki, root = _repo_wiki(cwd, problems)
     try:
         in_global = wiki is not None and wiki.resolve() == Path(config.global_root()).resolve()
     except OSError:
         in_global = True
     if wiki is None or in_global:
-        return found
-    root = wiki.parent
+        return found, cwd
     repo_file = wiki / hierarchy.CONFIG_NAME
     if os.path.lexists(repo_file):
         found.append(Layer("repo", str(repo_file)))
@@ -577,7 +619,7 @@ def _layers(cwd: Path, problems: list[str]) -> list[Layer]:
     try:
         parts = cwd.relative_to(root).parts
     except ValueError:
-        return found
+        return found, root
     if len(parts) > MAX_DEPTH:
         problems.append(f"{cwd}: more than {MAX_DEPTH} folders below the repo root, so the service files "
                         "on the way cannot be read")
@@ -586,7 +628,42 @@ def _layers(cwd: Path, problems: list[str]) -> list[Layer]:
         folder = root.joinpath(*parts[:i])
         if os.path.lexists(folder / SERVICE_FILE):
             found.append(Layer("service", str(folder / SERVICE_FILE), "/".join(parts[:i])))
-    return found
+    return found, root
+
+
+def _root_problem(root: Path, rel: str) -> str | None:
+    """Why the write root *rel* (relative to the repo root) cannot be trusted: a symbolic link anywhere on the
+    way, or a real path that leaves the repo. The sandbox binds what a path points to, so a root that is a link
+    to a credential folder would be a narrowing in name only."""
+    if rel in ("", "."):
+        return None
+    current = root
+    for part in rel.split("/"):
+        current = current / part
+        if os.path.islink(current):
+            return f"sandbox.allow_write {rel!r}: {part} is a symbolic link, which is not followed"
+    try:
+        real, base = os.path.realpath(root / rel), os.path.realpath(root)
+    except (OSError, ValueError):
+        return f"sandbox.allow_write {rel!r} cannot be resolved"
+    if real != base and not real.startswith(base + os.sep):
+        return f"sandbox.allow_write {rel!r} resolves outside the repo ({real})"
+    return None
+
+
+def _drop_unsafe_roots(read: _Read, root: Path, problems: list[str]) -> None:
+    """Take the write roots a layer names that cannot be trusted out of what is merged, and say why."""
+    roots = read.explicit.get("sandbox.allow_write")
+    if not roots:
+        return
+    kept = []
+    for rel in roots:
+        why = _root_problem(root, rel)
+        if why:
+            problems.append(f"{_where(read.layer)}: {why}")
+        else:
+            kept.append(rel)
+    read.explicit["sandbox.allow_write"] = tuple(kept)
 
 
 def load(cwd=None) -> Policy:
@@ -596,9 +673,9 @@ def load(cwd=None) -> Policy:
     problems: list[str] = []
     try:
         here = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
-        layers = _layers(here, problems)
+        layers, root = _layers(here, problems)
     except (OSError, RuntimeError, ValueError) as exc:
-        here, layers = None, []
+        layers, root = [], Path.cwd()
         problems.append(f"policy folders cannot be read ({type(exc).__name__})")
     state = _State()
     read_layers: list[Layer] = []
@@ -612,6 +689,7 @@ def load(cwd=None) -> Policy:
             read_layers.append(layer)
             continue
         read = _read_values(raw, layer, problems)
+        _drop_unsafe_roots(read, root, problems)
         configured = configured or any(k in raw for k in hierarchy.POLICY_KEYS)
         read_layers.append(layer)
         if layer.name == "global":
@@ -626,4 +704,4 @@ def load(cwd=None) -> Policy:
     return Policy(
         values=MappingProxyType(dict(state.values)), origins=MappingProxyType(dict(state.origins)),
         layers=tuple(read_layers), problems=tuple(problems), violations=tuple(state.violations),
-        allow_loosen=allow, configured=configured)
+        allow_loosen=allow, configured=configured, root=str(root))

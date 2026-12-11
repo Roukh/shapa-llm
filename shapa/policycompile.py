@@ -51,6 +51,7 @@ class Plan:
     required: bool
     network: str
     roots: tuple[str, ...]
+    root: str                           # the repo root the roots are relative to
     deny_read: tuple[str, ...]          # sandbox: globs and paths hidden from commands
     secret_globs: tuple[str, ...]       # workspace globs
     credential_homes: tuple[str, ...]   # home folders and files
@@ -99,7 +100,7 @@ def plan(policy: policymod.Policy, device: str) -> Plan:
     return Plan(
         guard=guard, fail_closed=policy.get("hooks.fail") == "closed", sandbox=sandbox,
         required=bool(policy.get("sandbox.required")), network=policy.get("sandbox.network"),
-        roots=policy.get("sandbox.allow_write"), deny_read=policy.get("sandbox.deny_read"),
+        roots=policy.get("sandbox.allow_write"), root=policy.root or os.getcwd(), deny_read=policy.get("sandbox.deny_read"),
         secret_globs=secret, credential_homes=creds, token_homes=token, settings_files=files, own_paths=_own_paths(),
         excluded=policy.get("sandbox.excluded_commands"), mcp_allow=policy.get("mcp.allow"),
         mcp_unlisted=policy.get("mcp.unlisted"),
@@ -163,7 +164,7 @@ def _ancestors(path: str) -> list[str]:
     return [*out, "/"]
 
 
-def _reaches(entry: str, protected: tuple[str, ...]) -> bool:
+def _reaches(entry: str, protected: tuple[str, ...], root: str = "") -> bool:
     """Does a sandbox write allow *entry* reach one of the protected paths? It does when it is the path, a folder
     holding it, something inside it, or a glob that names any of those, however it is spelled (``~``, ``//``,
     ``..``, a symlink, a wildcard). A relative entry that climbs out of its folder is taken to reach."""
@@ -171,7 +172,11 @@ def _reaches(entry: str, protected: tuple[str, ...]) -> bool:
     if e is None:
         return True
     if not os.path.isabs(e):
-        return False  # inside the project: the protected paths are in the home folder
+        # a relative entry is the project's: resolved against the repo root, so a link in it to the home folder
+        # is judged by where it leads
+        if not root:
+            return False
+        e = os.path.realpath(os.path.join(root, e))
     inside = _static(e)
     for pattern in protected:
         p = os.path.normpath(os.path.expanduser(pattern))
@@ -185,6 +190,12 @@ def _reaches(entry: str, protected: tuple[str, ...]) -> bool:
         elif inside == p or inside.startswith(p.rstrip("/") + "/"):
             return True
     return False
+
+
+def _resolved_roots(p: "Plan") -> list[str]:
+    """The policy's write roots as absolute folders (the loader has refused links and escapes): a harness and the
+    check then see the same folder whatever its own idea of "relative" is."""
+    return [os.path.realpath(os.path.join(p.root, r)) for r in p.roots if r != "."]
 
 
 def _hooks(settings: dict, groups: list[dict], event: str = "PreToolUse") -> None:
@@ -277,7 +288,7 @@ def claude(policy: policymod.Policy, base=None, device: str = "claude",
             raise CompileError("the settings key sandbox.filesystem is not an object")
         read = [*p.deny_read, *(p.secret_globs if p.protect else ()), *p.credential_homes, *p.token_homes]
         _add(_list(fs, "denyRead", "sandbox.filesystem"), read)
-        extra = [r for r in p.roots if r != "."]
+        extra = _resolved_roots(p)
         if extra:
             _add(_list(fs, "allowWrite", "sandbox.filesystem"), extra)
         if "." not in p.roots:
@@ -285,7 +296,7 @@ def claude(policy: policymod.Policy, base=None, device: str = "claude",
                          "sandbox cannot take away the workspace, the guard holds the narrowing")
         protected = (*p.token_homes, *p.credential_homes)
         allows = _list(fs, "allowWrite", "sandbox.filesystem")
-        for item in [a for a in allows if isinstance(a, str) and _reaches(a, protected)]:
+        for item in [a for a in allows if isinstance(a, str) and _reaches(a, protected, p.root)]:
             allows.remove(item)
             notes.append(f"dropped the write allow {item!r}: it reaches the device token or a credential folder")
         if not allows:
@@ -407,10 +418,9 @@ def codex_toml(policy: policymod.Policy, device: str = "codex") -> tuple[str, li
     if not p.sandbox:
         return "# the policy asks for no sandbox\n", notes
     lines = ['sandbox_mode = "workspace-write"', "", "[sandbox_workspace_write]"]
-    extra = [r for r in p.roots if r != "."]
+    extra = _resolved_roots(p)
     if extra:
         lines.append("writable_roots = [" + ", ".join(_text(r) for r in extra) + "]")
-        notes.append("writable_roots are relative to the repo root here: Codex wants absolute paths, make them so")
     lines.append(f"network_access = {'true' if p.network == 'open' else 'false'}")
     if p.network == "filtered":
         notes.append("sandbox.network = filtered cannot be expressed: network_access = false turns the network off")
@@ -441,7 +451,7 @@ def gemini(policy: policymod.Policy, base=None, device: str = "gemini",
         else:
             p.notes.append("sandbox.network = filtered cannot be expressed: Gemini's sandbox network access stays "
                            "at its default (off)")
-        extra = [r for r in p.roots if r != "."]
+        extra = _resolved_roots(p)
         if extra:
             _add(_list(tools, "sandboxAllowedPaths", "tools"), extra)
     elif p.sandbox:

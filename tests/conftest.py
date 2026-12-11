@@ -73,6 +73,16 @@ def inline_snapshot(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_agent_above(monkeypatch):
+    """`shapa policy set` reads /proc for an agent harness above the process (shapa/agentproc.py); the suite runs
+    under whatever shell started it, so the answer is fixed to "none" here. tests/test_agentproc.py reads a fake
+    /proc and sets its own answer."""
+    from shapa import policycmd
+
+    monkeypatch.setattr(policycmd, "agent_above", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def no_upkeep(monkeypatch):
     """The fixture wikis carry a stub AGENTS.md, which reads as behind: session start adds no upkeep block
     unless a test (tests/test_upkeep.py) switches it on."""

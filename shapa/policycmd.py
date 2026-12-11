@@ -23,12 +23,11 @@ import os
 import sys
 from pathlib import Path
 
-from shapa import config, hierarchy, policy, policycompile, policypacks
+from shapa import agentproc, config, hierarchy, policy, policycompile, policypacks
 
-#: Variables the agent harnesses set in the shell they give an agent (checked 2026-12). Not a security
-#: boundary: the terminal requirement and the guard are.
-AGENT_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED",
-             "GEMINI_CLI", "OPENCODE")
+#: Variables the agent harnesses set in the shell they give an agent. Not a security boundary: the terminal
+#: requirement, the processes above this one (``agentproc``) and the harness's own write denies are.
+AGENT_ENV = agentproc.AGENT_ENV_VARS
 
 
 class CommandError(ValueError):
@@ -37,6 +36,12 @@ class CommandError(ValueError):
 
 def terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def agent_above() -> str | None:
+    """Why the processes above this one are an agent harness or no operator's terminal (``script``, ``env -u``
+    and ``setsid`` do not hide it: they are read from /proc), else ``None``."""
+    return agentproc.ancestor_agent()
 
 
 # --- show and check ------------------------------------------------------------------------------------
@@ -106,6 +111,9 @@ def refuse_unless_operator() -> None:
     if not terminal():
         raise CommandError("`shapa policy set` needs a terminal: run it yourself, it does not run from a script "
                            "or an agent")
+    why = agent_above()
+    if why:
+        raise CommandError(f"`shapa policy set` is the operator's: {why}, so this looks like an agent session")
 
 
 def _path(key: str) -> list[str]:

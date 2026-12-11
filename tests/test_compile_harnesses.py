@@ -68,7 +68,7 @@ def test_the_codex_config_fragment_sets_the_sandbox_and_says_what_it_cannot(tree
     g(tree, 'preset = "strict"\n[sandbox]\nnetwork = "none"\nallow_write = [".", "tmp"]\n')
     text, notes = policycompile.codex_toml(policy.load(tree.repo))
     assert 'sandbox_mode = "workspace-write"' in text and "[sandbox_workspace_write]" in text
-    assert 'writable_roots = ["tmp"]' in text and "network_access = false" in text
+    assert f'writable_roots = ["{(tree.repo / "tmp").resolve()}"]' in text and "network_access = false" in text
     import tomllib
     assert tomllib.loads(text)["sandbox_workspace_write"]["network_access"] is False
     assert any("fail" in n for n in notes) and any("deny_read" in n or "read" in n for n in notes)
@@ -94,7 +94,7 @@ def test_gemini_gets_a_before_tool_hook_and_says_it_cannot_fail_closed(tree):
 def test_gemini_requires_its_sandbox_when_the_policy_does(tree):
     g(tree, 'preset = "strict"\n[sandbox]\nnetwork = "none"\nallow_write = ["svc"]\n')
     s, _ = compile_(tree, "gemini", {"tools": {"other": 1}})
-    assert s["tools"] == {"other": 1, "sandbox": True, "sandboxNetworkAccess": False, "sandboxAllowedPaths": ["svc"]}
+    assert s["tools"] == {"other": 1, "sandbox": True, "sandboxNetworkAccess": False, "sandboxAllowedPaths": [str((tree.repo / "svc").resolve())]}
 
 
 def test_gemini_keeps_the_operators_keys_and_hooks(tree):

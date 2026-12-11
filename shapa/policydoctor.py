@@ -27,7 +27,6 @@ from pathlib import Path
 from shapa import policy as policymod
 from shapa import policycompile, status
 
-PRUNE = re.compile(r"maintain\b.*--prune|--prune\b.*maintain\b")
 WORKTREE = re.compile(r"/\.?worktrees?/")
 
 
@@ -91,7 +90,7 @@ def _hook_faults(harness: str, loaded: list[tuple[Path, dict]]) -> list[str]:
             seen[(event, cmd)] += 1
             if event in ("PreToolUse", "BeforeTool") and "hook pretool" in cmd:
                 pretool.setdefault(event, set()).add(cmd)
-            if PRUNE.search(cmd):
+            if harness != "claude" and status.is_prune_command(cmd):  # Claude's is status.harness_report's
                 found.append(f"{harness} {path}: a hook runs `maintain --prune` ({cmd!r}); pruning is the operator's alone")
             if not status._resolves(cmd):
                 found.append(f"{harness} {path}: the {event} hook command does not resolve ({cmd!r}); "

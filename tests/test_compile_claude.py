@@ -90,10 +90,10 @@ def test_excluded_commands_and_write_roots_follow_the_policy(tree):
     g(tree, '[sandbox]\nexcluded_commands = ["git"]\nallow_write = [".", "tmp"]\n')
     s, notes = compiled(tree)
     assert s["sandbox"]["excludedCommands"] == ["git", "git *"]
-    assert s["sandbox"]["filesystem"]["allowWrite"] == ["tmp"]
+    assert s["sandbox"]["filesystem"]["allowWrite"] == [str((tree.repo / "tmp").resolve())]
     g(tree, '[sandbox]\nallow_write = ["svc"]\n')
     s, notes = compiled(tree)
-    assert s["sandbox"]["filesystem"]["allowWrite"] == ["svc"] and any("narrower" in n for n in notes)
+    assert s["sandbox"]["filesystem"]["allowWrite"] == [str((tree.repo / "svc").resolve())] and any("narrower" in n for n in notes)
 
 
 # --- secrets, credentials, the device token ----------------------------------------------------------------

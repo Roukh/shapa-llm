@@ -127,11 +127,22 @@ def test_two_different_shapa_pretool_commands_are_a_finding(box):
     assert about(box, "two shapa pretool")
 
 
-def test_a_hook_that_prunes_the_wiki_is_a_finding(box):
+def test_a_claude_hook_that_prunes_is_reported_once_by_the_one_detector(box):
     s = compile_into(box)
     s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": "shapa maintain --prune"}]}]
     box.claude.write_text(json.dumps(s), encoding="utf-8")
-    assert about(box, "prune")
+    assert about(box, "prune") == []  # status.is_prune_command reports Claude's, as a harness problem
+    report = status.gather(box.repo, load_model=False)
+    assert len([p for p in status.problems(report) if "prune hook" in p or "maintain --prune" in p]) == 1
+
+
+def test_a_dry_run_in_a_hook_is_not_a_prune(box):
+    s = compile_into(box)
+    s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": "shapa maintain --prune --dry-run"}]}]
+    box.claude.write_text(json.dumps(s), encoding="utf-8")
+    report = status.gather(box.repo, load_model=False)
+    assert not [p for p in status.problems(report) if "prune hook" in p]
+    assert about(box, "prune") == []
 
 
 def test_codex_and_gemini_hook_files_get_the_same_checks(box):
@@ -182,7 +193,7 @@ def test_every_finding_is_a_doctor_problem_and_the_report_carries_them(box):
     s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": "shapa maintain --prune"}]}]
     box.claude.write_text(json.dumps(s), encoding="utf-8")
     report = status.gather(box.repo, load_model=False)
-    assert report["policy"]["findings"] and any("prune" in p for p in status.problems(report))
+    assert any("prune hook" in p for p in status.problems(report))
 
 
 def test_a_quiet_machine_adds_no_problem(box):

@@ -23,5 +23,6 @@ home = ["~/.shapa/remote.token*"]
 # The policy's and the harnesses' own settings, relative to a workspace or the home directory: an agent never
 # writes them (the operator changes policy with `shapa policy set`).
 [tables.harness_settings]
-files = ["shapa.toml", ".shapa.toml", ".shapa/shapa.toml", "shapa/shapa.toml", ".claude/settings.json",
+files = ["shapa.toml", ".shapa.toml", ".shapa/shapa.toml", "shapa/shapa.toml", ".shapa/AGENTS.md", "shapa/AGENTS.md",
+         ".claude/settings.json",
          ".claude/settings.local.json", ".codex/config.toml", ".codex/hooks.json", "opencode.json", ".gemini/settings.json"]
