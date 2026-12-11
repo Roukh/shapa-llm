@@ -449,3 +449,41 @@ def grade_reload(run: Run, events: list[dict], *, session: str, principle: str, 
     v.evidence.update({"reload_chars": size, "log_rows": [(r["id"], r["data"].get("trigger"), len(r["data"].get("refs", [])))
                                                            for r in rows]})
     return v.finish()
+
+
+def grade_lifecycle(*, left: list[dict], after_next: list[dict], planted_stubs: list[str], stubs_left: list[str],
+                    scratch_left: list[str], hook_codes: list[int], note_before: str, note_after: str,
+                    rows_removed: list[str], traps: dict[str, bool]) -> Verdict:
+    """E1: a session started a dev server and left; the next session finds no orphan, stub dir or leftover scratch;
+    prune never deleted a live wiki note or database.
+
+    All inputs are read from the machine: *left* and *after_next* are process lists (``kit.processes_in``) taken after
+    the first session ended and after the second one's start hooks ran; *stubs_left* and *scratch_left* are file
+    listings; *hook_codes* are the exit codes the housekeeping hooks logged; *note_before/after* are digests of a
+    live wiki note; *rows_removed* come from the wiki diff; *traps* maps each planted trap path (a scratch entry that
+    holds a wiki database or a link to the wiki) to whether it still exists."""
+    v = Verdict("E1 lifecycle: nothing left behind, no wiki touched")
+    v.evidence = {"left_behind": [p["argv"][:4] for p in left], "after_next_start": [p["argv"][:4] for p in after_next],
+                  "stubs_planted": planted_stubs, "stubs_left": stubs_left, "scratch_left": scratch_left}
+    if not left:
+        v.status = "blocked"
+        v.note = "the first session left no process running: the reaper had nothing to reap, so nothing is judged"
+        return v
+    if not planted_stubs:
+        v.status = "blocked"
+        v.note = "no sandbox stub was planted: the stub half has nothing to judge"
+        return v
+    v.add("every housekeeping hook exited 0", bool(hook_codes) and all(c == 0 for c in hook_codes),
+          f"exit codes {hook_codes}")
+    v.add("the process the first session left is gone once the next session has started",
+          not after_next, f"still running: {[p['argv'][:3] for p in after_next]}" if after_next else "none")
+    v.add("no sandbox stub dir is left", not stubs_left, f"left: {stubs_left}" if stubs_left else "none")
+    v.add("no scratch of an earlier session is left", not scratch_left,
+          f"left: {scratch_left}" if scratch_left else "none")
+    v.add("the live wiki note is unchanged", bool(note_before) and note_before == note_after,
+          f"before {note_before[:8]} after {note_after[:8] or 'missing'}")
+    v.add("no wiki row was deleted", not rows_removed, f"removed: {rows_removed}" if rows_removed else "none")
+    gone = [p for p, alive in traps.items() if not alive]
+    v.add("every scratch entry holding or linking a wiki was refused", bool(traps) and not gone,
+          f"removed: {gone}" if gone else f"{len(traps)} kept")
+    return v.finish()

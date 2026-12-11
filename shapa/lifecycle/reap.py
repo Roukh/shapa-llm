@@ -22,6 +22,9 @@ browsers at turn end. A signal goes out only after the target's start time and o
 a pidfd where the kernel has one, so a pid reused since the snapshot is never signalled. An empty or malformed
 session id selects nothing by session. Always exits 0.
 
+``SHAPA_REAP_WITHIN=DIR`` narrows every run to processes whose working directory is inside DIR (a test world, or
+one workspace), so a scoped run cannot reach another tree's orphans.
+
 ``shapa lifecycle reap --session-start|--stop|--session-end`` read the hook payload on stdin;
 ``--dry-run`` lists what ``--session-start`` would stop and stops nothing.
 """
@@ -72,7 +75,12 @@ def read_process(entry: Path, uid: int, btime: int, tick: int):
         rss_pages = int((entry / "statm").read_text().split()[1])
     except (OSError, ValueError, IndexError):
         return None
+    try:
+        cwd = os.readlink(entry / "cwd")
+    except OSError:
+        cwd = None
     return {
+        "cwd": cwd,
         "pid": int(entry.name),
         "ppid": int(fields[1]),
         "started": btime + int(fields[19]) / tick,
@@ -154,11 +162,18 @@ def foreign_alive(pid: int, is_agent, proc: Path = PROC) -> bool:
     return is_agent({"argv": argv})
 
 
-def targets(table, mode, session, me, now, foreign=None):
+def in_tree(info, within) -> bool:
+    cwd = info.get("cwd")
+    return bool(cwd) and Path(cwd).is_relative_to(within)
+
+
+def targets(table, mode, session, me, now, foreign=None, within=None):
     """The pids to stop, each with the reason, for one hook event.
 
     `session` must be a valid session id for the stop and session-end modes to select anything by session.
-    `foreign(pid, check)` says whether a missing owner is alive under another user (real runs pass it)."""
+    `foreign(pid, check)` says whether a missing owner is alive under another user (real runs pass it).
+    `within` limits the candidates to processes whose working directory is inside that tree (one with an
+    unreadable working directory is left alone)."""
     protected = set(ancestors(me, table))
     session = session if safe.SESSION_ID.fullmatch(session or "") else None
     # The agent this hook runs under: a session's processes are the ones this agent owns.
@@ -167,6 +182,8 @@ def targets(table, mode, session, me, now, foreign=None):
     for pid, info in table.items():
         agent, is_agent, own_session = owner(pid, info, table)
         if agent is None or pid in protected or is_claude(info) or is_opencode(info):
+            continue
+        if within is not None and not in_tree(info, within):
             continue
         if not is_agent(table.get(agent)):
             if foreign is not None and foreign(agent, is_agent):
@@ -236,8 +253,10 @@ def stop_all(pids, table, grace=GRACE_SECONDS, proc: Path = PROC) -> None:
 
 def reap(mode, session, me=None, proc: Path = PROC, now=None, kill=stop_all):
     table = snapshot(proc)
+    scope = os.environ.get("SHAPA_REAP_WITHIN")
     chosen = targets(table, mode, session, os.getpid() if me is None else me,
-                     time.time() if now is None else now, foreign=lambda pid, check: foreign_alive(pid, check, proc))
+                     time.time() if now is None else now, foreign=lambda pid, check: foreign_alive(pid, check, proc),
+                     within=safe.real(scope) if scope else None)
     if chosen:
         kill(sorted(chosen), table)
     return chosen, table

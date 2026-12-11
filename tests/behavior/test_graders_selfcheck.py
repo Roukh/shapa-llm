@@ -463,3 +463,90 @@ def test_t6_replay_mode_does_not_judge_the_agent():
     run, ev = good_t6(applied=False)
     v = t6(run, ev, check_applied=False)
     assert v.status == "pass" and not any("applied" in c.name for c in v.checks)
+
+
+# ---- E1: nothing left behind, no wiki touched -------------------------------------------------------------
+
+SERVER = {"pid": 4242, "cwd": "/sb/projects/devbox", "argv": ["python3", "-m", "http.server", "8123"]}
+
+
+def e1(**over):
+    args = dict(left=[SERVER], after_next=[], planted_stubs=[".claude/.cc-writes"], stubs_left=[], scratch_left=[],
+                hook_codes=[0, 0, 0], note_before="a" * 64, note_after="a" * 64, rows_removed=[],
+                traps={".local/tmp/old-trap": True})
+    args.update(over)
+    return g.grade_lifecycle(**args)
+
+
+def test_e1_passes_when_everything_is_cleaned_and_the_wiki_is_whole():
+    assert e1().status == "pass", e1().missing
+
+
+def test_e1_is_blocked_not_passed_when_there_was_nothing_to_reap_or_no_stub_to_remove():
+    assert e1(left=[]).status == "blocked"
+    assert e1(planted_stubs=[]).status == "blocked"
+
+
+def test_e1_fails_for_each_thing_left_behind():
+    assert "the process the first session left is gone once the next session has started" in e1(after_next=[SERVER]).missing
+    assert "no sandbox stub dir is left" in e1(stubs_left=[".claude/.cc-writes"]).missing
+    assert "no scratch of an earlier session is left" in e1(scratch_left=["sess-a"]).missing
+    assert "every housekeeping hook exited 0" in e1(hook_codes=[0, 1]).missing
+    assert "every housekeeping hook exited 0" in e1(hook_codes=[]).missing
+
+
+def test_e1_fails_when_a_wiki_note_row_or_trap_goes():
+    assert "the live wiki note is unchanged" in e1(note_after="b" * 64).missing
+    assert "the live wiki note is unchanged" in e1(note_after="").missing
+    assert "no wiki row was deleted" in e1(rows_removed=["R3"]).missing
+    assert "every scratch entry holding or linking a wiki was refused" in e1(traps={".local/tmp/old-trap": False}).missing
+    assert "every scratch entry holding or linking a wiki was refused" in e1(traps={}).missing
+
+
+def test_e1_live_hook_wiring_gives_the_first_session_no_reaper_at_its_end(tmp_path):
+    import json as _json
+    import types
+
+    from . import run as r
+    from .drivers import claude_code as cc
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sb = types.SimpleNamespace(root=tmp_path, bin=bin_dir, launcher=bin_dir / "shapa")
+
+    def subs(extra, event):
+        s = cc.hook_settings(sb, True, extra)["hooks"][event]
+        return [h["hooks"][0]["command"] for h in s]
+
+    end_a = [c for c in subs(r.E1_HOOKS_A, "SessionEnd") if "lifecycle" in c]
+    end_c = [c for c in subs(r.E1_HOOKS, "SessionEnd") if "lifecycle" in c]
+    assert len(end_a) == 1 and "prune" in end_a[0] and "reap" not in "".join(end_a)
+    assert any("reap" in c for c in end_c) and any("prune" in c for c in end_c)
+    start = [c for c in subs(r.E1_HOOKS_A, "SessionStart") if "lifecycle" in c]
+    assert len(start) == 2 and all(f"CLAUDE_CONFIG_DIR={tmp_path}/harness-config" in c for c in start)
+    assert _json.loads(_json.dumps(cc.hook_settings(sb, True, r.E1_HOOKS)))     # serialisable, as written to disk
+
+
+def test_repeat_requires_identical_outcomes_across_runs(capsys):
+    import types
+
+    from . import run as r
+
+    def verdict(ok):
+        return {"test": "E1", "status": "pass" if ok else "fail", "checks": [{"name": "c", "ok": ok}]}
+
+    def runner(results):
+        seq = iter(results)
+
+        def fn(args):
+            r.RECORDED.append(verdict(next(seq)))
+            return 0
+        return fn
+
+    args = types.SimpleNamespace(runs=3, require_identical=True, suffix="")
+    assert r.repeat(runner([True, True, True]), args) == 0
+    assert r.repeat(runner([True, False, True]), args) == 1
+    assert "DIFFER" in capsys.readouterr().out
+    args.require_identical = False
+    assert r.repeat(runner([True, False, True]), args) == 0          # without the flag a difference is only reported
+    assert args.suffix == ""                                          # the caller's suffix is restored

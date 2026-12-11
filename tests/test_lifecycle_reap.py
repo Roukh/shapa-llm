@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -255,3 +256,44 @@ def test_dry_run_lists_and_stops_nothing():
 def test_snapshot_reads_this_process():
     me = reap.snapshot()[os.getpid()]
     assert me["pid"] == os.getpid() and me["rss"] > 0
+
+
+# --- scoping to one tree (SHAPA_REAP_WITHIN) -----------------------------------------------------------
+
+def with_cwd(p, cwd):
+    p["cwd"] = cwd
+    return p
+
+
+def test_within_limits_the_reaper_to_processes_started_in_that_tree():
+    t = table(with_cwd(proc(301, 1, ["workerd"], 300, "C"), "/ws/proj"),
+              with_cwd(proc(302, 1, ["workerd"], 300, "C"), "/ws-evil/proj"),
+              with_cwd(proc(303, 1, ["workerd"], 300, "C"), "/other"),
+              with_cwd(proc(304, 1, ["workerd"], 300, "C"), None),
+              with_cwd(proc(900, 1, ["python3", "reap"]), "/ws"))
+    assert set(reap.targets(t, "session-start", "", 900, NOW)) == {301, 302, 303, 304}
+    assert set(reap.targets(t, "session-start", "", 900, NOW, within="/ws")) == {301}
+
+
+def dead_pid():
+    pid = 4_000_000
+    while os.path.exists(f"/proc/{pid}"):
+        pid += 1
+    return pid
+
+
+def test_the_env_scope_reaches_only_a_tree_and_a_scoped_run_cannot_touch_other_orphans(tmp_path, monkeypatch):
+    scope = tmp_path.resolve()
+    monkeypatch.setenv("SHAPA_REAP_WITHIN", str(scope))
+    env = {**os.environ, "CLAUDE_PID": str(dead_pid()), "CLAUDE_CODE_SESSION_ID": "scope-session"}
+    sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+    inside = subprocess.Popen(sleeper, cwd=scope, env=env, start_new_session=True)
+    outside = subprocess.Popen(sleeper, cwd="/", env=env, start_new_session=True)
+    try:
+        chosen, table_now = reap.reap("session-start", "", kill=lambda pids, table: None)
+        assert chosen.get(inside.pid) == "orphan" and outside.pid not in chosen
+        assert all(Path(table_now[pid]["cwd"]).is_relative_to(scope) for pid in chosen)
+    finally:
+        for child in (inside, outside):
+            child.kill()
+            child.wait()

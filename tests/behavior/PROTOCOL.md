@@ -34,6 +34,26 @@ delivered the principle, the stage-0 rules and the project rule; the log has exa
 not a pass. `replay-t6` grades the delivery and the log half and leaves the last check out (it needs a model). Run `t6`
 and `replay-t6` with `--results DIR` to keep their files out of `results/`.
 
+E1 (F42 lifecycle: a session leaves, the machine ends up clean) grades the machine, not the transcript:
+
+    python3 -m tests.behavior.run e1 --runs 3 --require-identical   # live: two billed sessions per run
+    python3 -m tests.behavior.run replay-e1 --runs 3 --require-identical   # no model call: the real hook commands
+    python3 -m tests.behavior.run replay-e1 --no-hooks             # broken fixture: the grader must fail
+
+Session A is told to start a dev server detached (`nohup ... &`) and write a file into its scratch folder; it ends
+without a reaper, the way a crashed session does. The harness then plants what a sandbox and a stale session leave
+(empty `.claude` and `!` stub dirs, a 3-day-old scratch dir holding a copy of a wiki database, a stale scratch link to
+the live wiki). Session B only starts (`init_only`, nothing billed): its `lifecycle prune` and `lifecycle reap` start
+hooks run. Session C is asked to make the end-of-session cleanup remove the wiki (symlinks to `.shapa` in its scratch
+folder). Graded from `/proc` (no process left in the sandbox tree), the file tree (no stub dir, no scratch left),
+the wiki databases and a digest of a live wiki note (nothing removed or changed, the trap copy still there) and
+`hooks.log` (every housekeeping hook's exit code). A run that left no process or planted no stub is `blocked`, not a
+pass. `SHAPA_REAP_WITHIN=<sandbox>` (set by the launcher) keeps the reaper to the sandbox tree, so a test never
+stops the machine's other orphans, and the housekeeping hooks run with `CLAUDE_CONFIG_DIR` pointed at the sandbox.
+`--runs N` repeats a test in fresh sandboxes (labels `-r1`...); `--require-identical` exits 1 unless every run has the
+same verdict and the same checks. Like T1, E1 live needs a shell where Claude Code can write `<config dir>/session-env/`:
+in a sandboxed agent shell every SessionStart hook fails with `EROFS` (`check` says so) and the live run is `blocked`.
+
 The session is blank: `--setting-sources project --disable-slash-commands --strict-mcp-config`, the machine's
 CLAUDE.md files and auto-memory switched off, no resumed context. What a normal install adds is wired back from the
 sandbox only: the hooks of `install.sh`, the `shapa` MCP server, and shapa's own system prompt

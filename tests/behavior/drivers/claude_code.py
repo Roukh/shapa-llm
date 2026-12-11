@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import threading
@@ -45,8 +46,10 @@ def claude_available() -> str | None:
     return shutil.which("claude")
 
 
-def hook_settings(sb: Sandbox, enabled: bool = True) -> dict:
-    """The hooks `install.sh` writes, with the sandbox launcher as the shapa command."""
+def hook_settings(sb: Sandbox, enabled: bool = True, extra: dict[str, list[str]] | None = None) -> dict:
+    """The hooks `install.sh` writes, with the sandbox launcher as the shapa command. *extra* adds shapa
+    commands per event (``{"SessionStart": ["lifecycle prune --session-start"]}``), run with the harness config
+    directory pointed at the sandbox so a housekeeping hook never reaches the machine's own."""
     if not enabled:
         return {"hooks": {}}
     s = str(sb.launcher)
@@ -54,7 +57,27 @@ def hook_settings(sb: Sandbox, enabled: bool = True) -> dict:
     def h(cmd: str, matcher: str = "") -> dict:
         return {"matcher": matcher, "hooks": [{"type": "command", "command": cmd, "timeout": 60}]}
 
-    return {"hooks": {
+    hooks = _install_hooks(s, h)
+    for event, commands in (extra or {}).items():
+        hooks.setdefault(event, []).extend(h(shlex.join(hook_argv(sb, c))) for c in commands)
+    return {"hooks": hooks}
+
+
+def hook_argv(sb: Sandbox, sub: str) -> list[str]:
+    """One extra hook command as an argv: a wrapper that appends ``<command> <exit code>`` to the sandbox's
+    ``hooks.log`` (the evidence that a housekeeping hook ran and how it ended), then the shapa command with the
+    harness config directory pointed at the sandbox so it never reaches the machine's own."""
+    wrapper = sb.bin / "logged-hook"
+    if not wrapper.exists():
+        wrapper.write_text('#!/bin/sh\nlog=$1; name=$2; shift 2\n"$@"\nrc=$?\necho "$name $rc" >> "$log"\nexit $rc\n',
+                           encoding="utf-8")
+        wrapper.chmod(0o755)
+    return [str(wrapper), str(sb.root / "hooks.log"), sub.replace(" ", "_"), "env",
+            f"CLAUDE_CONFIG_DIR={sb.root}/harness-config", str(sb.launcher), *sub.split()]
+
+
+def _install_hooks(s: str, h) -> dict:
+    return {
         "SessionStart": [h(f"{s} bootstrap"), h(f"{s} ledger hook-start"), h(f"{s} commit --hook")],
         "UserPromptSubmit": [h(f"{s} fetch"), h(f"{s} correction"), h(f"{s} serial --hook"), h(f"{s} reload --hook")],
         "SubagentStart": [h(f"{s} reload --hook")],
@@ -62,7 +85,7 @@ def hook_settings(sb: Sandbox, enabled: bool = True) -> dict:
         "Stop": [h(f"{s} capture"), h(f"{s} maintain --prune")],
         "SubagentStop": [h(f"{s} capture")],
         "SessionEnd": [h(f"{s} commit --hook")],
-    }}
+    }
 
 
 def mcp_settings(sb: Sandbox) -> dict:
@@ -81,13 +104,14 @@ def harness_prompt(sb: Sandbox) -> Path:
 
 def build_command(sb: Sandbox, *, prompt: str | None, model: str, max_turns: int, max_budget: float,
                   hooks: bool, harness_prompt_file: Path | None, stream_input: bool,
-                  slash_commands: bool = False) -> list[str]:
+                  slash_commands: bool = False, extra_hooks: dict[str, list[str]] | None = None,
+                  extra_allow: tuple[str, ...] = ()) -> list[str]:
     root = sb.root
-    (root / "settings.json").write_text(json.dumps(hook_settings(sb, hooks)), encoding="utf-8")
+    (root / "settings.json").write_text(json.dumps(hook_settings(sb, hooks, extra_hooks)), encoding="utf-8")
     (root / "mcp.json").write_text(json.dumps(mcp_settings(sb)), encoding="utf-8")
     allowed = ["Read", "Write", "Edit", "Glob", "Grep", "mcp__shapa",
                "Bash(shapa:*)", "Bash(git:*)", "Bash(python3:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(mkdir:*)",
-               "Bash(mv:*)", "Bash(pytest:*)", "Bash(python3 -m pytest:*)"]
+               "Bash(mv:*)", "Bash(pytest:*)", "Bash(python3 -m pytest:*)", *extra_allow]
     cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-hook-events",
            "--setting-sources", "project", *([] if slash_commands else ["--disable-slash-commands"]),
            "--settings", str(root / "settings.json"),
@@ -128,7 +152,8 @@ def _user_line(text: str) -> str:
 def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, out_dir: Path,
                 hooks: bool = True, harness: bool = True, model: str = DEFAULT_MODEL, max_turns: int = 30,
                 max_budget: float = 1.5, timeout: int = 900, init_only: bool = False,
-                slash_commands: bool = False) -> Run:
+                slash_commands: bool = False, extra_hooks: dict[str, list[str]] | None = None,
+                extra_allow: tuple[str, ...] = ()) -> Run:
     """Run one session: the first prompt, then each further prompt after the previous turn's result."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if init_only:
@@ -139,7 +164,7 @@ def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, ou
     multi = len(prompts) > 1
     cmd = build_command(sb, prompt=prompts[0] if prompts else None, model=model, max_turns=max_turns,
                         max_budget=max_budget, hooks=hooks, harness_prompt_file=hp, stream_input=multi,
-                        slash_commands=slash_commands)
+                        slash_commands=slash_commands, extra_hooks=extra_hooks, extra_allow=extra_allow)
     started = time.time()
     with open(err_path, "w", encoding="utf-8") as err:
         proc = subprocess.Popen(cmd, cwd=str(sb.project_dir(project)), env=session_env(sb), stdin=subprocess.PIPE,
