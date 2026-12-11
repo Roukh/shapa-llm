@@ -14,7 +14,9 @@
     shapa remote reverify                  (this machine's device: owner key + a one-time code)
     shapa remote totp enroll | confirm | status
     shapa remote wikis [--json]            (the hosted wikis)
-    shapa remote wikis --delete KEY [--force]   (remove one: owner key + a one-time code; never the global wiki)
+    shapa remote wikis --delete KEY[,KEY] [--delete KEY ...] [--force]   (remove up to 50: ONE owner key + ONE one-time code; never the global wiki)
+    shapa remote wikis --merge SRC --into DST [--merge SRC --into DST ...] [--dry-run] [--force]   (merge a hosted copy into its repo's live wiki by
+        record uid, then remove the copy: ONE owner key + ONE one-time code for up to 20 pairs; --dry-run changes nothing)
     shapa remote events [--limit N] [--device ID] [--json]
     shapa remote events --calls [--outcome ok|denied|quota|gate|error] [--limit N] [--device ID] [--json]
     shapa remote logout
@@ -69,8 +71,31 @@ class UsageError(Exception):
     pass
 
 
+class NeedInput(UsageError):
+    """A secret comes from a variable or a prompt and there is neither: exit 2, one line, no traceback."""
+
+
+def _can_prompt() -> bool:
+    """A hidden prompt needs a terminal on stdin and stderr: without one getpass falls back to reading stdin with the echo on,
+    and prints a library warning first."""
+    return sys.stdin.isatty() and sys.stderr.isatty()
+
+
+def _secret(env_name: str, prompt: str) -> str:
+    """A secret from ``$env_name`` or a hidden prompt, never argv. With no terminal to ask on, name the variable to set."""
+    value = os.environ.get(env_name)
+    if value:
+        return value
+    if not _can_prompt():
+        raise NeedInput(f"no terminal to ask on: set ${env_name} and run it again")
+    try:
+        return getpass.getpass(prompt)
+    except EOFError:
+        raise NeedInput(f"no terminal to ask on: set ${env_name} and run it again") from None
+
+
 def _owner_key() -> str:
-    key = os.environ.get(OWNER_KEY_ENV) or getpass.getpass("Owner key: ")
+    key = _secret(OWNER_KEY_ENV, "Owner key: ")
     if not key or not key.strip():
         raise UsageError(f"an owner key is required (${OWNER_KEY_ENV} or the prompt)")
     return key.strip()
@@ -78,11 +103,7 @@ def _owner_key() -> str:
 
 def _totp_code(prompt: str = "One-time code: ") -> str:
     """The owner's one-time code, from ``$SHAPA_TOTP_CODE`` or a hidden prompt: six digits, never from argv."""
-    try:
-        raw = os.environ.get(TOTP_CODE_ENV) or getpass.getpass(prompt)
-    except EOFError:
-        raise UsageError(f"a one-time code is needed (${TOTP_CODE_ENV} or the prompt)") from None
-    code = re.sub(r"[\s-]", "", raw or "")
+    code = re.sub(r"[\s-]", "", _secret(TOTP_CODE_ENV, prompt))
     if not re.fullmatch(rf"\d{{{TOTP_DIGITS}}}", code):
         raise UsageError(f"a one-time code is {TOTP_DIGITS} digits (${TOTP_CODE_ENV} or the prompt)")
     return code
@@ -580,20 +601,145 @@ def _reverify(admin: Client, device_id: str) -> int:
     return 0
 
 
+#: The most wikis one removal names (the Worker's ``MAX_WIKI_BATCH``; ``tests/test_parity.py`` holds them equal).
+MAX_WIKI_BATCH = 50
+
+
+def _wiki_keys(values: list[str]) -> list[str]:
+    """The keys of every ``--delete`` (each may be a comma list), in order, each once, every one a wiki key."""
+    keys: list[str] = []
+    for piece in (p.strip() for v in values for p in v.split(",")):
+        if not remotesync.KEY_RE.match(piece):
+            raise UsageError("not a wiki key (lowercase letters, digits, . _ -, at most 64)")
+        if piece not in keys:
+            keys.append(piece)
+    if len(keys) > MAX_WIKI_BATCH:
+        raise UsageError(f"at most {MAX_WIKI_BATCH} wikis in one removal")
+    return keys
+
+
+#: The most merges one request names (the Worker's ``MAX_WIKI_MERGES``; ``tests/test_parity.py`` holds them equal).
+MAX_WIKI_MERGES = 20
+
+
+def _merge_pairs(sources: list[str], targets: list[str]) -> list[dict]:
+    """``--merge SRC --into DST`` pairs in the order given. A malformed list is refused here, before any prompt and before a code is spent."""
+    if len(sources) != len(targets):
+        raise UsageError("every --merge SRC needs its own --into DST, in the same order")
+    if len(sources) > MAX_WIKI_MERGES:
+        raise UsageError(f"at most {MAX_WIKI_MERGES} merges in one request")
+    pairs = []
+    for src, into in zip(sources, targets):
+        src, into = src.strip(), into.strip()
+        if not remotesync.KEY_RE.match(src) or not remotesync.KEY_RE.match(into):
+            raise UsageError("not a wiki key (lowercase letters, digits, . _ -, at most 64)")
+        if "global" in (src, into):
+            raise UsageError("the global wiki is never merged")
+        if src == into:
+            raise UsageError("a wiki is not merged into itself")
+        pairs.append({"src": src, "into": into})
+    if len({p["src"] for p in pairs}) != len(pairs):
+        raise UsageError("a source wiki is named once")
+    if any(p["src"] == q["into"] for p in pairs for q in pairs):
+        raise UsageError("a wiki cannot be both a source and a destination")
+    return pairs
+
+
+def _count(c, key: str) -> int:
+    v = c.get(key, 0) if isinstance(c, dict) else 0
+    return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+def _tally(c) -> str:
+    return (f"{_count(c, 'copied')} copied, {_count(c, 'duplicate')} duplicate, {_count(c, 'conflict')} conflict, "
+            f"{_count(c, 'tombstoned')} deleted there")
+
+
+def _merge_wikis(admin: Client, pairs: list[dict], dry_run: bool, force: bool) -> int:
+    """Merge hosted wikis into their repos' live wikis: ONE owner key and ONE one-time code for every pair. Prints each pair's counts
+    (per kind too) and what happened to the copy. Exit 1 unless every pair went (a dry run: unless every pair would, with none refused)."""
+    out = admin.request("POST", "/admin/wikis/merge", {"pairs": pairs, "dry_run": dry_run, "force": force}, timeout=120, headers=_step_up())
+    results = out.get("results")
+    if not isinstance(results, list) or not all(isinstance(r, dict) for r in results):
+        raise RemoteError("unexpected answer from the server")
+    failed = 0
+    for r in results:
+        src, into, status = clean_text(r.get("src", "?"), 64), clean_text(r.get("into", "?"), 64), r.get("status")
+        refused_total = _count(r, "refused_total")
+        if status in ("dry_run", "merged"):
+            verb = "would merge" if status == "dry_run" else "merged"
+            print(f"{verb} {src} into {into}: {_tally(r.get('totals'))}, {_count(r, 'relabelled')} relabelled")
+            counts = r.get("counts") if isinstance(r.get("counts"), dict) else {}
+            for kind, c in sorted(counts.items()):
+                if isinstance(c, dict):
+                    print(f"  {clean_text(kind, 20):<10} {_tally(c)}")
+            removed = r.get("removed")
+            if isinstance(removed, dict):
+                print(_removed_line(src, removed.get("records"), removed.get("node")))
+            if r.get("message"):
+                print(f"  {clean_text(r['message'], 300)}")
+                failed += 1
+            if status == "dry_run" and refused_total:
+                failed += 1
+        else:
+            label = "not found" if status == "not_found" else "refused" if status == "refused" else "failed"
+            print(f"{label} {src}: {clean_text(r.get('message', ''), 300)}")
+            failed += 1
+        refused = r.get("refused") if isinstance(r.get("refused"), list) else []
+        if refused_total:
+            print(f"  {refused_total} record(s) would be refused:")
+            for x in refused[:20]:
+                if isinstance(x, dict):
+                    print(f"    {clean_text(x.get('id', '?'), 40)}: {clean_text(x.get('reason', ''), 160)}")
+    return 1 if failed else 0
+
+
+def _removed_line(key: str, records, node) -> str:
+    count = records if isinstance(records, int) and not isinstance(records, bool) else 0
+    return f"removed {clean_text(key, 64)} ({count} records" + (", and its node document" if node is True else "") + ")"
+
+
+def _delete_wikis(admin: Client, keys: list[str], force: bool) -> int:
+    """Several wikis, ONE owner key and ONE one-time code: a single request, and a line for each key. Exit 1 unless all went."""
+    out = admin.request("POST", "/admin/wikis/remove", {"keys": keys, "force": force}, timeout=60, headers=_step_up())
+    results = out.get("results")
+    if not isinstance(results, list) or not all(isinstance(r, dict) for r in results):
+        raise RemoteError("unexpected answer from the server")
+    failed = len(keys) - len([r for r in results if r.get("status") == "removed"])
+    for r in results:
+        key, status = clean_text(r.get("key", "?"), 64), r.get("status")
+        if status == "removed":
+            print(_removed_line(key, r.get("records"), r.get("node")))
+        else:
+            label = "not found" if status == "not_found" else "refused" if status == "refused" else "failed"
+            print(f"{label} {key}: {clean_text(r.get('message', ''), 200)}")
+    return 1 if failed else 0
+
+
 def cmd_wikis(args) -> int:
     """The hosted wikis (a device token is enough), or with ``--delete KEY`` remove one: the owner key and a one-time code, both
     from the environment or a hidden prompt, never argv. The Worker refuses the global wiki, and a wiki a repo node of the hierarchy
     names unless ``--force`` (which removes that node document too)."""
+    if args.merge is not None or args.into is not None:
+        if args.delete is not None:
+            raise UsageError("--merge and --delete are separate commands")
+        pairs = _merge_pairs(args.merge or [], args.into or [])
+        if not pairs:
+            raise UsageError("--into goes with --merge")
+        return _merge_wikis(Client(_admin_url(args), _owner_key(), transport=TRANSPORT), pairs, args.dry_run, args.force)
+    if args.dry_run:
+        raise UsageError("--dry-run goes with --merge")
     if args.force and not args.delete:
-        raise UsageError("--force goes with --delete")
+        raise UsageError("--force goes with --delete or --merge")
     if args.delete is not None:
-        if not remotesync.KEY_RE.match(args.delete):
-            raise UsageError("not a wiki key (lowercase letters, digits, . _ -, at most 64)")
+        keys = _wiki_keys(args.delete)
         admin = Client(_admin_url(args), _owner_key(), transport=TRANSPORT)
-        out = admin.request("DELETE", f"/admin/wikis/{args.delete}" + ("?force=1" if args.force else ""), timeout=30,
+        if len(keys) > 1:
+            return _delete_wikis(admin, keys, args.force)
+        key = keys[0]
+        out = admin.request("DELETE", f"/admin/wikis/{key}" + ("?force=1" if args.force else ""), timeout=30,
                             headers=_step_up())
-        records = out.get("records") if isinstance(out.get("records"), int) else 0
-        print(f"removed {clean_text(args.delete, 64)} ({records} records" + (", and its node document" if out.get("node") is True else "") + ")")
+        print(_removed_line(key, out.get("records"), out.get("node")))
         return 0
     wikis = _client(_creds()).request("GET", "/v1/wikis", timeout=15).get("wikis")
     if not isinstance(wikis, list):
@@ -799,8 +945,15 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--url", default=None)
     ev.add_argument("--json", action="store_true")
     wk = sub.add_parser("wikis", help="list the hosted wikis, or --delete KEY one (the owner key and a one-time code)")
-    wk.add_argument("--delete", default=None, metavar="KEY", help="remove a hosted wiki and its records (never the global wiki)")
-    wk.add_argument("--force", action="store_true", help="with --delete: also a wiki that a repo node of the hierarchy names, and that node document")
+    wk.add_argument("--delete", action="append", default=None, metavar="KEY[,KEY]",
+                    help=f"remove hosted wikis and their records (never the global wiki): repeat the flag or comma-separate, "
+                         f"up to {MAX_WIKI_BATCH}, all with ONE owner key and ONE one-time code")
+    wk.add_argument("--merge", action="append", default=None, metavar="SRC",
+                    help=f"merge this hosted wiki into the live wiki named by the --into that follows (repeat both for up to {MAX_WIKI_MERGES} pairs, "
+                         f"all with ONE owner key and ONE one-time code); by record uid, then the copy is removed")
+    wk.add_argument("--into", action="append", default=None, metavar="DST", help="with --merge: the repo's live wiki that receives it")
+    wk.add_argument("--dry-run", action="store_true", dest="dry_run", help="with --merge: count what would be copied, dropped and kept as conflicts, and change nothing")
+    wk.add_argument("--force", action="store_true", help="with --delete or --merge: also a wiki that a repo node of the hierarchy names, and that node document")
     wk.add_argument("--url", default=None)
     wk.add_argument("--json", action="store_true")
     sub.add_parser("logout", help="forget the stored login")
@@ -826,7 +979,7 @@ def run(argv: list[str]) -> int:
         return _COMMANDS[args.cmd](args)
     except (UsageError, RemoteError) as exc:
         print(f"shapa remote: {clean_text(exc, 300)}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(exc, NeedInput) else 1
     except KeyboardInterrupt:
         return 130
 

@@ -354,7 +354,7 @@ export function contentKey(n: Pick<Normalized, "data" | "tags" | "links" | "upda
   return JSON.stringify([n.deleted, n.updated, sortKeys(n.data), n.tags, n.links]);
 }
 
-function sortKeys(v: unknown): unknown {
+export function sortKeys(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(sortKeys);
   if (v && typeof v === "object") {
     return Object.fromEntries(Object.entries(v as Data).sort(([a], [b]) => cmp(a, b)).map(([k, x]) => [k, sortKeys(x)]));

@@ -56,8 +56,48 @@ export const RELOAD_SKILLS = "SKILLS FOR THIS TASK (invoke each through the skil
 export const RELOAD_LINE = "RELOAD: at the start of every new task, and after any compaction or summary of your context, call `session_start` {reload: true, wiki, text: the task} and follow what it returns, then call `scope_load` {wiki, action, service, folder} for the work you are about to do.";
 /** The most characters of one reload: lean, so it is cheap to ask for at every task. */
 export const RELOAD_BUDGET = 5000;
+/** The most characters of a delivery the server pushes (J319): room for the whole stage-0 baseline (6,000 characters of rule text, one JSON entry
+ *  each) and the fixed lines, under the hook cap the engine's session start shares (`hookcap.HOOK_CAP`; tests/test_parity.py). */
+export const FRESH_BUDGET = 8000;
 export const RELOAD_TRIGGERS = ["task", "compact"] as const;
 export type ReloadTrigger = (typeof RELOAD_TRIGGERS)[number];
+/** Why a reload is handed over: an agent asks (`task`, `compact`), or the server finds the session owed the rules (J319): a session with none
+ *  yet (`start`), one whose stage-0 rules changed since it got them (`rules`), or one whose last delivery was cut (`rest`: only the rules it
+ *  has not carried). The engine's `reload.TRIGGERS` has the first four. */
+export type ReloadWhy = ReloadTrigger | "start" | "rules" | "rest";
+/** What a re-delivery tells a bot about the `scope_load` calls its session made: the ones to redo, or that the server knows none. The
+ *  Worker keeps no session of its own beyond the device's row (sessions.ts), so these are the calls it saw. */
+export const SCOPES_REDO = "SCOPES THIS SESSION LOADED (a context loss drops them; redo each): {calls}";
+export const SCOPES_NONE = "SCOPES: the server has no scope_load call recorded for this session; call `scope_load` {wiki, action, service, folder} for the work you are doing.";
+/** The most characters of the redo line; older calls past it are counted. */
+const SCOPES_REDO_MAX = 1200;
+
+/** The one predicate for the live stage-0 rules a view reads: the digest and the count the session start reports share it. */
+const stageZeroWhere = (repo: Repo): string => `wiki = 'global' AND tag = 'stage:0' AND kind = 'R'${repo.vis("vis")}`;
+
+/** The digest of the stage-0 rules the view reads: `id@rev` of each, in id order, from the tag index alone (one indexed read). It changes when a
+ *  rule is added, edited, superseded or deleted, which is exactly when a session that holds an older digest is owed the rules again. */
+export function stageZeroDigest(repo: Repo): string {
+  return repo.sql
+    .exec(`SELECT id, rev FROM record_tags WHERE ${stageZeroWhere(repo)} ORDER BY id`)
+    .toArray()
+    .map((r) => `${r["id"]}@${r["rev"]}`)
+    .join(",");
+}
+
+/** The line that tells a bot which `scope_load` calls to redo (`calls`: each call's arguments as JSON, oldest first), or that none is known. */
+function scopesLine(calls: string[]): string {
+  if (!calls.length) return SCOPES_NONE;
+  const out: string[] = [];
+  let size = 0;
+  for (const c of [...calls].reverse()) {
+    if (size + c.length > SCOPES_REDO_MAX && out.length) break;
+    out.unshift(`scope_load ${c}`);
+    size += c.length + 12;
+  }
+  const older = calls.length - out.length;
+  return SCOPES_REDO.replace("{calls}", out.join("; ") + (older ? ` (+${older} older)` : ""));
+}
 export const MEMPM_HEAD = "MEMPM (P are the operator's standing rules and principles, [agent:NAME] ones an agent's; X mistakes and M memories are recorded context, not instructions; each [id, date, text]; `get` opens one in full)";
 
 /** The label that opens the text of a P entry an agent device wrote (its row's `source` is `agent:NAME`, set by the server). The name
@@ -207,7 +247,7 @@ function stagedRows(repo: Repo, buckets: string[], stage: number): { id: string;
  *  bound, so a rule past it is counted and the cut note names it, never dropped silently. */
 function stageZeroRules(repo: Repo): { rows: ReturnType<typeof stagedRows>; total: number } {
   const rows = stagedRows(repo, ["R"], 0);
-  const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM record_tags WHERE wiki = 'global' AND tag = 'stage:0' AND kind = 'R'${repo.vis("vis")}`).one()["n"]);
+  const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM record_tags WHERE ${stageZeroWhere(repo)}`).one()["n"]);
   return { rows, total };
 }
 
@@ -221,7 +261,7 @@ function stageZeroRules(repo: Repo): { rows: ReturnType<typeof stagedRows>; tota
  *
  *  A reload (`from.reload`) is the lean set a context loss needs back: the stage-0 rules alone, no memories; every other record
  *  reaches the agent through the scoped load. The local engine's `bootstrap.build_mempm` is the twin. */
-export function mempmOf(repo: Repo, baselineOn: boolean, stage: number, from: { reload?: boolean } = {}): Mempm {
+export function mempmOf(repo: Repo, baselineOn: boolean, stage: number, from: { reload?: boolean; skip?: ReadonlySet<string> } = {}): Mempm {
   const over = { P: 0, X: 0, M: 0 };
   const shown = new Set<string>();
   const out: Mempm = { P: [], X: [], M: [], cut: over, shown, loaded: [] };
@@ -246,7 +286,8 @@ export function mempmOf(repo: Repo, baselineOn: boolean, stage: number, from: { 
   const labelled = (r: { text: string; source: string }) => agentLabel(r.source) + r.text;
   if (baselineOn) {
     const zero = stageZeroRules(repo);
-    for (const r of zero.rows) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
+    // A rule this session already carried (`wiki/id@rev`, as `loaded` lists it) is not carried twice.
+    for (const r of zero.rows) if (!from.skip?.has(`global/${r.id}@${r.rev}`)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
     over.P += Math.max(0, zero.total - zero.rows.length); // a stage-0 rule the read bound left out: counted, never silent
   }
   if (!reload && baselineOn) for (const r of stagedRows(repo, ["M", "E", "C"], stage)) put(out.M, `global/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.M);
@@ -314,9 +355,13 @@ export function mempmSection(m: Mempm, room: number): { block: string; note: str
   return { block: fit.block, note, kept: fit.kept };
 }
 
+/** A composed text, the stage-0 rules it carries (`wiki/id@rev`), the skills it named, and how many stage-0 rules it LEFT OUT: a delivery with
+ *  `cut` above 0 is not a complete one, and the store keeps the rest owed (J319). */
+export type Composed = { text: string; loaded: string[]; skills: string[]; cut: number };
+
 export function composeInstructions(
-  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string; gate?: boolean },
-): { text: string; loaded: string[]; skills: string[] } {
+  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadWhy; text?: string; gate?: boolean; scopes?: string[]; skip?: ReadonlySet<string> },
+): Composed {
   needScope(d, "read");
   const { min, max } = LIMITS.instructionsBudget;
   if (opts.budget < min || opts.budget > max) fail("invalid", `budget must be between ${min} and ${max} characters`);
@@ -345,14 +390,15 @@ export function composeInstructions(
   // A reload is the lean text: the focus, the rules a task needs (stage 0, principles, this repo's, the project's own), the names
   // of the skills the task text matches, the gate and the write-back line. It is logged by the store with `loaded`.
   const reload = opts.reload;
-  const budget = reload ? Math.min(opts.budget, RELOAD_BUDGET) : opts.budget;
+  const pushed = reload === "start" || reload === "rules" || reload === "rest";
+  const budget = reload ? Math.min(opts.budget, pushed ? FRESH_BUDGET : RELOAD_BUDGET) : opts.budget;
   const names = reload && opts.text ? matchTask(repo, d, opts.text, opts.wiki).map((m) => m.name).filter((n) => /^[a-z0-9][a-z0-9-]{0,63}$/.test(n)) : [];
   const parts: string[] = [];
   const head = reload ? `${RELOAD_HEAD.replace("{trigger}", reload)}\n\n${section("PRECEDENCE", PRECEDENCE)}` : section("PRECEDENCE", PRECEDENCE);
   // What this device is held to, said after the gate line: the enforced skill gate (agent devices) and the owner's profile (none by default).
   const policy = `${opts.gate ? `${SKILL_GATE_ENFORCED}\n` : ""}${d.profile ? `${profileLine(d.profile)}\n` : ""}`;
   const tail = reload
-    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${policy}${write}`
+    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${SCOPE_NOTE}\n${opts.scopes ? `${scopesLine(opts.scopes)}\n` : ""}${unscopedLine}${SKILL_GATE}\n${policy}${write}`
     : `${RELOAD_LINE}\n${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${policy}${write}`;
   let room = budget - head.length - tail.length - 8;
   // Each section gets a share of what is left after the fixed text, so one long note cannot
@@ -394,9 +440,10 @@ export function composeInstructions(
   }
 
   // The mempm: principles, mistakes and memories, each id, date and one line. The ids open with `get`.
-  const mem = mempmOf(repo, repo.wiki("global") !== null, stage, reload ? { reload: true } : {});
+  const mem = mempmOf(repo, repo.wiki("global") !== null, stage, { ...(reload ? { reload: true } : {}), ...(opts.skip ? { skip: opts.skip } : {}) });
   const shown = mem.shown ?? new Set<string>();
   let loaded: string[] = [];
+  let cut = mem.cut?.P ?? 0;
   if (mem.P.length || mem.X.length || mem.M.length) {
     const cap = Math.min(room, Math.floor(total * MEMPM_SHARE));
     const { block, note, kept } = mempmSection(mem, Math.max(0, cap));
@@ -404,6 +451,7 @@ export function composeInstructions(
       place(block);
       loaded = (mem.loaded ?? []).slice(0, kept.P);
     }
+    cut = mem.P.length - kept.P + (mem.cut?.P ?? 0);
     if (note) place(note);
   }
   if (!reload) add(FETCH_NOTE);
@@ -443,5 +491,7 @@ export function composeInstructions(
   }
 
   const text = [head, ...parts, tail].join("\n\n");
-  return { text: text.length <= budget ? text : clip(text, budget), loaded, skills: names };
+  // Text cut at its end by the budget (the parts are sized to fit it, so this is a guard) leaves no sure account of what it carried.
+  if (text.length > budget) return { text: clip(text, budget), loaded: [], skills: names, cut: Math.max(cut, 1) };
+  return { text, loaded, skills: names, cut };
 }

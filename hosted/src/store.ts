@@ -18,7 +18,7 @@ import type { ReqMeta } from "./meta.js";
 import { TOTP_DAILY_FAIL_CAP, TOTP_LOCK_STEPS_MS, TOTP_SEED_FAIL_LIMIT, TOTP_STRIKE_DECAY_MS, base32, cleanCode, matchStep, newSeed, openSeed, sealSeed, totpKeyConfigured } from "./totp.js";
 import { DAY_MS, LAPSED_MESSAGE, PLACE_MESSAGE, PURGE_AFTER_DAYS, REFRESH_MAX_AGE_S, reverifyDays } from "./verify.js";
 import * as focus from "./focus.js";
-import { composeInstructions, type ReloadTrigger } from "./instructions.js";
+import { FRESH_BUDGET, composeInstructions, stageZeroDigest, type Composed, type ReloadTrigger } from "./instructions.js";
 import * as skills from "./skills.js";
 import * as workflows from "./workflows.js";
 import * as scopeload from "./scopeload.js";
@@ -36,7 +36,8 @@ import { migrate } from "./schema.js";
 import { search, getAcross } from "./search.js";
 import { serialBundle } from "./serial.js";
 import { sync } from "./sync.js";
-import { listWikis, putWiki, removeWiki, type WikiInfo, type WikiRemoved } from "./wikis.js";
+import { listWikis, putWiki, removeWiki, type WikiBatchResult, type WikiInfo, type WikiRemoved } from "./wikis.js";
+import { mergeWiki, type MergeSummary } from "./wikimerge.js";
 
 /** What the Worker knows about a caller: a device id, the hashed token secret for device tokens, and where the request
  *  came from (the audit log, and the new-place check). */
@@ -54,6 +55,10 @@ const NO_META: ReqMeta = { ip: "unknown", country: "", asn: "", ua: "" };
 /** The key the second factor's failure run is counted under, across every address (an address is never this). */
 const SEED_KEY = "totp:seed";
 const placeOf = (m: ReqMeta): string => (m.country || m.asn ? `${m.country}|${m.asn}` : "");
+/** What an operation tells `act` beyond its answer: a `session_start`'s composed text, so `act` can account for what it carried (J319). */
+interface ActNote {
+  composed?: Composed;
+}
 
 /** What the first transaction of a code check counted, so the check can take it back. */
 interface Counted {
@@ -76,6 +81,18 @@ export const SKILL_GATE_REFUSAL =
 
 /** A device as listed to the owner: the row plus when its verification runs out. */
 export type DeviceListing = Device & { verify_expires: string | null };
+
+/** One pair's outcome in a merge: `dry_run` (counts only, nothing written), `merged` (committed; `removed` is set when the copy was
+ *  removed, else `message` says why not), `not_found`, `refused` (the global wiki, a wiki a repo node names without force, a record a
+ *  gate refuses) or `error` (rolled back). */
+export interface WikiMergeResult extends Partial<Omit<MergeSummary, "src" | "dst">> {
+  src: string;
+  into: string;
+  dry_run: boolean;
+  status: "dry_run" | "merged" | "not_found" | "refused" | "error";
+  removed?: { records: number; node: boolean };
+  message?: string;
+}
 
 const RELOAD_LOG_PER_MINUTE = 30;
 /** The window of a profile's `writes_per_hour`: a sliding hour. */
@@ -223,7 +240,7 @@ export class ShapaStore extends DurableObject<Env> {
 
   /** One operation as one device, in one transaction, through that device's view of the store. `op` is the tool this store
    *  method is when no MCP tool named it: what a profile's tool lists are matched against. */
-  private act<T>(cred: Cred, op: string, about: string, fn: (repo: Repo, d: Device) => T, cost = 1): Out<T> {
+  private act<T>(cred: Cred, op: string, about: string, fn: (repo: Repo, d: Device, note: ActNote) => T, cost = 1): Out<T> {
     const tool = cred.tool !== undefined && TOOL_NAMES.includes(cred.tool) ? cred.tool : op;
     const meta = cred.meta ?? NO_META;
     const g = this.ctx.storage.transactionSync((): Admit | Extract<Gate, { ok: false }> => {
@@ -235,19 +252,62 @@ export class ShapaStore extends DurableObject<Env> {
     });
     if (!g.ok) return { ok: false, code: g.code, message: g.message, ...(g.headers ? { headers: g.headers } : {}) };
     const d = g.d;
-    const out = this.tx(() => fn(this.root.view(d.reach).restrict(profileKinds(d.profile), d.profile?.name ?? ""), d));
+    const repo = this.root.view(d.reach).restrict(profileKinds(d.profile), d.profile?.name ?? "");
+    const note: ActNote = {};
+    const out = this.tx(() => fn(repo, d, note));
     // The call is logged once it has ended, apart from its own transaction: a refusal rolls that back, and the log line must stay.
     // The same step moves the skill gate: a session_start begins a new session, a skill_match that succeeded marks the session matched.
+    // And the bot's freshness (J319): a session_start hands over the stage-0 rules itself, so the session is marked delivered; any other
+    // MCP call from a session owed the rules (changed, new or idle) carries them, once.
+    let fresh: string | undefined;
     this.ctx.storage.transactionSync(() => {
       let session = g.session;
       if (g.gated && out.ok) {
         const now = Date.now();
-        if (tool === "session_start") session = this.sessions.open(d.id, now).id;
-        else if (tool === "skill_match") session = this.sessions.matched(d.id, now).id;
+        if (tool === "session_start") {
+          session = this.sessions.open(d.id, now).id;
+          // The start is the delivery, but only the part of it that was not cut: a cut start leaves the rest owed.
+          if (note.composed) this.settle(d.id, stageZeroDigest(repo), [], note.composed);
+        } else {
+          if (tool === "skill_match") session = this.sessions.matched(d.id, now).id;
+          // Only an MCP call can carry the block (a REST reply has nowhere to put it), so only one may spend it.
+          if (cred.tool !== undefined && TOOL_NAMES.includes(cred.tool)) fresh = this.owedStageZero(repo, d, now, meta);
+        }
       }
       this.calls.add({ device: d.id, tool, wiki: about, outcome: out.ok ? "ok" : "error", ...(out.ok ? {} : { code: out.code, detail: out.message }), ...(session ? { session } : {}) }, meta);
     });
-    return out;
+    return out.ok && fresh !== undefined ? { ...out, fresh } : out;
+  }
+
+  /** The reload text when this device's session holds an older stage-0 digest than the store's (stage 0 changed, no rules handed over yet, the
+   *  session went idle and is a new one, or the last delivery was cut), through the view `act` made; else undefined. The session is marked
+   *  delivered only when nothing was left out: a cut delivery stays owed and the next call carries the rest, never a rule it already carried.
+   *  One indexed read per call. A re-delivery inside a live session touches neither its skill match nor its scopes: the block names the
+   *  scope_load calls to redo. */
+  private owedStageZero(repo: Repo, d: Device, now: number, meta: ReqMeta): string | undefined {
+    const digest = stageZeroDigest(repo);
+    const live = this.sessions.live(d.id, now);
+    const s = live ?? this.sessions.open(d.id, now);
+    if (s.stage0 === digest) return undefined;
+    const why = live ? (s.carried.length ? "rest" : "rules") : "start";
+    const r = run(() => composeInstructions(repo, d, { budget: FRESH_BUDGET, reload: why, gate: true, scopes: s.scopes, skip: new Set(s.carried) }));
+    if (!r.ok) return undefined; // a device that cannot read is owed nothing it could be shown
+    this.settle(d.id, digest, s.carried, r.value);
+    this.logReload(d, meta, why, "", r.value);
+    return r.value.text;
+  }
+
+  /** Account for a delivery: all of stage 0 is held (mark the digest), or part of it is and the carried rules are kept for the rest. */
+  private settle(device: string, digest: string, before: string[], out: Composed): void {
+    if (out.cut === 0) this.sessions.delivered(device, digest);
+    else this.sessions.carriedSome(device, [...before, ...out.loaded]);
+  }
+
+  /** One reload event for the owner (`shapa remote events`): which device, why, and every rule it carried with its revision. A device that
+   *  reloads in a loop logs the first RELOAD_LOG_PER_MINUTE lines of each minute, so it cannot fill the log. */
+  private logReload(d: Device, meta: ReqMeta, why: string, wiki: string, out: Composed): void {
+    if (this.events.countRecent(d.id, "reload", 60_000) >= RELOAD_LOG_PER_MINUTE) return;
+    this.events.add("reload", d.id, meta, `${d.name} ${why} wiki ${wiki || "-"} ${out.loaded.length} rules: ${out.loaded.join(" ")}`);
   }
 
   // --- identity and devices -----------------------------------------------------------------
@@ -322,6 +382,74 @@ export class ShapaStore extends DurableObject<Env> {
       this.events.add("delete", "", meta, `wiki ${key} removed (${r.records} records${r.node ? ", and its node document" : ""})`);
       return r;
     });
+  }
+
+  /** Remove several wikis after ONE owner check: each key is its own transaction and its own `delete` event, exactly as `removeWiki`, so
+   *  one key failing (the global wiki, a tree-named wiki, an unknown key, a failure rolled back) never touches the others. */
+  removeWikis(keys: string[], force: boolean, meta: ReqMeta = NO_META): Out<WikiBatchResult[]> {
+    const results: WikiBatchResult[] = [];
+    for (const key of keys) {
+      let r: Out<WikiRemoved>;
+      try {
+        r = this.removeWiki(key, force, meta);
+      } catch {
+        results.push({ key, status: "error", records: 0, node: false, message: "the removal failed and was rolled back" });
+        continue;
+      }
+      if (r.ok) results.push({ key, status: "removed", records: r.value.records, node: r.value.node });
+      else results.push({ key, status: r.code === "not_found" ? "not_found" : r.code === "conflict" ? "refused" : "error", records: 0, node: false, message: r.message });
+    }
+    return { ok: true, value: results };
+  }
+
+  /** Merge hosted wikis into their repos' live wikis after ONE owner check (see `wikimerge.ts`): each pair is its own transaction, so a
+   *  refusal or a failure in one rolls that pair back whole and never touches the others. A real merge that commits is logged as a
+   *  `merge` event (counts only, never what the records held) and only then is the copy removed, through `removeWiki`. A dry run
+   *  writes nothing, not even an event. */
+  mergeWikis(pairs: { src: string; into: string }[], dryRun: boolean, force: boolean, meta: ReqMeta = NO_META): Out<WikiMergeResult[]> {
+    const results: WikiMergeResult[] = [];
+    for (const { src, into } of pairs) {
+      const base = { src, into, dry_run: dryRun };
+      let m: Out<MergeSummary>;
+      try {
+        m = this.tx(() => {
+          const r = mergeWiki(this.root, src, into, dryRun, force);
+          if (!dryRun) {
+            const t = r.totals;
+            this.events.add("merge", "", meta, `wiki ${src} merged into ${into}: ${t.copied} copied, ${t.duplicate} duplicate, ${t.conflict} conflict, ${t.tombstoned} deleted there, ${r.relabelled} relabelled`);
+          }
+          return r;
+        });
+      } catch {
+        results.push({ ...base, status: "error", message: "the merge failed and was rolled back: nothing was merged" });
+        continue;
+      }
+      if (!m.ok) {
+        const refused = Array.isArray(m.extra?.["refused"]) ? (m.extra["refused"] as { id: string; reason: string }[]) : undefined;
+        results.push({
+          ...base, status: m.code === "not_found" ? "not_found" : "refused", message: m.message,
+          ...(refused ? { refused, refused_total: Number(m.extra?.["refused_total"] ?? refused.length) } : {}),
+        });
+        continue;
+      }
+      const { src: _src, dst: _dst, ...summary } = m.value;
+      if (dryRun) {
+        results.push({ ...base, status: "dry_run", ...summary });
+        continue;
+      }
+      // The merge is committed. The copy goes through the one removal path; if that fails the merge stays, and so does the copy.
+      let why = "";
+      let removed: { records: number; node: boolean } | undefined;
+      try {
+        const r = this.removeWiki(src, force, meta);
+        if (r.ok) removed = { records: r.value.records, node: r.value.node };
+        else why = r.message;
+      } catch {
+        why = "the removal failed and was rolled back";
+      }
+      results.push({ ...base, status: "merged", ...summary, ...(removed ? { removed } : { message: `merged, but ${src} was not removed: ${why}` }) });
+    }
+    return { ok: true, value: results };
   }
 
   /** Revoke every live device (the owner's panic button). Returns the ids, so the Worker can drop their OAuth grants too. */
@@ -624,13 +752,15 @@ export class ShapaStore extends DurableObject<Env> {
   // --- read -----------------------------------------------------------------------------------
 
   instructions(cred: Cred, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string }): Out<{ text: string }> {
-    return this.act(cred, "session_start", opts.wiki ?? "", (repo, d) => {
-      const out = composeInstructions(repo, d, { ...opts, gate: this.gateOn(d) });
-      // Each reload is logged for the owner (`shapa remote events`): which device, why, and every rule it loaded with its revision.
-      // A device that reloads in a loop logs the first RELOAD_LOG_PER_MINUTE lines of each minute, so it cannot fill the log.
-      if (opts.reload && this.events.countRecent(d.id, "reload", 60_000) < RELOAD_LOG_PER_MINUTE) {
-        this.events.add("reload", d.id, cred.meta ?? NO_META, `${d.name} ${opts.reload} wiki ${opts.wiki ?? "-"} ${out.loaded.length} rules: ${out.loaded.join(" ")}`);
-      }
+    return this.act(cred, "session_start", opts.wiki ?? "", (repo, d, note) => {
+      // A reload names the scope_load calls the session made: after a compaction (the bot lost its context, not its work) those it must redo,
+      // for a new task none. Any start but a compaction begins the next task's scopes afresh.
+      const gated = this.gateOn(d);
+      if (gated && opts.reload !== "compact") this.sessions.forgetScopes(d.id);
+      const scopes = gated && opts.reload ? (this.sessions.live(d.id, Date.now())?.scopes ?? []) : undefined;
+      const out = composeInstructions(repo, d, { ...opts, gate: gated, ...(scopes ? { scopes } : {}) });
+      note.composed = out;
+      if (opts.reload) this.logReload(d, cred.meta ?? NO_META, opts.reload, opts.wiki ?? "", out);
       return { text: out.text };
     });
   }
@@ -671,7 +801,12 @@ export class ShapaStore extends DurableObject<Env> {
 
   /** The records tagged for an action, service or folder, in full, one page at a time. Every device, through its own view. */
   scopeLoad(cred: Cred, wiki: string | undefined, scopes: scopeload.Scopes, page = 1): Out<scopeload.ScopeLoad> {
-    return this.act(cred, "scope_load", wiki ?? "", (repo, d) => scopeload.loadScope(repo, d, wiki, scopes, page));
+    return this.act(cred, "scope_load", wiki ?? "", (repo, d) => {
+      const out = scopeload.loadScope(repo, d, wiki, scopes, page);
+      // The session remembers the call, so a re-delivery after a compaction can name it (sessions.ts).
+      if (this.gateOn(d)) this.sessions.noteScope(d.id, Date.now(), scopeload.scopeCall(wiki, scopes));
+      return out;
+    });
   }
 
   workflows(cred: Cred, wiki: string): Out<workflows.WorkflowSummary[]> {

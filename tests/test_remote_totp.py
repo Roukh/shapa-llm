@@ -52,7 +52,7 @@ def test_a_wrong_first_code_leaves_the_enrolment_pending_and_says_how_to_retry(d
 
     monkeypatch.setattr(remote.getpass, "getpass", no_prompt)  # the wrong code from the environment is not asked for again
     code, out, err = run(capsys, ["totp", "enroll"])
-    assert code == 1
+    assert code == 2 and "SHAPA_TOTP_CODE" in err  # no terminal to ask the next code on: the variable to set is named
     assert double.totp == {"enrolled": False, "pending": True}
     assert TOTP_SEED not in err
 

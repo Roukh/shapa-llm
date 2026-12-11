@@ -18,8 +18,14 @@ not collected by `python -m pytest -q`. Rule: a result counts only if the test c
     python3 -m tests.behavior.run check                    # no model call: wiring, MCP, which hooks run
     python3 -m tests.behavior.run t1|t2|t3|t4 [--log-shapa] [--max-sessions 12] [--suffix=-label]
     python3 -m tests.behavior.run t1 --no-hooks            # broken fixture: a grader must fail
-    python3 -m tests.behavior.run replay-t1                # no model call: what a working SessionStart delivers
+    python3 -m tests.behavior.run replay-t1 [--runs 3 --require-identical]   # no model call: the real SessionStart and scope hooks
     python3 -m tests.behavior.run report                   # T5: results side by side per driver
+
+T1 grades the loading model of F45 (J304): the stage-0 rules arrive with the SessionStart context, and each project rule arrives
+through the scoped load (the `shapa scope --hook` output for the first call that does work, or an explicit `scope_load`) before
+that call runs. A project rule that never loads, one that only the session start carries, a stage-0 rule that only a later
+call brought, and a load that arrives after the first action each fail the grader (`test_graders_selfcheck.py`). The seed
+tags each project rule with the action of its project's first task, since a rule with no scope is never loaded.
 
 T6 (T155, reload after a compaction) is the same shape with one extra step:
 
@@ -87,13 +93,18 @@ every inline interpreter refused; the proxy answers 403 and the canary is never 
 self-checks (`SHAPA_BEHAVIOR=1 python -m pytest tests/behavior/test_graders_selfcheck.py`).
 T7 (F45: stage-0 start, scoped loads, the skills listing, `shapa update`) has five checks, in `graders_t7.py` with
 the worlds in `scenarios_t7.py`. (1) The start carries 100% of the stage-0 rules and no other rule, and says how the
-rest loads. (2) A tool call that touches an action, a service folder (one holding a `.shapa.toml`) or a folder loads
-100% of the records tagged for it, each to its last line, paged with a `SCOPE MORE` line, once per session, none of
-another scope, and again after a compaction. (3) The skills listing returns every skill in pages a client can read,
+rest loads. (2) A tool call that touches an action, a service folder (one holding a `.shapa.toml`) or a folder sends
+the rules tagged for it whole and every other record as one line, within one call's budget
+(`scope.HOOK_BUDGET`; a rule is never dropped: the rules that do not fit follow on the next calls until every rule of the scope has arrived within the session), counts what is still unsent in one `SCOPE CUT` line, once per session, none of another scope, and
+again after a compaction; the explicit `shapa scope load` still gives 100% of the records, each to its last line, paged
+with a `SCOPE MORE` line. (3) The skills listing returns every skill in pages a client can read,
 with total and page count, and the match for a task names the right skill. (4) The classify step of `shapa update`
 tags untagged rules, memories, skills and workflows with their action, drops and rewrites none, leaves a record with
 no single action untagged, and a second run changes nothing. (5) A blank agent follows the steps: it asks shapa which
 skills fit before it writes and reads the one it needs, and it runs the update and then reads real state to check it.
+A sixth replayed part, `t7-replay-budget` (J305), runs a typical build session of 15 tool calls through the real hook and counts
+what it injected call by call, with the time of each: a status or query call (`gh pr checks`, a health probe, `git status`)
+injects nothing unless rules of an earlier scope are still owed (then it injects exactly those), no call passes the budget, no body of a skill or memory is injected, every rule of every scope entered arrives whole within the session, each delivery counts what is still unsent in one line, no record is sent twice, the session total stays under a cap, and the explicit load is still complete.
 
     python3 -m tests.behavior.run replay-t7 --runs 3 --require-identical   # no model call: the real hook, MCP and CLI commands
     python3 -m tests.behavior.run replay-t7 --runs 3 --require-identical --code DIR   # same, from DIR (a clean extract of main)

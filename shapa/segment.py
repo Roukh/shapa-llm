@@ -65,17 +65,6 @@ class Plan:
         return self.total
 
 
-def _neutral(text: str) -> str:
-    return str(text).replace("<", "‹").replace(">", "›")
-
-
-def _skill_card(doc) -> str:
-    from shapa import skills
-
-    fields, _ = skills._split(doc.body)
-    return skills._description(fields.get("description", "")) or doc.title
-
-
 def _folder_filter(folder: str) -> tuple[str, tuple]:
     """SQL for a tag that is *folder* or below it."""
     base = db.FOLDER_PREFIX + folder
@@ -116,27 +105,11 @@ def _main_ids(conn: sqlite3.Connection, project_key: str, is_repo: bool) -> dict
 
 
 def _rec(conn, wiki: str, rid: str, why: list[str]) -> Rec | None:
-    tag_list = db._tags_of(conn, rid)
-    if f"{db.STAGE_PREFIX}0" in tag_list:
-        return None                    # the stage-0 core carries it
-    if rid[:1] in ("R", "M"):
-        row = db.get_row(conn, rid)
-        if row is None:
-            return None
-        kind = db.KIND_NAMES[row.kind]
-        return Rec(rid, wiki, kind, scope._block(wiki, kind, rid, tag_list, row.summary, row.body, row.source), why)
-    if rid[:1] == db.DOC_KIND:
-        if "status:active" not in tag_list or not (db.SKILL_TAG in tag_list or db.WORKFLOW_TAG in tag_list):
-            return None
-        doc = db.get_doc(conn, rid)
-        if doc is None:
-            return None
-        name, ver, what = scope._version_info(tag_list)
-        label = f"{what} {name} v{ver}".strip()
-        if what == "skill":     # by name and description: the skill's text is for the Skill tool
-            return Rec(rid, wiki, "skill", scope._block(wiki, label, rid, tag_list, _skill_card(doc), "", doc.source), why)
-        return Rec(rid, wiki, "workflow", scope._block(wiki, label, rid, tag_list, doc.title, doc.body, doc.source), why)
-    return None
+    """A skill is its name and description (its text is for the Skill tool, and its description is never cut), every other kind whole."""
+    from shapa import skills
+
+    found = scope.record_of(conn, wiki, rid, cards={"skill"}, card_chars=skills.DESCRIPTION_MAX)
+    return Rec(rid, wiki, found["type"], found["lines"], why) if found else None
 
 
 def collect(roots, *, service: str = "", folder: str = "", types=(), main: bool = False, project_key: str = "") -> list[Rec]:
@@ -171,22 +144,6 @@ def count_for_service(roots, service: str, folder: str = "") -> int:
 
 # --- packing ---------------------------------------------------------------------------------------------------
 
-def _chunks(rec: Rec, limit: int) -> list[str]:
-    """A record as one or more texts of at most *limit* characters (a long one is split by lines, each later part headed by its id)."""
-    pieces: list[list[str]] = [[]]
-    size = 0
-    for line in rec.lines:
-        for i in range(0, max(len(line), 1), limit):
-            piece = line[i:i + limit]
-            if pieces[-1] and size + len(piece) + 1 > limit:
-                pieces.append([])
-                size = 0
-            pieces[-1].append(piece)
-            size += len(piece) + 1
-    n = len(pieces)
-    return ["\n".join(p if i == 0 else [f"[{rec.id} part {i + 1}/{n}]", *p]) for i, p in enumerate(pieces)]
-
-
 def pack(recs: list[Rec], rooms: list[int]) -> tuple[list[list[tuple[Rec, str]]], list[tuple[Rec, str]]]:
     """Greedy pages whose text fits ``rooms[i]`` characters; ``(pages, left)``: *left* is every chunk past the last page. A chunk is
     never split further, and a page never holds more than its room."""
@@ -194,7 +151,8 @@ def pack(recs: list[Rec], rooms: list[int]) -> tuple[list[list[tuple[Rec, str]]]
     left: list[tuple[Rec, str]] = []
     page, used = 0, 0
     for rec in recs:
-        for text in _chunks(rec, max(min(rooms) - 100, 200)):
+        for part in scope._parts({"id": rec.id, "wiki": rec.wiki, "rev": "", "lines": rec.lines}, max(min(rooms) - 100, 200)):
+            text = part["text"]
             n = len(text) + 1
             while page < len(rooms) and used + n > rooms[page] and (pages[page] or rooms[page] < n):
                 page += 1
@@ -237,7 +195,7 @@ def _plan(recs: list[Rec], *, tag: str, name: str, label: str, head_extra: str, 
         head = (f"{label} {name}: {total} record{'s' if total != 1 else ''}, part {k} of {len(pages)}"
                 f"{head_extra if k == 1 else ''}. {HEADING}")
         cut = _cut_line(label, left, flags, mcp) if last and left else ""
-        out.append(_render(f'<{tag} name="{_neutral(name)}" part="{k}/{len(pages)}">', head, items, cut) if items or cut else "")
+        out.append(_render(f'<{tag} name="{scope._neutral(name)}" part="{k}/{len(pages)}">', head, items, cut) if items or cut else "")
     while out and not out[-1]:
         out.pop()
     return Plan(out, total, [r for r, _ in left], sum(len(t) + 1 for _, t in left), note)

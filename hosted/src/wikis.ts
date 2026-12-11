@@ -70,6 +70,19 @@ export interface WikiRemoved {
   node: boolean;
 }
 
+/** The most wikis one batch removal names. */
+export const MAX_WIKI_BATCH = 50;
+
+/** One key's outcome in a batch removal: `removed`, `not_found`, `refused` (the global wiki, or a tree-named wiki without force) or
+ *  `error` (the removal failed and was rolled back alone). `message` is set unless the wiki was removed. */
+export interface WikiBatchResult {
+  key: string;
+  status: "removed" | "not_found" | "refused" | "error";
+  records: number;
+  node: boolean;
+  message?: string;
+}
+
 /** Remove a wiki and everything it holds. The OWNER's act (the admin route has already checked the key and a one-time code), the
  *  one way a wiki goes: made for the stray wiki a clone once registered. The global wiki never goes. A wiki that a repo node of the
  *  hierarchy names goes only with `force`, and then its node document is tombstoned (a sync carries that to the operator).
