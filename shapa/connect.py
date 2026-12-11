@@ -484,12 +484,18 @@ def snapshot(paths: list[Path], state: dict | None) -> tuple[dict, dict[str, byt
     pending: dict[str, bytes] = {}
     for path in dict.fromkeys(paths):
         key = str(path)
-        if key in files:
-            continue
         try:
             data = _read(path)
         except ConnectError:
             continue  # a link or a non-file: the wirer that owns it refuses it, naming it
+        if key in files:
+            # The kept original stays the first run's. A file that is neither what the last run left nor the original
+            # was edited since: the mark stays, so an uninstall takes shapa's entries out of it instead of putting the
+            # old bytes back over the edit.
+            rec = files[key]
+            if isinstance(rec, dict) and sha(data) not in (rec.get("post_sha"), rec.get("orig_sha")):
+                rec["edited"] = True
+            continue
         rec = {"existed": data is not None, "orig_sha": sha(data), "post_sha": None, "orig": None}
         if data is not None:
             with contextlib.suppress(OSError):
@@ -819,7 +825,7 @@ def _uninstall(ctx: Ctx) -> tuple[list[Report], int]:
     for key, rec in (state or {}).get("files", {}).items():
         path = Path(key)
         cur = _read(path)
-        if sha(cur) == rec.get("post_sha") and rec.get("post_sha") != rec.get("orig_sha"):
+        if sha(cur) == rec.get("post_sha") and rec.get("post_sha") != rec.get("orig_sha") and not rec.get("edited"):
             data = None
             if rec.get("existed"):
                 orig = orig_dir() / str(rec.get("orig"))

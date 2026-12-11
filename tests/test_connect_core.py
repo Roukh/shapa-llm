@@ -158,6 +158,33 @@ def test_a_file_edited_since_is_not_restored_over_the_edit(fake):
     assert any("edited since" in n for r in reports for n in r.notes)
 
 
+def test_an_edit_made_between_two_runs_survives_the_uninstall(fake):
+    path = fake.claude / "settings.json"
+    fake.claude.mkdir()
+    path.write_text('{"model": "x"}\n')
+    go()
+    data = json.loads(path.read_text())
+    data["added_between"] = 1  # the operator's edit, after the first run and before the second
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    go()  # as `shapa update` would
+    reports, status = go(uninstall=True)
+    assert status == 0
+    assert json.loads(path.read_text()) == {"model": "x", "added_between": 1}
+    assert any("edited since" in n for r in reports for n in r.notes)
+
+
+def test_a_rerun_never_replaces_the_kept_original(fake):
+    path = fake.claude / "settings.json"
+    fake.claude.mkdir()
+    path.write_bytes(b'{"model":  "x"}')
+    go()
+    kept = fake.shapa / "connect" / "orig"
+    first = {p.name: p.read_bytes() for p in kept.iterdir()}
+    path.write_text(path.read_text().replace("}", ', "later": 2}', 1))
+    go()
+    assert {p.name: p.read_bytes() for p in kept.iterdir()} == first
+
+
 def test_uninstall_with_nothing_recorded_does_nothing(fake):
     reports, status = go(uninstall=True)
     assert status == 0 and not connect.state_path().exists()
