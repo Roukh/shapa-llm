@@ -34,10 +34,8 @@ def respond(event: str, payload: dict) -> dict:
             return {}
         from shapa.gates import subagent
         return (subagent.on_start if event == "subagent-start" else subagent.on_stop)(payload, values)
-    if values.get("gates.learn") == "on":
-        from shapa.gates import stop
-        return stop.on_stop(payload, values)
-    return {}
+    from shapa.gates import stop
+    return stop.on_stop(payload, values) if stop.wanted(values) else {}
 
 
 def main(argv: list[str]) -> None:
