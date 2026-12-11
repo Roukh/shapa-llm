@@ -203,13 +203,15 @@ def _set_status(conn, v: SkillVersion, status: str) -> None:
 def _inherited_stage(conn, prev: SkillVersion | None, privileged: bool) -> list[str]:
     """The stage a new version takes from the one before it, so the baseline survives an
     update. ``stage:0`` is carried only by the operator's own CLI; a lesson or an agent's
-    version of a baseline skill is *proposed* for it."""
+    version of a baseline skill is *proposed* for it. Its action, service and folder scopes travel too."""
     if prev is None:
         return []
-    n = db.stage_of(db._tags_of(conn, prev.doc_id))
+    have = db._tags_of(conn, prev.doc_id)
+    out = [t for t in sorted(have) if t.startswith((db.ACTION_PREFIX, db.SERVICE_PREFIX, db.FOLDER_PREFIX))]
+    n = db.stage_of(have)
     if n is None:
-        return []
-    return [f"{db.STAGE_PREFIX}{n}"] if n or privileged else [db.STAGE_PROPOSED]
+        return out
+    return [*out, f"{db.STAGE_PREFIX}{n}"] if n or privileged else [*out, db.STAGE_PROPOSED]
 
 
 def add_version(conn, name: str, description: str, body: str, *, new: bool = False,

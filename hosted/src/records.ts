@@ -498,7 +498,19 @@ export const AGENT_SOURCE_PREFIX = "agent:";
  *  Not plain `node`: a wiki's own Node.js topic must not collide. */
 export const NODE_TAG = "shapa-node";
 export const NODE_ALIAS_PREFIX = "node:";
-export const RESERVED_DOC_TAGS: readonly string[] = [FOCUS_TAG, SKILL_TAG, NODE_TAG];
+/** A workflow (`workflow.ts`): a document tagged `workflow` and `workflow:NAME` holding a checklist; reserved like a skill. */
+export const WORKFLOW_TAG = "workflow";
+export const WORKFLOW_PREFIX = "workflow:";
+export const RESERVED_DOC_TAGS: readonly string[] = [FOCUS_TAG, SKILL_TAG, NODE_TAG, WORKFLOW_TAG];
+/** Scopes (F45): where a rule, memory, skill version or workflow applies, as tags a record may carry several of: `action:NAME`
+ *  (what an agent is doing, NAME one of ACTIONS), `service:NAME` (a service folder of a repo) and `folder:PATH` (repo-relative).
+ *  The local engine's `db.ACTIONS` and prefixes are the same (tests/test_parity.py). */
+export const ACTION_PREFIX = "action:";
+export const ACTIONS: readonly string[] = ["build", "review", "test", "deploy", "commit", "research", "write", "plan"];
+export const SERVICE_PREFIX = "service:";
+export const FOLDER_PREFIX = "folder:";
+/** Tags of one scope family on one record (the local `db.MAX_SCOPE_TAGS`). */
+export const MAX_SCOPE_TAGS = 8;
 
 /** Whether an alias names a node document, however it is spelled (case, width, padding). */
 export const isNodeAlias = (alias: unknown): boolean =>

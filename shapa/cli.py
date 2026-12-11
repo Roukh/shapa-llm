@@ -180,6 +180,9 @@ commands:
                  set ID N (0 = baseline, served in full, capped at 6,000
                  characters; only this CLI sets it), clear, list, pending
                  (records agents proposed for stage 0)
+  scope add|drop|list
+                 where a rule, memory, skill or workflow applies: add ID
+                 action|service|folder VALUE, drop, list
   tags [--wiki KEY] [--json]
                  every tag with its record counts; tags relate rules,
                  memories, skills, tasks and projects. `fetch --tag T`
@@ -559,10 +562,10 @@ def main(argv: list[str] | None = None) -> None:
         mod = importlib.import_module(f"shapa.{cmd}")
         mod.main(rest)
         return
-    if cmd in ("stage", "tags", "related", "project", "tasks"):
-        from shapa import projectfile, relate, stages, tasks
+    if cmd in ("stage", "scope", "tags", "related", "project", "tasks"):
+        from shapa import projectfile, relate, scope, stages, tasks
 
-        {"stage": stages.main, "tags": relate.main_tags, "related": relate.main_related,
+        {"stage": stages.main, "scope": scope.main, "tags": relate.main_tags, "related": relate.main_related,
          "project": projectfile.main, "tasks": tasks.main}[cmd](rest)
         return
     if cmd in ("map", "partition"):

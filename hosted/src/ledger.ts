@@ -186,7 +186,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   const bad = tagProblem({ kind, tags: meant, wikiKind });
   if (bad) fail("invalid", bad);
   let tags = normTags(meant);
-  if (kind === "D" && tags.some((t) => RESERVED_DOC_TAGS.includes(t))) fail("invalid", "the tags focus, skill and shapa-node are reserved for the focus record, skill versions and repo nodes");
+  if (kind === "D" && tags.some((t) => RESERVED_DOC_TAGS.includes(t))) fail("invalid", "the tags focus, skill, shapa-node and workflow are reserved for the focus record, skill versions, repo nodes and workflows");
   const wrongKind = kindProblem(wikiKind, kind, body.parent);
   if (wrongKind) fail("invalid", wrongKind);
   baselineMayWrite(d, kind, tags);
@@ -391,7 +391,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
       // The focus and skill tags make a record the engine's: no edit adds or removes one (a focus
       // record retagged `skill` would be an active skill version), and the focus record's tags are fixed.
       const reserved = (ts: readonly string[]) => ts.filter((t) => RESERVED_DOC_TAGS.includes(t)).sort().join(",");
-      if (reserved(nextTags) !== reserved(rec.tags)) fail("invalid", "the focus, skill and shapa-node tags are reserved");
+      if (reserved(nextTags) !== reserved(rec.tags)) fail("invalid", "the focus, skill, shapa-node and workflow tags are reserved");
       if (rec.tags.includes(FOCUS_TAG) && nextTags.join("\n") !== [...rec.tags].sort().join("\n")) fail("invalid", "the focus record's tags are fixed");
     }
     const gated = gateStage({ stored: rec.tags, next: nextTags, privileged: false, kind: k });
@@ -464,7 +464,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
     // and the focus and skill tags are the engine's, not a way around the gate.
     const was = projectOf(rec.tags);
     const now = projectOf(next.tags);
-    if ((was === null) !== (now === null)) fail("invalid", "the focus, skill and shapa-node tags are reserved");
+    if ((was === null) !== (now === null)) fail("invalid", "the focus, skill, shapa-node and workflow tags are reserved");
     if (now !== null && now !== was) {
       const held = projectHolder(repo, wiki, now, rec.uid);
       if (held) fail("conflict", refusal(held, now), { existing: held.id });
@@ -617,8 +617,8 @@ function agentMayDelete(d: Device, wiki: string, rec: Stored): void {
   guardPrinted(d, wiki, storedNames(rec));
   if (isBaseline(d) && (rec.kind === "F" || rec.kind === "J")) fail("forbidden", `${rec.id} is a ${TYPE_NAMES[rec.kind]}: features and jobs are the operator's (close them instead)`);
   if (hasBaseline(rec.tags) && rec.kind !== "N") fail("forbidden", `${rec.id} is baseline (stage 0): the operator deletes it`);
-  if (rec.kind === "D" && rec.tags.some((t) => t === FOCUS_TAG || t === SKILL_TAG || t === NODE_TAG)) {
-    fail("forbidden", `${rec.id} is an engine record (focus, skill or repo node): it is changed with \`shapa\` on the operator's machine`);
+  if (rec.kind === "D" && rec.tags.some((t) => RESERVED_DOC_TAGS.includes(t))) {
+    fail("forbidden", `${rec.id} is an engine record (focus, skill, workflow or repo node): it is changed with \`shapa\` on the operator's machine`);
   }
 }
 
@@ -647,8 +647,8 @@ export function deleteOwn(repo: Repo, d: Device, wiki: string, ref: string, surv
   } else {
     if (rec.device !== d.name) fail("forbidden", `${rec.id} was not written by this device: you delete only your own records (the operator deletes any)`);
     if (hasBaseline(rec.tags) && rec.kind !== "N") fail("forbidden", `${rec.id} is baseline (stage 0): the operator deletes it`);
-    if (rec.kind === "D" && rec.tags.some((t) => t === FOCUS_TAG || t === SKILL_TAG || t === NODE_TAG)) {
-      fail("forbidden", `${rec.id} is an engine record (focus, skill or repo node): it is changed with \`shapa\` on the operator's machine`);
+    if (rec.kind === "D" && rec.tags.some((t) => RESERVED_DOC_TAGS.includes(t))) {
+      fail("forbidden", `${rec.id} is an engine record (focus, skill, workflow or repo node): it is changed with \`shapa\` on the operator's machine`);
     }
   }
   const sv = isAgent(d) || survivor !== undefined ? survivorOf(repo, wiki, rec, survivor) : null;

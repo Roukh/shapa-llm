@@ -69,6 +69,9 @@ def _skill_size(conn: sqlite3.Connection, doc_id: str) -> int:
 def record_size(conn: sqlite3.Connection, record_id: str) -> int:
     """What a record counts against the baseline budget."""
     if record_id[:1] == db.DOC_KIND:
+        if db.WORKFLOW_TAG in db._tags_of(conn, record_id):
+            d = db.get_doc(conn, record_id)  # a workflow counts its title, like a rule its summary
+            return len(d.title) if d is not None else 0
         return _skill_size(conn, record_id)
     r = conn.execute("SELECT length(summary) FROM mri WHERE id = ?", (record_id,)).fetchone()
     return int(r[0]) if r else 0
@@ -87,7 +90,7 @@ def baseline_ids(conn: sqlite3.Connection, *, threshold: int = 0) -> list[str]:
             out.append((int(tag[-1]), 0 if letter == "R" else 1, int(rid[1:] or 0), rid))
         elif letter == db.DOC_KIND:
             tags = db._tags_of(conn, rid)
-            if db.SKILL_TAG in tags and "status:active" in tags:
+            if (db.SKILL_TAG in tags or db.WORKFLOW_TAG in tags) and "status:active" in tags:
                 out.append((int(tag[-1]), 2, int(rid[1:] or 0), rid))
     return [rid for *_, rid in sorted(out)]
 
@@ -101,7 +104,7 @@ def check_budget(conn: sqlite3.Connection, record_id: str | None, size: int | No
     (new) size, or ``None`` to measure the stored one; the record's own current size is not
     counted twice."""
     if record_id and record_id[:1] == db.DOC_KIND and "status:active" not in db._tags_of(conn, record_id):
-        return  # a skill version that is not in use is not served: activation checks the cap
+        return  # a skill or workflow version that is not in use is not served: activation checks the cap
     own = size if size is not None else (record_size(conn, record_id) if record_id else 0)
     now = baseline_size(conn)
     total = baseline_size(conn, exclude=record_id) + own
@@ -121,7 +124,7 @@ def set_stage(conn: sqlite3.Connection, ident: str, stage: int) -> str:
         raise db.LedgerError(f"a stage is a digit 0-{db.STAGE_MAX} (got {stage!r})")
     rid = _resolve(conn, ident)
     if not db.takes_stage(rid[:1], db._tags_of(conn, rid)):
-        raise db.LedgerError("a stage applies to rules, memories and skill versions only")
+        raise db.LedgerError("a stage applies to rules, memories, skill versions and workflows only")
     db.retag(conn, rid, add=[f"{db.STAGE_PREFIX}{n}"], drop_prefix=db.STAGE_PREFIX,
              drop=[db.STAGE_PROPOSED], privileged=True)
     # Setting a stage is the operator taking the rule on: an agent's label (its `source`) goes, so the session start no

@@ -77,7 +77,22 @@ SKILL_TAG = "skill"
 #: A repo node in the global wiki (``node.py``). Not plain ``node``: a wiki's own Node.js topic must not collide.
 NODE_TAG = "shapa-node"
 NODE_ALIAS_PREFIX = "node:"
-RESERVED_DOC_TAGS = (FOCUS_TAG, SKILL_TAG, NODE_TAG)
+#: A workflow (``workflow.py``): a document tagged ``workflow`` and ``workflow:NAME`` holding a checklist; reserved like a skill.
+WORKFLOW_TAG = "workflow"
+WORKFLOW_PREFIX = "workflow:"
+RESERVED_DOC_TAGS = (FOCUS_TAG, SKILL_TAG, NODE_TAG, WORKFLOW_TAG)
+#: Scopes (F45): where a rule, memory, skill version or workflow applies, as tags a record may carry several of:
+#: ``action:NAME`` (what an agent is doing, NAME one of :data:`ACTIONS`: the fixed list a hook infers from a tool call
+#: or a claimed job, ``shapa/scope.py``), ``service:NAME`` (a service folder of a repo) and ``folder:PATH``
+#: (repo-relative); ``project:KEY`` is the existing project scope. ``tests/test_parity.py`` holds the Worker's twin equal.
+ACTION_PREFIX = "action:"
+ACTIONS = ("build", "review", "test", "deploy", "commit", "research", "write", "plan")
+SERVICE_PREFIX = "service:"
+FOLDER_PREFIX = "folder:"
+MAX_SCOPE_TAGS = 8  # tags of one scope family on one record: what a scope loads stays bounded
+_SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_FOLDER_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_WORKFLOW_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 PROJECT_PREFIX = "project:"
 REPO_PREFIX = "repo:"
 #: ``serial:S<n>`` on a global ``agent_task``: the short code a builder types to start a session on it
@@ -119,9 +134,9 @@ LEARNING_TAGS = ("correction", "principle", "churn", "violation", "repeat", "rep
                  "meta-learning", "dismissed", "soft", "fire", "promote")
 LEARNING_TAG_PREFIXES = ("violations:", "revisions:", "repeats:", "serves:", "repeat-of:", "last-seen:",
                          "evidence:", "learned-at:", "generalized-into:")
-SYSTEM_TAGS = (SKILL_TAG, FOCUS_TAG, NODE_TAG, *OWNER_TAGS, IDEA_TAG, DECISION_TAG, *LEARNING_TAGS)
+SYSTEM_TAGS = (SKILL_TAG, FOCUS_TAG, NODE_TAG, WORKFLOW_TAG, *OWNER_TAGS, IDEA_TAG, DECISION_TAG, *LEARNING_TAGS)
 SYSTEM_TAG_PREFIXES = (STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", "rank:", PROJECT_PREFIX,
-                       REPO_PREFIX, SERIAL_PREFIX, *LEARNING_TAG_PREFIXES)
+                       REPO_PREFIX, SERIAL_PREFIX, WORKFLOW_PREFIX, ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, *LEARNING_TAG_PREFIXES)
 #: Kept under its old names for the callers that import them.
 RESERVED_ROW_TAGS = LEARNING_TAGS
 RESERVED_ROW_TAG_PREFIXES = LEARNING_TAG_PREFIXES
@@ -862,9 +877,10 @@ def check_tag_spelling(tags) -> None:
 def _imitates(tag: str, plain: str, spelled: str) -> bool:
     if not spelled.endswith(":"):
         return plain == spelled
-    if spelled in LEARNING_TAG_PREFIXES or spelled == SERIAL_PREFIX:
+    if spelled in LEARNING_TAG_PREFIXES or spelled in (SERIAL_PREFIX, FOLDER_PREFIX):
         # the learning loop's families carry mixed-case values (``last-seen:2026-11-13T10:00:00Z``,
-        # ``repeat-of:R12``), a serial its capital S: only the family name is checked
+        # ``repeat-of:R12``), a serial its capital S, a folder its path's case: only the family name is checked
+        # here (``check_scope_tags`` holds the values to their own shape)
         return plain.startswith(spelled) and not tag.startswith(spelled)
     return plain.startswith(spelled)
 
@@ -917,8 +933,61 @@ def stage_of(tags) -> int | None:
 
 
 def takes_stage(letter: str, tags=()) -> bool:
-    """Stages apply to rules, memories and skill versions."""
-    return letter in ("M", "R") or (letter == DOC_KIND and SKILL_TAG in tags)
+    """Stages apply to rules, memories, skill versions and workflows."""
+    return letter in ("M", "R") or (letter == DOC_KIND and (SKILL_TAG in tags or WORKFLOW_TAG in tags))
+
+
+def takes_scope(letter: str, tags=()) -> bool:
+    """Scope tags go on the four kinds of content an agent loads: rules, memories, skill versions and workflows
+    (the kinds that take a stage)."""
+    return takes_stage(letter, tags)
+
+
+def scope_tags_of(tags) -> dict[str, list[str]]:
+    """The values of each scope family a tag list carries: ``{"action": [...], "service": [...], "folder": [...]}``
+    (well-formed values only, sorted, no duplicates)."""
+    out: dict[str, list[str]] = {"action": [], "service": [], "folder": []}
+    for t in sorted(set(tags)):
+        for fam, prefix in (("action", ACTION_PREFIX), ("service", SERVICE_PREFIX), ("folder", FOLDER_PREFIX)):
+            if t.startswith(prefix):
+                out[fam].append(t[len(prefix):])
+    return out
+
+
+def check_scope_tags(tags, letter: str) -> None:
+    """The scope and workflow tags of one record are well formed: ``action:NAME`` with NAME in :data:`ACTIONS`,
+    ``service:NAME`` a slug (``a-z 0-9 . _ -``, up to 64), ``folder:PATH`` a repo-relative path (names of letters,
+    digits, ``.``, ``_``, ``-`` joined by ``/``, no ``.`` or ``..`` name, at most 80 characters with the prefix); a
+    record may carry several of each (at most :data:`MAX_SCOPE_TAGS` per family), only on a record that takes a stage;
+    ``workflow:NAME`` a slug beside ``workflow``, one per record. Raises :class:`LedgerError`."""
+    tags = list(tags)
+    acts = {t for t in tags if t.startswith(ACTION_PREFIX)}
+    svcs = {t for t in tags if t.startswith(SERVICE_PREFIX)}
+    folders = {t for t in tags if t.startswith(FOLDER_PREFIX)}
+    named = {t for t in tags if t.startswith(WORKFLOW_PREFIX)}
+    for t in sorted(acts):
+        if t[len(ACTION_PREFIX):] not in ACTIONS:
+            raise LedgerError(f"invalid action tag {t[:40]!r}: action:{'|'.join(ACTIONS)}")
+    for t in sorted(svcs):
+        if len(t) > 80 or not _SERVICE_RE.fullmatch(t[len(SERVICE_PREFIX):]):
+            raise LedgerError(f"invalid service tag {t[:40]!r}: service:NAME, a slug of a-z, 0-9, . _ and -, up to 64")
+    for t in sorted(folders):
+        path = t[len(FOLDER_PREFIX):]
+        if len(t) > 80 or not _FOLDER_RE.fullmatch(path) or any(part in (".", "..") for part in path.split("/")):
+            raise LedgerError(f"invalid folder tag {t[:40]!r}: a repo-relative path of letters, digits . _ - and / "
+                              "(no .. or . part, no leading or trailing slash), at most 80 characters")
+    for fam, group in (("action", acts), ("service", svcs), ("folder", folders)):
+        if len(group) > MAX_SCOPE_TAGS:
+            raise LedgerError(f"a record carries at most {MAX_SCOPE_TAGS} {fam} tags")
+    if (acts or svcs or folders) and not takes_scope(letter, tags):
+        raise LedgerError("an action, service or folder scope applies to rules, memories, skill versions and workflows only")
+    if named and not (letter == DOC_KIND and WORKFLOW_TAG in tags):
+        raise LedgerError("a workflow:NAME tag goes on a workflow document only")
+    for t in named:
+        if not _WORKFLOW_NAME_RE.fullmatch(t[len(WORKFLOW_PREFIX):]):
+            raise LedgerError(f"invalid workflow tag {t[:40]!r}: workflow:NAME, a slug of a-z, 0-9 and -, up to 64")
+    if len(named) > 1:
+        raise LedgerError("a workflow has one name")
 
 
 def is_research_note(note_id) -> bool:
@@ -951,7 +1020,7 @@ def check_stage_tags(tags, letter: str, note_id=None) -> None:
     if staged and proposed:
         raise LedgerError("a record cannot carry both a stage and a proposed stage")
     if (staged or proposed) and not takes_stage(letter, tags):
-        raise LedgerError("a stage applies to rules, memories and skill versions only")
+        raise LedgerError("a stage applies to rules, memories, skill versions and workflows only")
 
 
 def _stage_budget_check(conn: sqlite3.Connection, record_id: str | None, size: int | None) -> None:
@@ -986,6 +1055,8 @@ def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: st
         drop = [t for t in have if t.startswith(PROJECT_PREFIX) and t != mine[0]]
     if any(t.startswith((STAGE_PREFIX, PROPOSED_PREFIX)) for t in clean):
         check_stage_tags(have | set(clean), letter)
+    if any(t.startswith((ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, WORKFLOW_PREFIX)) for t in raw):
+        check_scope_tags(have | set(raw), letter)
     insert = [t for t in clean if t not in have]
     if len((have - set(drop)) | set(insert)) > MAX_TAGS:
         raise LedgerError(f"a record carries at most {MAX_TAGS} tags")
@@ -1379,7 +1450,7 @@ def add_doc(conn: sqlite3.Connection, title: str, body: str = "", *, tags=(), al
     tags = [t for t in (_clean_tag(x) for x in tags) if t]
     if not system and any(t in RESERVED_DOC_TAGS for t in tags):
         raise LedgerError(f"the tags {', '.join(RESERVED_DOC_TAGS)} are reserved: "
-                          "use `shapa focus`, `shapa skill` and `shapa node`")
+                          "use `shapa focus`, `shapa skill`, `shapa workflow` and `shapa node`")
     if not system and is_node_alias(alias):
         raise LedgerError(f"the alias prefix {NODE_ALIAS_PREFIX!r} is reserved for `shapa node`")
     key = clean_project(project)
@@ -1638,15 +1709,15 @@ def tag(conn: sqlite3.Connection, target: str, tags, *, privileged: bool = False
         clean = [t for t in (_clean_tag(x) for x in tags) if t]
         if any(t in RESERVED_DOC_TAGS for t in clean):
             raise LedgerError(f"the tags {', '.join(RESERVED_DOC_TAGS)} are reserved: "
-                              "use `shapa focus`, `shapa skill` and `shapa node`")
+                              "use `shapa focus`, `shapa skill`, `shapa workflow` and `shapa node`")
         check_project_tags([" ".join(str(x).split()) for x in tags])  # before any truncation
         moves = sorted({t for t in clean if t.startswith(PROJECT_PREFIX)})
         if len(moves) > 1:
             raise LedgerError("a document belongs to one project")
         doc = get_doc(conn, target)
         if doc is not None and any(t in RESERVED_DOC_TAGS for t in doc.tags):
-            raise LedgerError(f"{target} is the focus record, a skill version or a node: its tags are the "
-                              "engine's, use `shapa focus`, `shapa skill` and `shapa node`")
+            raise LedgerError(f"{target} is the focus record, a skill version, a workflow or a node: its tags are the "
+                              "engine's, use `shapa focus`, `shapa skill`, `shapa workflow` and `shapa node`")
         if doc is not None and moves:
             was, new = project_of(doc.tags), moves[0][len(PROJECT_PREFIX):]
             # the lean gate also covers a retag: no moving into a project another document holds

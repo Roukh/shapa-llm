@@ -4,7 +4,7 @@
 // relation index (relations.ts), the session text, the stage gate and the reach filter all read
 // from here.
 
-import { NODE_TAG, PROJECT_PREFIX, RANK_PREFIX, REPO_PREFIX, SERIAL_PREFIX, cmp, type Kind } from "./records.js";
+import { ACTION_PREFIX, FOLDER_PREFIX, NODE_TAG, PROJECT_PREFIX, RANK_PREFIX, REPO_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, cmp, type Kind } from "./records.js";
 
 export const STAGE_MAX = 9;
 export const STAGE_PREFIX = "stage:";
@@ -24,8 +24,8 @@ export const LEARNING_TAGS: readonly string[] = ["correction", "principle", "chu
 export const LEARNING_PREFIXES: readonly string[] = ["violations:", "revisions:", "repeats:", "serves:", "repeat-of:", "last-seen:", "evidence:", "learned-at:", "generalized-into:"];
 
 /** Tags that are the engine's, not topics: never listed in TOPICS or the tag index (unless asked). */
-export const SYSTEM_TAGS: readonly string[] = ["skill", "focus", NODE_TAG, "human_task", "agent_task", IDEA_TAG, DECISION_TAG, ...LEARNING_TAGS];
-export const SYSTEM_PREFIXES: readonly string[] = [STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", RANK_PREFIX, PROJECT_PREFIX, REPO_PREFIX, SERIAL_PREFIX, ...LEARNING_PREFIXES];
+export const SYSTEM_TAGS: readonly string[] = ["skill", "focus", NODE_TAG, WORKFLOW_TAG, "human_task", "agent_task", IDEA_TAG, DECISION_TAG, ...LEARNING_TAGS];
+export const SYSTEM_PREFIXES: readonly string[] = [STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", RANK_PREFIX, PROJECT_PREFIX, REPO_PREFIX, SERIAL_PREFIX, WORKFLOW_PREFIX, ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, ...LEARNING_PREFIXES];
 
 export function isSystemTag(tag: string): boolean {
   return SYSTEM_TAGS.includes(tag) || SYSTEM_PREFIXES.some((p) => tag.startsWith(p));
@@ -125,7 +125,7 @@ export function baseVisible(kind: Kind, tags: readonly string[], wiki = ""): boo
     case "M": return tags.includes(IDEA_TAG) || tags.includes(DECISION_TAG) || hasBaseline(tags);
     case "D":
       if (tags.includes(NODE_TAG)) return false; // a repo node holds a repo's principles: never a baseline device's
-      return tags.includes("skill") ? hasBaseline(tags) || tags.includes("status:active") : true;
+      return tags.includes("skill") || tags.includes(WORKFLOW_TAG) ? hasBaseline(tags) || tags.includes("status:active") : true;
     case "N": return hasBaseline(tags); // a note's stage:0 is the access marker
     default: return true;
   }
@@ -134,5 +134,5 @@ export function baseVisible(kind: Kind, tags: readonly string[], wiki = ""): boo
 /** The staged kinds: a `baseline` device never writes one. */
 export const isStagedKind = (kind: Kind, tags: readonly string[]): boolean => {
   const b = bucketOf(kind, tags);
-  return b === "R" || b === "I" || b === "M" || b === "S";
+  return b === "R" || b === "I" || b === "M" || b === "S" || (kind === "D" && tags.includes(WORKFLOW_TAG));
 };
