@@ -1,0 +1,130 @@
+"""Claude Code: the user-level ``settings.json`` (``$CLAUDE_CONFIG_DIR`` or ``~/.claude``) from the compiled policy.
+
+What goes in, in this order, so a second run writes the same bytes:
+
+1. every shapa hook already there, in any spelling, any legacy marker the operator listed and every
+   ``shapa maintain --prune`` hook come out (``connecthooks.strip``); the operator's own hooks and every other key stay;
+2. ``policycompile.claude`` adds the guard's pre-tool hook (``onFailure: block`` when the policy fails closed), the
+   scope hook, the sandbox switches, the permission denies (secret files, credential folders, the device token, the
+   policy and harness settings) and the MCP rules, all of them additions to what the operator wrote;
+3. the session hooks that read and write shapa's memory, below, then ``retarget`` for a shapa that is not on PATH.
+
+Memory hooks fail soft (a failed one is a non-blocking error); only the guard blocks. The hook order inside one
+event does not matter to Claude (the hooks of an event run side by side), so two calls that must run in order are
+one command (``connecthooks.chain``).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from shapa import connect, connecthooks, harness, policycompile
+from shapa.connect import ConnectError, Ctx, Report, Wirer
+from shapa.connecthooks import Spec, chain
+
+SYNC = "shapa remote sync --hook"
+START = "SHAPA_SERVE_AUTOSTART=1 shapa bootstrap"
+#: Hooks of the lifecycle housekeeping (F42): fail soft, local, bounded.
+LIFECYCLE = (("SessionStart", "prune", "--session-start"), ("SessionStart", "reap", "--session-start"),
+             ("SessionStart", "sweep", "--session-start"), ("Stop", "prune", "--stop"), ("Stop", "reap", "--stop"),
+             ("SessionEnd", "prune", "--session-end"), ("SessionEnd", "reap", "--session-end"))
+END_TIMEOUT = 30
+
+
+def table(ctx: Ctx, guard: bool) -> list[Spec]:
+    """The session hooks of a Claude Code install."""
+    commit = not ctx.opts.no_auto_commit
+    specs = [
+        # one command: the sync runs before the session start that reports it, and both read the hook payload
+        Spec("SessionStart", chain(SYNC, START), name="sync, then session start"),
+        Spec("SessionStart", "shapa ledger hook-start"),
+    ]
+    if commit:
+        specs.append(Spec("SessionStart", "shapa commit --hook"))  # the catch-up of a session that crashed
+    specs += [Spec(event, f"shapa lifecycle {sub} {flag}") for event, sub, flag in LIFECYCLE if event == "SessionStart"]
+    specs += [
+        Spec("UserPromptSubmit", "shapa fetch"),
+        Spec("UserPromptSubmit", "shapa correction"),
+        Spec("UserPromptSubmit", "shapa serial --hook"),
+        Spec("UserPromptSubmit", "shapa reload --hook"),
+        Spec("SubagentStart", "shapa reload --hook"),
+        Spec("Stop", chain("shapa capture", f"{SYNC} --if-changed")),
+        Spec("SubagentStop", "shapa capture"),
+        Spec("PostToolUse", "shapa ledger hook-posttool", matcher="Bash"),
+    ]
+    if guard:  # the tab state and the redacted output of an MCP call
+        specs.append(Spec("PostToolUse", "shapa hook posttool --harness claude", matcher="mcp__.*"))
+    specs += [Spec(event, f"shapa lifecycle {sub} {flag}") for event, sub, flag in LIFECYCLE if event == "Stop"]
+    end = [chain("shapa commit --hook", SYNC)] if commit else [SYNC]
+    specs += [Spec("SessionEnd", c, timeout=END_TIMEOUT) for c in end]
+    specs += [Spec(event, f"shapa lifecycle {sub} {flag}", timeout=END_TIMEOUT) for event, sub, flag in LIFECYCLE
+              if event == "SessionEnd"]
+    return specs
+
+
+class ClaudeWirer(Wirer):
+    id = "claude-code"
+
+    def root(self) -> Path:
+        return harness.config_root("claude-code")
+
+    def settings_path(self) -> Path:
+        return self.root() / "settings.json"
+
+    def paths(self, ctx: Ctx) -> list[Path]:
+        return [self.settings_path()]
+
+    def wire(self, ctx: Ctx, report: Report) -> None:
+        path = self.settings_path()
+        data, indent, newline = connect.load_json(ctx, path)
+        base = _copy(data)
+        hooks = base.get("hooks")
+        if hooks is not None and not isinstance(hooks, dict):
+            raise ConnectError(f"{path}: hooks is not an object", "fix the file, then run `shapa connect` again; it was not changed")
+        try:
+            change = connecthooks.strip(hooks, connect.legacy_markers(ctx)) if hooks else connecthooks.Change()
+            if hooks is not None and not hooks:
+                base.pop("hooks")
+            settings, notes = policycompile.claude(ctx.policy(), base)
+            guard = bool(ctx.policy().get("hooks.pretool")) and ctx.policy().get("guard.mode") != "off"
+            connecthooks.add(settings.setdefault("hooks", {}), table(ctx, guard))
+        except (policycompile.CompileError, connecthooks.HooksError) as exc:
+            raise ConnectError(f"{path}: {exc}", "fix the file or the policy (`shapa policy check`), then run `shapa connect` again; it was not changed") from None
+        connecthooks.retarget(settings["hooks"], ctx.invocation)
+        if settings != data:
+            if change.removed_legacy:
+                report.notes.append(f"removed {change.removed_legacy} legacy hook(s) matching a marker you listed")
+            if change.removed_prune:
+                report.notes.append(f"removed {change.removed_prune} prune hook(s): prune is operator-run only")
+        report.notes += change.notes + notes
+        if settings != data:
+            ctx.stage(path, connect.dump_json(settings, indent, newline))
+
+    def unwire(self, ctx: Ctx, report: Report) -> None:
+        path = self.settings_path()
+        if ctx.fs.read(path) is None:
+            return
+        data, indent, newline = connect.load_json(ctx, path)
+        hooks = data.get("hooks")
+        if not isinstance(hooks, dict):
+            return
+        before = _copy(data)
+        try:
+            connecthooks.strip(hooks)
+        except connecthooks.HooksError as exc:
+            raise ConnectError(f"{path}: {exc}", "fix the file; it was not changed") from None
+        if not hooks:
+            data.pop("hooks")
+        if data != before:
+            ctx.stage(path, connect.dump_json(data, indent, newline))
+            report.notes.append("permission rules and sandbox entries the policy added stay: remove them by hand if you "
+                                "no longer want them")
+
+
+def _copy(value):
+    import copy
+
+    return copy.deepcopy(value)
+
+
+connect.register(ClaudeWirer())

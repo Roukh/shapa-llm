@@ -349,6 +349,27 @@ def _read(path: Path) -> bytes | None:
     return data
 
 
+def load_json(ctx: Ctx, path: Path, what: str = "settings") -> tuple[dict, int | str, bool]:
+    """A JSON settings file as (data, indent, ends with a newline), read through the staging layer so an earlier
+    step of this run is seen. Missing or empty is an empty object. A symlink, a file over 1 MB, not UTF-8, not JSON
+    (a comment-bearing file is not) or not an object is refused, naming the file and how to go on."""
+    where = "fix or move the file, then run `shapa connect` again; it was not changed"
+    data = ctx.fs.read(path)  # a symlink or a non-file is refused here
+    if data is not None and len(data) > MAX_FILE:
+        raise ConnectError(f"{path} is over 1 MB", where)
+    try:
+        text = None if data is None else data.decode("utf-8")
+        return harness._json_load(text, path)
+    except UnicodeDecodeError:
+        raise ConnectError(f"{path} is not valid UTF-8", where) from None
+    except HarnessError as exc:
+        raise ConnectError(f"{path} is not a JSON object ({what}): {str(exc).split(';')[0]}", where) from None
+
+
+def dump_json(data: dict, indent: int | str, newline: bool) -> str:
+    return harness._json_dump(data, indent, newline)
+
+
 def _missing_dirs(path: Path) -> list[str]:
     out = []
     for parent in path.parents:
@@ -362,12 +383,16 @@ def _write_private(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     harness._atomic_write(path, data)
     os.chmod(path, 0o600)
+    if path.parent.name == "orig":  # the originals may hold a token the operator kept in a settings file
+        os.chmod(path.parent, 0o700)
 
 
-def snapshot(paths: list[Path], state: dict | None) -> dict:
-    """Keep the original bytes of every path not already kept (a second run keeps the first run's)."""
+def snapshot(paths: list[Path], state: dict | None) -> tuple[dict, dict[str, bytes]]:
+    """The original bytes of every path not already kept (a second run keeps the first run's), read now and written
+    by :func:`save_state` only when the run wrote something: a run that refuses everything leaves no trace."""
     state = state or {"version": STATE_VERSION, "files": {}, "created_dirs": [], "harnesses": []}
     files = state["files"]
+    pending: dict[str, bytes] = {}
     for path in dict.fromkeys(paths):
         key = str(path)
         if key in files:
@@ -376,14 +401,14 @@ def snapshot(paths: list[Path], state: dict | None) -> dict:
             data = _read(path)
         except ConnectError:
             continue  # a link or a non-file: the wirer that owns it refuses it, naming it
-        rec ={"existed": data is not None, "orig_sha": sha(data), "post_sha": None, "orig": None}
+        rec = {"existed": data is not None, "orig_sha": sha(data), "post_sha": None, "orig": None}
         if data is not None:
             name = hashlib.sha256(key.encode()).hexdigest()[:24]
-            _write_private(orig_dir() / name, data)
+            pending[name] = data
             rec["orig"] = name
         state["created_dirs"] = list(dict.fromkeys([*state.get("created_dirs", []), *_missing_dirs(path)]))
         files[key] = rec
-    return state
+    return state, pending
 
 
 def record_post(state: dict) -> None:
@@ -394,7 +419,9 @@ def record_post(state: dict) -> None:
             rec["post_sha"] = None
 
 
-def save_state(state: dict) -> None:
+def save_state(state: dict, pending: dict[str, bytes]) -> None:
+    for name, data in pending.items():
+        _write_private(orig_dir() / name, data)
     _write_private(state_path(), (json.dumps(state, indent=2, sort_keys=True) + "\n").encode())
 
 
@@ -490,9 +517,11 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
     if not names and not (EXTRAS and not opts.no_host):
         return [Report("connect", "skipped", notes=["no agent harness detected: name one with --harness"])], 0
     state = load_state()
+    state_existed = state is not None
+    pending: dict[str, bytes] = {}
     tracked = tracked_paths(ctx, names)
     if not ctx.plan:
-        state = snapshot(tracked, state)
+        state, pending = snapshot(tracked, state)
     before_prompt = {h: h in ((harness.load_state().get("harnesses")) or {}) for h in names}
     prompt_results = []
     if opts.prompt_mode != "skip" and any(n in harness.SUPPORTED for n in names):
@@ -553,8 +582,9 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
             except Exception as exc:  # an external CLI must not undo the files
                 _owner(reports, None).notes.append(f"{action.text}: failed ({type(exc).__name__}: {str(exc)[:120]})")
         state["harnesses"] = sorted(set(state.get("harnesses", [])) | {r.harness for r in reports if r.harness in WIRERS and r.action != "refused"})
-        record_post(state)
-        save_state(state)
+        if state_existed or changed or any(res.action in ("installed", "updated") for res in prompt_results):
+            record_post(state)
+            save_state(state, pending)
     for note in ctx.notes:
         (reports[0] if reports else Report("connect")).notes.append(note)
     status = 1 if any(r.action == "refused" for r in reports) else 0
