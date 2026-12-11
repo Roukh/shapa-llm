@@ -4,7 +4,8 @@
 Where it lives (the same files ``hierarchy.py`` reads and writes; it carries these keys through its rewrites):
 
 * **global** ``<global wiki>/shapa.toml``: the operator's base. It is the only layer that sets values freely.
-* **repo** ``<repo wiki>/shapa.toml``.
+* **repo** ``<repo wiki>/shapa.toml``. The repo root is the git top level (a wiki marker anywhere below it is a
+  problem, not a new root), and a write root that is a symbolic link or leaves the repo is a problem too.
 * **service folder** ``<folder>/.shapa.toml`` for any folder below the repo root that holds one, from the root
   down to the folder the session works in (outermost first). A ``.shapa.toml`` at the repo root is no layer:
   the repo's own policy is the wiki file, so it is a problem and the policy fails closed.

@@ -173,3 +173,10 @@ def test_writing_the_opencode_plugin_is_the_operators_and_never_through_a_symlin
         os.symlink(real, out)
         assert policycmd.run(["compile", "opencode", "--out", str(out)]) == 2
         assert real.read_text(encoding="utf-8") == "x"
+
+
+def test_the_opencode_plugin_carries_the_protected_paths_from_the_pack_and_the_global_wiki(tree):
+    text, notes = compile_(tree, "opencode")
+    assert '".shapa/shapa.toml"' in text and '".shapa/AGENTS.md"' in text
+    assert json.dumps(str(tree.global_wiki / "shapa.toml")) in text
+    assert any("shell" in n and "not seen" in n for n in notes)

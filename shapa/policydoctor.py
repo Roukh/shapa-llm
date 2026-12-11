@@ -130,18 +130,88 @@ def _claude_drift(p: policymod.Policy, loaded: list[tuple[Path, dict]]) -> list[
         return [f"the policy cannot be compiled for Claude Code: {exc}"]
     found: list[str] = []
     fix = "run `shapa policy compile claude --out FILE`"
-    sandboxes = [s.get("sandbox") for _, s in loaded if isinstance(s.get("sandbox"), dict)]
-    if wanted.get("sandbox", {}).get("enabled") and not any(sb.get("enabled") is True for sb in sandboxes):
-        found.append(f"the policy asks for a sandbox and Claude Code's sandbox is off ({fix})")
-    if wanted.get("sandbox", {}).get("failIfUnavailable") and not any(sb.get("failIfUnavailable") is True for sb in sandboxes):
+    want_sb = wanted.get("sandbox", {})
+    if want_sb.get("enabled") and _effective(loaded, "sandbox", "enabled") is not True:
+        found.append(f"the policy asks for a sandbox and Claude Code's sandbox is off ({fix}; a settings.local.json "
+                     "outranks the user file)")
+    if want_sb.get("failIfUnavailable") and _effective(loaded, "sandbox", "failIfUnavailable") is not True:
         found.append(f"the policy requires the sandbox but failIfUnavailable is not set, so commands run unsandboxed "
                      f"when it cannot start ({fix})")
+    if want_sb.get("allowUnsandboxedCommands") is False and _effective(loaded, "sandbox", "allowUnsandboxedCommands") is not False:
+        found.append(f"the policy requires the sandbox but allowUnsandboxedCommands is not false, so a command may "
+                     f"ask to run outside it ({fix})")
+    if _effective(loaded, "disableAllHooks") is True:
+        found.append("disableAllHooks is true in Claude Code's settings: no shapa hook runs at all")
+    if _effective(loaded, "permissions", "defaultMode") == "bypassPermissions":
+        found.append("permissions.defaultMode is bypassPermissions: every tool call runs without asking")
+    found += _hook_drift(wanted, loaded, fix)
+    found += _excluded_drift(p, want_sb, loaded)
     have = set(_union(loaded, "permissions", "deny"))
     missing = [r for r in wanted.get("permissions", {}).get("deny", []) if r not in have]
     if missing:
         found.append(f"{len(missing)} deny rule(s) the policy asks for are missing from Claude Code's settings "
                      f"(e.g. {', '.join(missing[:3])}); {fix}")
+    held = set(_union(loaded, "sandbox", "filesystem", "denyWrite"))
+    unwritable = [r for r in want_sb.get("filesystem", {}).get("denyWrite", []) if r not in held]
+    if unwritable:
+        found.append(f"{len(unwritable)} sandbox denyWrite entr(ies) the policy asks for are missing "
+                     f"(e.g. {', '.join(unwritable[:3])}): a shell could write the policy files; {fix}")
     return found
+
+
+def _effective(loaded, *path):
+    """A scalar as Claude Code reads it: the last file that sets it wins (user, then project, then local)."""
+    value, seen = None, False
+    for _, settings in loaded:
+        node = settings
+        for key in path:
+            node = node.get(key) if isinstance(node, dict) else None
+        if node is not None:
+            value, seen = node, True
+    return value if seen else None
+
+
+def _shapa_pretool(loaded) -> list[dict]:
+    found = []
+    for _, settings in loaded:
+        hooks = settings.get("hooks")
+        for group in (hooks.get("PreToolUse") if isinstance(hooks, dict) else None) or []:
+            for hook in (group.get("hooks") or []) if isinstance(group, dict) else ():
+                if isinstance(hook, dict) and "hook pretool" in str(hook.get("command", "")):
+                    found.append(hook)
+    return found
+
+
+def _hook_drift(wanted: dict, loaded, fix: str) -> list[str]:
+    asked = [h for g in wanted.get("hooks", {}).get("PreToolUse", []) for h in g.get("hooks", [])]
+    if not asked:
+        return []
+    have = _shapa_pretool(loaded)
+    if not have:
+        return [f"the policy asks for the guard and no shapa pre-tool hook is wired in Claude Code's settings ({fix})"]
+    if any(h.get("onFailure") == "block" for h in asked) and not all(h.get("onFailure") == "block" for h in have):
+        return [f"the policy says a failing hook blocks and a shapa pre-tool hook has no onFailure = block, so a "
+                f"crash lets the call run ({fix})"]
+    return []
+
+
+#: Programs that, run outside the sandbox, are the sandbox's way out (a shell, an interpreter, a wildcard).
+ESCAPE_WORDS = frozenset({"*", "bash", "sh", "zsh", "dash", "fish", "env", "sudo", "xargs", "python", "python3", "node",
+                          "perl", "ruby", "npx", "docker"})
+
+
+def _excluded_drift(p: policymod.Policy, want_sb: dict, loaded) -> list[str]:
+    listed = set(want_sb.get("excludedCommands", []))
+    have = [e for e in _union(loaded, "sandbox", "excludedCommands") if isinstance(e, str)]
+    if p.get("sandbox.required"):
+        extra = [e for e in have if e not in listed]
+    else:
+        extra = [e for e in have if e not in listed and e.split(" ")[0].rsplit("/", 1)[-1] in ESCAPE_WORDS]
+    if not extra:
+        return []
+    return [f"sandbox.excludedCommands holds {', '.join(repr(e) for e in extra[:4])}, which the policy does not list: "
+            "it runs outside the sandbox. Remove it from the settings (a compile keeps the operator's own entries "
+            "unless the sandbox is required)"]
 
 
 def report(start=None) -> dict:

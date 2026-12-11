@@ -138,3 +138,226 @@ def test_the_wiki_markers_are_protected_names(tree):
     assert ".shapa/AGENTS.md" in names and "shapa/AGENTS.md" in names
     deny = compiled(tree)[0]["permissions"]["deny"]
     assert "Edit(**/.shapa/AGENTS.md)" in deny and "Edit(**/shapa/AGENTS.md)" in deny
+
+
+# --- 3. the doctor reads the settings the way Claude Code layers them (audit S2) -------------------------------------
+
+from tests.test_doctor_policy import about, box, compile_into, findings  # noqa: E402,F401  (fixtures and helpers)
+
+
+def local_file(box):
+    return box.repo / ".claude" / "settings.local.json"
+
+
+def put_local(box, data):
+    local_file(box).parent.mkdir(exist_ok=True)
+    local_file(box).write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_a_local_settings_file_that_turns_the_sandbox_and_every_hook_off_is_reported(box):
+    compile_into(box)
+    put_local(box, {"sandbox": {"enabled": False, "failIfUnavailable": False, "allowUnsandboxedCommands": True,
+                                "excludedCommands": ["*"]}, "disableAllHooks": True})
+    found = findings(box)
+    assert any("sandbox is off" in f for f in found)
+    assert any("disableAllHooks" in f for f in found)
+    assert any("excludedCommands" in f for f in found)
+
+
+def test_a_missing_pretool_hook_is_reported_even_when_every_deny_rule_is_there(box):
+    s = compile_into(box)
+    s.pop("hooks")
+    box.claude.write_text(json.dumps(s), encoding="utf-8")
+    assert about(box, "no shapa pre-tool hook")
+
+
+def test_a_pretool_hook_that_fails_open_is_reported_when_the_policy_says_closed(box):
+    s = compile_into(box)
+    for group in s["hooks"]["PreToolUse"]:
+        for hook in group["hooks"]:
+            hook.pop("onFailure", None)
+    box.claude.write_text(json.dumps(s), encoding="utf-8")
+    assert about(box, "onFailure")
+
+
+def test_unsandboxed_commands_under_a_required_sandbox_are_reported(box):
+    (box.global_wiki / "shapa.toml").write_text('preset = "strict"\n', encoding="utf-8")
+    s = compile_into(box)
+    put_local(box, {"sandbox": {"allowUnsandboxedCommands": True}})
+    assert about(box, "allowUnsandboxedCommands")
+    assert s["sandbox"]["allowUnsandboxedCommands"] is False
+
+
+def test_bypass_permissions_mode_is_reported(box):
+    compile_into(box, permissions={"defaultMode": "bypassPermissions", "deny": []})
+    assert about(box, "bypassPermissions")
+
+
+def test_an_excluded_command_the_policy_does_not_list_is_reported(box):
+    s = compile_into(box)
+    s.setdefault("sandbox", {})["excludedCommands"] = ["bash *"]
+    box.claude.write_text(json.dumps(s), encoding="utf-8")
+    assert about(box, "excludedCommands")
+
+
+def test_a_machine_compiled_from_the_policy_is_still_quiet(box):
+    compile_into(box)
+    assert findings(box) == []
+
+
+# --- 4. strict and the escapes an existing settings file carries (audit S3) -----------------------------------------
+
+ESCAPES = {"sandbox": {"excludedCommands": ["bash *", "python3 *"],
+                       "network": {"allowUnixSockets": ["/run/docker.sock"], "allowAllUnixSockets": True}}}
+
+
+def test_under_a_required_sandbox_the_excluded_commands_are_the_policys_list_and_the_rest_is_said(tree):
+    g(tree, 'preset = "strict"\n[sandbox]\nnetwork = "none"\n')
+    s, notes = compiled(tree, ESCAPES)
+    assert "bash *" not in s["sandbox"]["excludedCommands"] and "python3 *" not in s["sandbox"]["excludedCommands"]
+    assert any("bash *" in n and "excludedCommands" in n for n in notes)
+    net = s["sandbox"]["network"]
+    assert "allowAllUnixSockets" not in net and "allowUnixSockets" not in net
+    assert any("unix socket" in n.lower() for n in notes)
+
+
+def test_without_a_required_sandbox_the_operators_entries_stay(tree):
+    g(tree, 'preset = "standard"\n')
+    s, _ = compiled(tree, ESCAPES)
+    assert "bash *" in s["sandbox"]["excludedCommands"]
+
+
+def test_a_network_none_policy_says_that_project_settings_ignore_strict_allowlist(tree):
+    g(tree, 'preset = "strict"\n[sandbox]\nnetwork = "none"\n')
+    _, notes = compiled(tree)
+    assert any("strictAllowlist" in n and "project" in n for n in notes)
+
+
+# --- 5. compile --out through a symlinked folder, and a FIFO (audit S4) --------------------------------------------
+
+@pytest.fixture
+def operator(monkeypatch):
+    monkeypatch.setattr(policycmd, "terminal", lambda: True)
+
+
+def test_compile_out_refuses_a_path_that_goes_through_a_symlinked_folder(tree, operator, tmp_path, capsys):
+    real = tmp_path / "home" / ".claude"
+    (tree.repo / ".claude").symlink_to(real)
+    code = policycmd.run(["compile", "claude", "--out", str(tree.repo / ".claude" / "settings.json")], cwd=tree.repo)
+    assert code == 2 and "symbolic link" in capsys.readouterr().err
+    assert not (real / "settings.json").exists() and not (real / "settings.json.shapa-bak").exists()
+
+
+def test_compile_out_refuses_a_fifo_without_hanging(tree, operator, tmp_path):
+    fifo = tmp_path / "settings.json"
+    os.mkfifo(fifo)
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault("v", policycmd.run(["compile", "claude", "--out", str(fifo)],
+                                                                         cwd=tree.repo)), daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive(), "compile --out hung on a FIFO"
+    assert box["v"] == 2
+
+
+def test_a_backup_is_never_written_through_a_link_made_in_between(tree, operator, tmp_path):
+    out = tmp_path / "settings.json"
+    out.write_text("{}", encoding="utf-8")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep", encoding="utf-8")
+    (tmp_path / "settings.json.shapa-bak").symlink_to(victim)
+    assert policycmd.run(["compile", "claude", "--out", str(out)], cwd=tree.repo) == 0
+    assert victim.read_text(encoding="utf-8") == "keep"
+
+
+# --- 6. the policy files are write-denied in the sandbox, not only for the edit tool (review B2) --------------------
+
+def test_claude_gets_sandbox_write_denies_for_the_policy_the_packs_the_wiki_marker_and_the_harness_settings(tree):
+    s, _ = compiled(tree)
+    deny = s["sandbox"]["filesystem"]["denyWrite"]
+    for want in ("**/shapa.toml", "**/.shapa.toml", "**/.shapa/shapa.toml", "**/.shapa/AGENTS.md",
+                 "**/.claude/settings.json", "**/.claude/settings.local.json", "**/.codex/config.toml",
+                 "**/opencode.json", str(tree.global_wiki / "shapa.toml"), str(tree.global_wiki / "policy"),
+                 "~/.claude/settings.json"):
+        assert want in deny, want
+
+
+def test_the_pointer_to_the_global_wiki_is_protected_too(tree):
+    s, _ = compiled(tree)
+    pointer = str(config.CONFIG_FILE)
+    assert pointer in s["sandbox"]["filesystem"]["denyWrite"] and f"Edit(/{pointer})" in s["permissions"]["deny"]
+
+
+def test_an_off_policy_asks_for_no_write_deny(tree):
+    g(tree, 'preset = "off"\n')
+    s, _ = compiled(tree)
+    assert "denyWrite" not in s.get("sandbox", {}).get("filesystem", {})
+
+
+def test_the_doctor_wants_the_write_denies_the_policy_compiles(box):
+    s = compile_into(box)
+    s["sandbox"]["filesystem"].pop("denyWrite")
+    box.claude.write_text(json.dumps(s), encoding="utf-8")
+    assert about(box, "denyWrite")
+
+
+def test_codex_and_gemini_say_plainly_that_they_have_no_write_deny(tree):
+    _, codex = policycompile.codex(policy.load(tree.repo))
+    _, gemini = policycompile.gemini(policy.load(tree.repo))
+    _, toml_notes = policycompile.codex_toml(policy.load(tree.repo))
+    for notes in (codex, gemini):
+        assert any("not write-protected" in n and "shapa.toml" in n for n in notes)
+    assert any("not write-protected" in n for n in toml_notes)
+
+
+def test_policy_check_lists_which_harnesses_leave_the_policy_files_writable(tree, capsys):
+    assert policycmd.run(["check"], cwd=tree.repo) == 0
+    out = capsys.readouterr().out
+    assert "write protection" in out and "claude" in out and "codex" in out and "gemini" in out
+
+
+# --- 7. `shapa env run` still works under the .env read deny -----------------------------------------------------
+
+def test_the_env_run_command_is_the_one_excluded_command_the_secret_read_deny_needs(tree):
+    s, notes = compiled(tree)
+    assert "**/.env" in s["sandbox"]["filesystem"]["denyRead"]
+    assert {"shapa env run", "shapa env run *"} <= set(s["sandbox"]["excludedCommands"])
+    assert any("env run" in n and "outside the sandbox" in n for n in notes)
+
+
+def test_env_run_stays_excluded_under_a_required_sandbox_and_nothing_else_does(tree):
+    g(tree, 'preset = "strict"\n')
+    s, _ = compiled(tree, ESCAPES)
+    assert s["sandbox"]["excludedCommands"] == ["shapa env run", "shapa env run *"]
+
+
+def test_a_policy_with_no_sandbox_adds_no_exclusion(tree):
+    g(tree, 'preset = "off"\n')
+    s, _ = compiled(tree)
+    assert "excludedCommands" not in s.get("sandbox", {})
+
+
+# --- 8. one pack loader: private packs are the operator's alone, where F38 looks -----------------------------------
+
+def test_a_private_pack_that_others_can_write_is_refused(tree):
+    d = tree.global_wiki / "policy"
+    d.mkdir()
+    pack = d / "mine.toml"
+    pack.write_text('[pack]\nname = "mine"\nversion = 1\n', encoding="utf-8")
+    pack.chmod(0o666)
+    with pytest.raises(policypacks.PackError, match="writable by others"):
+        policypacks.load(["mine"], strict=True)
+    pack.chmod(0o600)
+    assert policypacks.load(["mine"], strict=True)
+
+
+def test_the_private_pack_folder_follows_the_guard_engines_environment_variable(tree, monkeypatch, tmp_path):
+    other = tmp_path / "packs"
+    other.mkdir()
+    (other / "mine.toml").write_text('[pack]\nname = "mine"\nversion = 1\n', encoding="utf-8")
+    (other / "mine.toml").chmod(0o600)
+    monkeypatch.setenv("SHAPA_GUARD_PACKS", str(other))
+    assert policypacks.private_dir() == other
+    assert policypacks.load(["mine"], strict=True)
+    s, _ = compiled(tree)
+    assert str(other) in s["sandbox"]["filesystem"]["denyWrite"]

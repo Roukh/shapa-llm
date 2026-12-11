@@ -69,7 +69,7 @@ def test_show_as_json_carries_values_origins_problems_and_violations(tree, capsy
 
 def test_check_is_quiet_and_zero_for_a_clean_policy(tree, capsys):
     assert run("check") == 0
-    assert capsys.readouterr().out.strip() == "ok"
+    assert capsys.readouterr().out.strip().startswith("ok\n")
 
 
 def test_check_fails_with_the_problem_for_a_file_it_cannot_trust(tree, capsys):

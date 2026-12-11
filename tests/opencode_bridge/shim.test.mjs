@@ -85,3 +85,36 @@ test("a reason with control characters comes out as one clean line", async () =>
     return /bad/.test(e.message);
   });
 });
+
+// --- the policy files: an edit tool never reaches them, whatever the guard says --------------------------------------
+
+import { mkdirSync, symlinkSync } from "node:fs";
+
+for (const [tool, args] of [
+  ["edit", { filePath: "/work/repo/.shapa/shapa.toml" }],
+  ["write", { filePath: "svc/.shapa.toml" }],
+  ["write", { file_path: "/work/repo/.shapa/AGENTS.md" }],
+  ["multiedit", { path: "/work/repo/sub/../.claude/settings.json" }],
+  ["patch", { filePath: "/work/repo/opencode.json" }],
+]) {
+  test(`${tool} of ${JSON.stringify(args)} is refused even when the guard allows it`, async () => {
+    await assert.rejects(call("cat >/dev/null; exit 0", tool, args), /policy|settings/);
+  });
+}
+
+test("a link to a policy file is judged by where it leads", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "link-"));
+  mkdirSync(join(dir, ".shapa"));
+  writeFileSync(join(dir, ".shapa", "shapa.toml"), "");
+  symlinkSync(join(dir, ".shapa", "shapa.toml"), join(dir, "innocent.txt"));
+  await assert.rejects(call("cat >/dev/null; exit 0", "write", { filePath: join(dir, "innocent.txt") }), /policy|settings/);
+});
+
+test("an ordinary file still goes to the guard and is let through when it allows", async () => {
+  await call("cat >/dev/null; exit 0", "write", { filePath: "/work/repo/src/main.ts" });
+  await assert.rejects(call("cat >/dev/null; exit 2", "write", { filePath: "/work/repo/src/main.ts" }), /refused/);
+});
+
+test("a read of a policy file is not an edit", async () => {
+  await call("cat >/dev/null; exit 0", "read", { filePath: "/work/repo/.shapa/shapa.toml" });
+});

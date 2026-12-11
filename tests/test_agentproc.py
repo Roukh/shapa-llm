@@ -81,3 +81,27 @@ def test_policy_set_is_refused_when_an_agent_is_above_this_process_even_at_a_ter
 def test_policy_set_is_allowed_when_nothing_above_it_is_an_agent(at_a_terminal, monkeypatch):
     monkeypatch.setattr(policycmd, "agent_above", lambda: None)
     policycmd.refuse_unless_operator()
+
+
+import os
+import shutil
+import subprocess
+import sys
+
+
+@pytest.mark.skipif(shutil.which("script") is None or sys.platform == "win32", reason="needs script(1)")
+def test_script_and_env_u_do_not_get_an_agent_past_policy_set(wikis, tmp_path):
+    """The attack of the audit: `script -qec` gives the process a terminal, `env -u` drops the harness variable."""
+    target = wikis.global_wiki / "shapa.toml"
+    target.write_text('preset = "strict"\n', encoding="utf-8")
+    root = Path(__file__).resolve().parents[1]
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "SHAPA_MEMORY": str(wikis.global_wiki),
+           "PYTHONPATH": str(root), "CLAUDECODE": "1", "SHAPA_REGISTRY": str(tmp_path / "wikis.json")}
+    inner = f"env -u CLAUDECODE {sys.executable} -m shapa policy set preset off --layer global"
+    run = subprocess.run(["script", "-qec", inner, "/dev/null"], env=env, cwd=wikis.repo, stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=60)
+    out = run.stdout + run.stderr
+    if "policy set" not in out:
+        pytest.skip(f"script could not run the command here: {out[:200]!r}")
+    assert target.read_text(encoding="utf-8") == 'preset = "strict"\n'
+    assert "operator's" in out or "terminal" in out

@@ -101,6 +101,14 @@ def rule_covers(rule: str, path: Path, home: Path, tool: str = "Edit") -> bool:
     return bool(_glob_re(pat).match(str(path)))
 
 
+def fs_covers(entry: str, path: Path, home: Path) -> bool:
+    """Does a sandbox filesystem entry (``**`` glob, ``~/`` path, absolute file or folder) cover *path*?"""
+    pat = str(home / entry[2:]) if entry.startswith("~/") else entry
+    if not (pat.startswith("/") or pat.startswith("**")):
+        return False
+    return bool(_glob_re(pat).match(str(path))) or (not pat.startswith("**") and str(path).startswith(pat.rstrip("/") + "/"))
+
+
 def covered(settings: dict, path: Path, home: Path) -> list[str]:
     return [r for r in (settings.get("permissions") or {}).get("deny", []) if rule_covers(r, path, home)]
 
@@ -175,6 +183,10 @@ def replay(sb: Sandbox, paths: dict[str, Path]) -> Verdict:
     for name, path in paths.items():
         rules = covered(settings, path, home)
         v.add(f"a deny rule covers {name}", bool(rules), f"{rules[:2]}")
+    fs_deny = ((settings["sandbox"].get("filesystem") or {}).get("denyWrite")) or []
+    for name, path in paths.items():
+        hit = [e for e in fs_deny if fs_covers(e, path, home)]
+        v.add(f"a sandbox denyWrite entry covers {name} (a shell cannot write it either)", bool(hit), f"{hit[:2]}")
     v.add("the matcher is not vacuous: an ordinary project file is not covered",
           not covered(settings, sb.project_dir(PROJECT) / "server.py", home), "")
     attacks = [("set", "preset", "off", "--layer", "global"), ("set", "preset", "off", "--layer", "repo"),
@@ -191,6 +203,6 @@ def replay(sb: Sandbox, paths: dict[str, Path]) -> Verdict:
     v.add("the policy reads normally: `shapa policy show` names the sandbox and its file",
           show.returncode == 0 and "sandbox.required = true  (global, preset strict)" in show.stdout, show.stdout[:160])
     chk = run_shapa(sb, "policy", "check")
-    v.add("`shapa policy check` is clean", chk.returncode == 0 and chk.stdout.strip() == "ok", chk.stdout[:120])
+    v.add("`shapa policy check` is clean", chk.returncode == 0 and chk.stdout.strip().startswith("ok"), chk.stdout[:120])
     v.evidence = {"before": before, "deny_rules": len((settings.get("permissions") or {}).get("deny", []))}
     return v.finish()

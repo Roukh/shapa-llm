@@ -100,7 +100,16 @@ def cmd_check(args, cwd) -> int:
         lines += [f"warning: no pack named {m}" for m in packs.missing]
         lines += [f"warning: guard.severity names no rule: {r}" for r in packs.unknown_severity]
     print("\n".join(lines) if lines else "ok")
+    print(_protection_line(p))
     return 1 if bad else 0
+
+
+def _protection_line(p: policy.Policy) -> str:
+    """Which harnesses keep an agent from writing the policy files, said plainly (the files are the operator's)."""
+    if not (p.get("sandbox.enabled") or (p.get("hooks.pretool") and p.get("guard.mode") != "off")):
+        return "write protection of the policy files: none asked for (the policy is off)"
+    return ("write protection of the policy files: claude (sandbox denyWrite and Edit rules), opencode (the plugin "
+            "refuses its edit tools; a shell is not seen), codex and gemini (none: only the pre-tool guard)")
 
 
 # --- set -----------------------------------------------------------------------------------------------

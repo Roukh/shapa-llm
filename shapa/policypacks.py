@@ -90,7 +90,15 @@ class PackSet:
     unknown_severity: tuple[str, ...] = ()
 
 
+PACKS_ENV = "SHAPA_GUARD_PACKS"
+
+
 def private_dir() -> Path:
+    """Where the operator's own packs live: ``$SHAPA_GUARD_PACKS`` when set (the guard engine reads the same
+    variable), else ``policy/`` in the global wiki."""
+    configured = os.environ.get(PACKS_ENV)
+    if configured:
+        return Path(configured).expanduser()
     return Path(config.global_root()) / "policy"
 
 
@@ -205,6 +213,13 @@ def _private_names(private: Path) -> list[str]:
     files = sorted(private.glob("*.toml"))
     if len(files) > MAX_PRIVATE:
         raise PackError(f"{private}: more than {MAX_PRIVATE} private packs")
+    for f in files:
+        try:
+            mode = f.lstat().st_mode
+        except OSError:
+            continue
+        if stat.S_ISREG(mode) and mode & 0o022:
+            raise PackError(f"{f.name}: a private pack must not be writable by others (chmod 600)")
     return [f.stem for f in files]
 
 

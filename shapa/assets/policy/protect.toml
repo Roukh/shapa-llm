@@ -26,3 +26,12 @@ home = ["~/.shapa/remote.token*"]
 files = ["shapa.toml", ".shapa.toml", ".shapa/shapa.toml", "shapa/shapa.toml", ".shapa/AGENTS.md", "shapa/AGENTS.md",
          ".claude/settings.json",
          ".claude/settings.local.json", ".codex/config.toml", ".codex/hooks.json", "opencode.json", ".gemini/settings.json"]
+
+# shapa's own files an agent never writes: the pointer to the global wiki (moving it moves the global policy), and
+# the harness's per-user settings that the compilers cannot name by a workspace glob.
+[tables.shapa_home]
+files = ["~/.shapa/config.json"]
+
+[tables.home_settings]
+files = ["~/.claude/settings.json", "~/.claude/settings.local.json", "~/.codex/config.toml", "~/.codex/hooks.json",
+         "~/.gemini/settings.json", "~/.config/opencode/opencode.json"]

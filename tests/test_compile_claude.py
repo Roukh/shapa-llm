@@ -89,7 +89,7 @@ def test_network_open_cannot_be_expressed_and_says_so(tree):
 def test_excluded_commands_and_write_roots_follow_the_policy(tree):
     g(tree, '[sandbox]\nexcluded_commands = ["git"]\nallow_write = [".", "tmp"]\n')
     s, notes = compiled(tree)
-    assert s["sandbox"]["excludedCommands"] == ["git", "git *"]
+    assert s["sandbox"]["excludedCommands"][:2] == ["git", "git *"]
     assert s["sandbox"]["filesystem"]["allowWrite"] == [str((tree.repo / "tmp").resolve())]
     g(tree, '[sandbox]\nallow_write = ["svc"]\n')
     s, notes = compiled(tree)
