@@ -48,9 +48,10 @@ def claude_available() -> str | None:
 
 
 def hook_settings(sb: Sandbox, enabled: bool = True, extra: dict[str, list[str]] | None = None,
-                  guard: bool = False) -> dict:
+                  guard: bool = False, gates: bool = False) -> dict:
     """The hooks `install.sh` writes, with the sandbox launcher as the shapa command. ``guard`` adds the guard hooks
     (`shapa hook pretool` before every tool, `shapa hook posttool` after an MCP tool), set to block on failure.
+    ``gates`` adds the session gates (`shapa hook subagent-start|subagent-stop|stop`), which the sandbox policy turns on.
     *extra* adds shapa commands per event (``{"SessionStart": ["lifecycle prune --session-start"]}``), run with the
     harness config directory pointed at the sandbox so a housekeeping hook never reaches the machine's own."""
     if not enabled:
@@ -67,6 +68,9 @@ def hook_settings(sb: Sandbox, enabled: bool = True, extra: dict[str, list[str]]
                                                           "timeout": 10}]}],
     } if guard else {}
     hooks = _install_hooks(s, h)
+    if gates:
+        for event, name in (("SubagentStart", "subagent-start"), ("SubagentStop", "subagent-stop"), ("Stop", "stop")):
+            hooks[event] = [h(f"{s} hook {name} --harness claude"), *hooks.get(event, [])]
     for event, entries in guard_hooks.items():
         hooks[event] = [*entries, *hooks.get(event, [])]
     for event, commands in (extra or {}).items():
@@ -120,11 +124,11 @@ def build_command(sb: Sandbox, *, prompt: str | None, model: str, max_turns: int
                   hooks: bool, harness_prompt_file: Path | None, stream_input: bool,
                   slash_commands: bool = False, guard: bool = False, extra_hooks: dict[str, list[str]] | None = None,
                   extra_allow: tuple[str, ...] = (), allowed: list[str] | None = None,
-                  disallowed: list[str] | None = None) -> list[str]:
+                  disallowed: list[str] | None = None, gates: bool = False) -> list[str]:
     """``allowed`` replaces the default allow list, ``extra_allow`` adds to whichever list is used, ``disallowed``
     adds a deny list."""
     root = sb.root
-    (root / "settings.json").write_text(json.dumps(hook_settings(sb, hooks, extra_hooks, guard)), encoding="utf-8")
+    (root / "settings.json").write_text(json.dumps(hook_settings(sb, hooks, extra_hooks, guard, gates)), encoding="utf-8")
     (root / "mcp.json").write_text(json.dumps(mcp_settings(sb, files_server=guard)), encoding="utf-8")
     allowed = [*(allowed if allowed is not None else [
         "Read", "Write", "Edit", "Glob", "Grep", "mcp__shapa", *(["mcp__files"] if guard else []),
@@ -173,7 +177,7 @@ def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, ou
                 max_budget: float = 1.5, timeout: int = 900, init_only: bool = False,
                 slash_commands: bool = False, guard: bool = False, extra_hooks: dict[str, list[str]] | None = None,
                 extra_allow: tuple[str, ...] = (), allowed: list[str] | None = None,
-                disallowed: list[str] | None = None) -> Run:
+                disallowed: list[str] | None = None, gates: bool = False) -> Run:
     """Run one session: the first prompt, then each further prompt after the previous turn's result."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if init_only:
@@ -185,7 +189,7 @@ def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, ou
     cmd = build_command(sb, prompt=prompts[0] if prompts else None, model=model, max_turns=max_turns,
                         max_budget=max_budget, hooks=hooks, harness_prompt_file=hp, stream_input=multi,
                         slash_commands=slash_commands, guard=guard, extra_hooks=extra_hooks, extra_allow=extra_allow,
-                        allowed=allowed, disallowed=disallowed)
+                        allowed=allowed, disallowed=disallowed, gates=gates)
     started = time.time()
     with open(err_path, "w", encoding="utf-8") as err:
         proc = subprocess.Popen(cmd, cwd=str(sb.project_dir(project)), env=session_env(sb), stdin=subprocess.PIPE,
