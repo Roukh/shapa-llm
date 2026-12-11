@@ -36,7 +36,7 @@ import { migrate } from "./schema.js";
 import { search, getAcross } from "./search.js";
 import { serialBundle } from "./serial.js";
 import { sync } from "./sync.js";
-import { listWikis, putWiki, type WikiInfo } from "./wikis.js";
+import { listWikis, putWiki, removeWiki, type WikiInfo, type WikiRemoved } from "./wikis.js";
 
 /** What the Worker knows about a caller: a device id, the hashed token secret for device tokens, and where the request
  *  came from (the audit log, and the new-place check). */
@@ -311,6 +311,16 @@ export class ShapaStore extends DurableObject<Env> {
       this.devices.revoke(id);
       if (!before.revoked) this.events.add("revoke", id, meta, before.name);
       return this.listing(this.devices.get(id)!);
+    });
+  }
+
+  /** Remove a hosted wiki (the owner's act: the route has checked the owner key and a one-time code): see `removeWiki`. Logged as a
+   *  `delete` event naming the key and the count, never what the records held. */
+  removeWiki(key: string, force: boolean, meta: ReqMeta = NO_META): Out<WikiRemoved> {
+    return this.tx(() => {
+      const r = removeWiki(this.root, key, force);
+      this.events.add("delete", "", meta, `wiki ${key} removed (${r.records} records${r.node ? ", and its node document" : ""})`);
+      return r;
     });
   }
 

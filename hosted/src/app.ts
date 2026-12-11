@@ -148,6 +148,27 @@ function registerAdmin(app: App): void {
 
   app.openapi(
     createRoute({
+      method: "delete", path: "/admin/wikis/{key}", tags, security,
+      summary: "Remove a hosted wiki and its records (the owner key and a one-time code, header X-Shapa-Totp). Never the global wiki; a wiki a repo node names only with force=1",
+      request: {
+        params: z.object({ key: z.string().regex(WIKI_KEY_RE).openapi({ param: { name: "key", in: "path" } }) }),
+        query: z.object({ force: z.enum(["1"]).optional().openapi({ description: "Remove a wiki that a repo node of the hierarchy names, and that node document." }) }),
+      },
+      responses: {
+        200: j(z.object({ removed: z.string(), records: z.number().int(), node: z.boolean() }), "The wiki removed, how many live records went, and whether its node document went too"),
+        404: j(ErrorBody, "No such wiki"), 409: j(ErrorBody, "The global wiki, or a wiki a repo node names (without force)"), ...errs,
+      },
+    }),
+    async (c) => {
+      const { key } = c.req.valid("param");
+      const { force } = c.req.valid("query");
+      await stepUp(c);
+      return c.json(await unwrap(store(c.env).removeWiki(key, force === "1", currentMeta())), 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
       method: "delete", path: "/admin/clients/{id}", tags, security, summary: "Delete an OAuth client and revoke every device it was granted (its live tokens stop at once)",
       request: { params: z.object({ id: z.string().regex(/^[A-Za-z0-9._~:/-]{1,300}$/).openapi({ param: { name: "id", in: "path" } }) }) },
       responses: { 200: j(z.object({ revoked: z.array(z.string()) }), "The devices revoked"), ...errs },

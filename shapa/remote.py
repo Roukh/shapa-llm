@@ -13,6 +13,8 @@
     shapa remote devices --profiles        (the built-in profiles, from this install: no server call)
     shapa remote reverify                  (this machine's device: owner key + a one-time code)
     shapa remote totp enroll | confirm | status
+    shapa remote wikis [--json]            (the hosted wikis)
+    shapa remote wikis --delete KEY [--force]   (remove one: owner key + a one-time code; never the global wiki)
     shapa remote events [--limit N] [--device ID] [--json]
     shapa remote events --calls [--outcome ok|denied|quota|gate|error] [--limit N] [--device ID] [--json]
     shapa remote logout
@@ -571,6 +573,37 @@ def _reverify(admin: Client, device_id: str) -> int:
     return 0
 
 
+def cmd_wikis(args) -> int:
+    """The hosted wikis (a device token is enough), or with ``--delete KEY`` remove one: the owner key and a one-time code, both
+    from the environment or a hidden prompt, never argv. The Worker refuses the global wiki, and a wiki a repo node of the hierarchy
+    names unless ``--force`` (which removes that node document too)."""
+    if args.force and not args.delete:
+        raise UsageError("--force goes with --delete")
+    if args.delete is not None:
+        if not remotesync.KEY_RE.match(args.delete):
+            raise UsageError("not a wiki key (lowercase letters, digits, . _ -, at most 64)")
+        admin = Client(_admin_url(args), _owner_key(), transport=TRANSPORT)
+        out = admin.request("DELETE", f"/admin/wikis/{args.delete}" + ("?force=1" if args.force else ""), timeout=30,
+                            headers=_step_up())
+        records = out.get("records") if isinstance(out.get("records"), int) else 0
+        print(f"removed {clean_text(args.delete, 64)} ({records} records" + (", and its node document" if out.get("node") is True else "") + ")")
+        return 0
+    wikis = _client(_creds()).request("GET", "/v1/wikis", timeout=15).get("wikis")
+    if not isinstance(wikis, list):
+        raise RemoteError("unexpected wiki list from the server")
+    keep = ("key", "name", "kind", "origin", "created", "counts", "path", "type")
+    rows = [{k: w[k] for k in keep if k in w} for w in wikis if isinstance(w, dict)]
+    if args.json:
+        print(json.dumps([{k: (clean_text(v, 300) if isinstance(v, str) else v) for k, v in r.items()} for r in rows]))
+        return 0
+    for r in rows:
+        counts = r.get("counts") if isinstance(r.get("counts"), dict) else {}
+        held = ", ".join(f"{clean_text(k, 20)} {v}" for k, v in counts.items() if isinstance(v, int))
+        print(f"{clean_text(r.get('key', '?'), 64):<24} {clean_text(r.get('kind', ''), 8):<7} "
+              f"{clean_text(r.get('origin', '') or '-', 80)}  {held}")
+    return 0
+
+
 def cmd_reverify(args) -> int:
     """Verify this machine's own device again (its check lapses every few days)."""
     creds = _creds()
@@ -758,6 +791,11 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--outcome", default=None, choices=CALL_OUTCOMES, help="with --calls: only calls that ended so")
     ev.add_argument("--url", default=None)
     ev.add_argument("--json", action="store_true")
+    wk = sub.add_parser("wikis", help="list the hosted wikis, or --delete KEY one (the owner key and a one-time code)")
+    wk.add_argument("--delete", default=None, metavar="KEY", help="remove a hosted wiki and its records (never the global wiki)")
+    wk.add_argument("--force", action="store_true", help="with --delete: also a wiki that a repo node of the hierarchy names, and that node document")
+    wk.add_argument("--url", default=None)
+    wk.add_argument("--json", action="store_true")
     sub.add_parser("logout", help="forget the stored login")
     sub.add_parser("mcp", help="the hosted MCP URL when logged in and global_store is hosted (for installers)")
     return p
@@ -765,7 +803,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 _COMMANDS = {"login": cmd_login, "sync": cmd_sync, "status": cmd_status, "devices": cmd_devices,
              "logout": cmd_logout, "mcp": cmd_mcp, "reverify": cmd_reverify, "totp": cmd_totp,
-             "events": cmd_events}
+             "events": cmd_events, "wikis": cmd_wikis}
 
 
 def run(argv: list[str]) -> int:

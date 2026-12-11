@@ -80,6 +80,7 @@ class HostedDouble:
         self.call_log = []     # the per-call log: dicts as the Worker lists them
         self.call_queries = []  # the query of every /admin/calls request
         self.last_query = {}
+        self.node_keys = set()  # wikis a repo node of the hierarchy names: removed only with force=1
 
     # -- transport ---------------------------------------------------------------------
     def transport(self, method, url, headers, body, timeout):
@@ -113,6 +114,10 @@ class HostedDouble:
             return 401, self.err("unauthorized", "bad token")
         if path == "/v1/whoami":
             return 200, {"id": device["id"], "name": device["name"], "scopes": device["scopes"]}
+        if path == "/v1/wikis" and method == "GET":
+            return 200, {"wikis": [{"key": w.key, "name": w.name, "kind": w.kind, "origin": w.origin, "created": now_iso(),
+                                    "counts": {"memory": sum(1 for r in w.records.values() if not r.get("deleted"))}}
+                                   for w in self.wikis.values()]}
         m = re.fullmatch(r"/v1/wikis/([^/]+)", path)
         if m and method == "PUT":
             return self.put_wiki(m.group(1), json.loads(body or b"{}"))
@@ -144,10 +149,23 @@ class HostedDouble:
     def admin(self, method, path, body, headers=None):
         headers = headers or {}
         if (path == "/admin/devices" and method == "POST") or path == "/admin/revoke-all" \
-                or re.fullmatch(r"/admin/devices/[^/]+/(reverify|profile)", path):
+                or re.fullmatch(r"/admin/devices/[^/]+/(reverify|profile)", path) \
+                or (method == "DELETE" and path.startswith("/admin/wikis/")):
             refused = self.step_up(headers)
             if refused:
                 return refused
+        m = re.fullmatch(r"/admin/wikis/([^/]+)", path)
+        if m and method == "DELETE":
+            key = m.group(1)
+            if key == "global":
+                return 409, self.err("conflict", "the global wiki is never removed")
+            if key not in self.wikis:
+                return 404, self.err("not_found", f"no wiki {key}")
+            if key in self.node_keys and self.last_query.get("force") != "1":
+                return 409, self.err("conflict", f"wiki {key} is named by a repo node of the hierarchy: removing it takes force=1")
+            gone = self.wikis.pop(key)
+            return 200, {"removed": key, "records": sum(1 for r in gone.records.values() if not r.get("deleted")),
+                         "node": key in self.node_keys}
         if path == "/admin/totp" and method == "GET":
             return 200, {**self.totp, "key_configured": True}
         if path == "/admin/totp/enroll" and method == "POST":
