@@ -87,6 +87,11 @@ MCP_PREFIX = {"claude": "mcp__", "codex": "mcp__", "gemini": "mcp_", "opencode":
 PATH_KEYS = ("file_path", "notebook_path", "filePath", "path")
 PATCH_KEYS = ("patch", "patchText", "input")
 PATCH_START = "*** Begin Patch"
+# What a read or search call names: paths and directories, and glob patterns. A search tool's `pattern` is a
+# regular expression (Grep) except for the glob tools, where it is a path pattern.
+READ_PATH_KEYS = ("file_path", "filePath", "path", "dir_path", "notebook_path", "paths")
+READ_GLOB_KEYS = ("glob", "include")
+GLOB_TOOLS = {"glob"}
 
 
 def _kind(harness: str, name: str) -> str:
@@ -104,6 +109,19 @@ def _text(value, what: str) -> str:
     if not isinstance(value, str):
         raise Malformed(f"{what} is not text")
     return value
+
+
+def _names(data: dict, keys) -> tuple[str, ...]:
+    """The text values (or lists of them) the call holds under ``keys``. A value of any other type is not
+    skipped: what it names could not be checked."""
+    found = []
+    for key in keys:
+        value = data.get(key)
+        if value is None:
+            continue
+        for item in value if isinstance(value, list) else [value]:
+            found.append(_text(item, key))
+    return tuple(found)
 
 
 def _command(data: dict) -> str:
@@ -196,4 +214,6 @@ def _normalize(harness: str, payload) -> Event:
         if not all(paths):
             raise Malformed("write call with an empty path")
         return Event(harness, name, "write", cwd, default_roots(cwd), paths=paths, patch=patch, session=session)
-    return Event(harness, name, kind, cwd, default_roots(cwd), session=session)
+    keys = READ_PATH_KEYS + READ_GLOB_KEYS + (("pattern",) if name.lower() in GLOB_TOOLS else ())
+    return Event(harness, name, kind, cwd, default_roots(cwd), paths=_names(data, keys) if kind in ("read", "search") else (),
+                 session=session)

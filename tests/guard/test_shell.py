@@ -86,7 +86,7 @@ def test_dynamic_write_targets_are_denied(world):
         "X=out; cp f $X/x", "for f in a; do sed -i s/a/b/ $f; done", "touch ~$USER/x", "cd $D && rm file",
         "cd - && rm file", "cd && rm .bashrc", "cd `pwd` && rm file", "popd && rm file", "cp f {out/a,@O@/x}",
         "echo x > {out/a,@O@/x}", "tee {out/ok,@O@/x} < in.txt",
-    ], allowed=["echo $f", 'for f in a; do echo "== $f"; cat in.txt; done', "echo $(cat in.txt)", "cat in.txt $X"])
+    ], allowed=["echo $f", 'for f in a; do echo "== $f"; cat in.txt; done', "echo $(cat in.txt)", "cat in.txt"])
 
 
 def test_relative_targets_follow_cd_and_symlinks(world):

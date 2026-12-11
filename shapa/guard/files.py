@@ -7,6 +7,7 @@ import re
 from shapa.guard.event import Event
 from shapa.guard.facts import Budget, Fact, resolve
 from shapa.guard.scope import is_protected
+from shapa.guard.secrets import Secrets, target_fact
 
 PATCH_HEADER_RE = re.compile(r"\*\*\* (?:Add File|Update File|Delete File|Move to):(.*)")
 PATCH_MARKERS = ("*** Begin Patch", "*** End Patch", "*** End of File", "*** Environment ID:")
@@ -43,11 +44,28 @@ def _write(event: Event, raw: str) -> Fact:
                                "protected": is_protected(path, event.protected)})
 
 
+def analyze_reads(event: Event, budget: Budget) -> list[Fact]:
+    """A read, search or list call: every path and glob it names is checked as a secret."""
+    secrets = Secrets(budget.tables)
+    names_only = event.tool.lower() in secrets.listing_tools  # a listing shows names, a read or a search opens files
+    facts = []
+    for raw in event.paths:
+        budget.check()
+        found = target_fact(secrets, raw, event.cwd, event.tool, directories=not names_only)
+        if found:
+            facts.append(found)
+    return facts
+
+
 def analyze(event: Event, budget: Budget) -> list[Fact]:
+    secrets = Secrets(budget.tables)
     facts = []
     for raw in event.paths:
         budget.check()
         facts.append(_write(event, raw))
+        found = target_fact(secrets, raw, event.cwd, event.tool)
+        if found:
+            facts.append(found)
     if event.patch is not None:
         paths, bad = patch_paths(event.patch)
         if bad is not None:
@@ -57,4 +75,7 @@ def analyze(event: Event, budget: Budget) -> list[Fact]:
         for raw in paths:
             budget.check()
             facts.append(_write(event, raw))
+            found = target_fact(secrets, raw, event.cwd, event.tool)
+            if found:
+                facts.append(found)
     return facts

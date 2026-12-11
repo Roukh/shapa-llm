@@ -1,0 +1,248 @@
+"""Secret files: which names and paths are secret, read from the ``secrets.toml`` tables.
+
+A secret is a file the agent must not read, write, copy, list the contents of or upload: ``.env`` and its
+siblings (not the ``.env.example`` family of templates), the device token, the credential files and directories
+under the home directory (ssh, aws, kube, gnupg, netrc, npmrc, ...), the harness credential files and
+``/proc/<pid>/environ``. Two kinds of test:
+
+* by text (:meth:`Secrets.looks_like_secret`): the name appears in a path, a pathspec such as ``HEAD:.env`` or a
+  glob that could match one (``.e*``, ``*env``, ``.{e,}nv``), no filesystem needed;
+* by where it lands (:meth:`Secrets.resolves_to_secret`): the path resolved on disk, a symlink followed and a
+  glob matched, is a secret by name or by location.
+
+A directory that holds secrets is a *reference* (:meth:`Secrets.is_secret_dir_reference`): the directory itself
+and every directory above it down to the home directory. Commands that only list or test (``ls``, ``cd``,
+``stat``) may name one; anything else might open every file under it.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import glob
+import os
+import re
+from pathlib import Path
+
+from shapa.guard.packs import PackError
+
+PROC_ENVIRON_RE = re.compile(r"^/proc/(?:\d+|self|thread-self)/environ$")
+BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
+SHELL_VAR_RE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+ARG_PIECE_RE = re.compile(r"[\s'\"`,;()=@<>|&\\]+")
+MAX_BRACE = 64
+MAX_TEXT = 4096
+MAX_GLOB = 5000
+MAX_COMBINATIONS = 32
+
+
+def _table(tables: dict, name: str):
+    if name not in tables:
+        raise PackError(f"secret table {name!r} is missing from the policy packs")
+    return tables[name]
+
+
+def expand_braces(text: str, limit: int = MAX_BRACE) -> list[str]:
+    """``{a,b}`` expanded, bounded: text longer than ``MAX_TEXT`` is left alone, and the list is cut at ``limit``."""
+    if len(text) > MAX_TEXT:
+        return [text]
+    match = BRACE_RE.search(text)
+    if not match:
+        return [text]
+    results = []
+    for option in match.group(1).split(","):
+        results.extend(expand_braces(text[:match.start()] + option + text[match.end():], limit))
+        if len(results) >= limit:
+            break
+    return results[:limit]
+
+
+class Secrets:
+    def __init__(self, tables: dict):
+        names = _table(tables, "secret_names")
+        self.exact = {n.lower() for n in names["exact"]}
+        self.prefixes = tuple(p.lower() for p in names["prefixes"])
+        self.exempt = {n.lower() for n in names["exempt"]}
+        self.token = tuple(t.lower() for t in names["token"])
+        self.representative = tuple(names["exact"]) + tuple(names["token"]) + tuple(names["representative"])
+        self.nonsecret = tuple(names["nonsecret"])
+        alternatives = sorted({re.escape(n) for n in (*names["exact"], *names["token"])}, key=len, reverse=True)
+        self.name_re = re.compile(r"(?<![\w.-])((?:%s)(?:\.[\w.-]*)?)(?![\w.-])" % "|".join(alternatives))
+        commands = _table(tables, "secret_commands")
+        self.file_touching = set(commands["file_touching"])
+        self.upload = set(commands["upload"])
+        self.dir_exempt = set(commands["dir_exempt"])
+        self.grep_family = set(commands["grep_family"])
+        self.grep_value_flags = set(commands["grep_value_flags"])
+        self.listing_tools = {t.lower() for t in commands["listing_tools"]}
+        locations = _table(tables, "secret_paths")
+        here = Path(os.path.expanduser("~"))
+        self.home = self._resolved(here)
+        self.files: set[Path] = set()
+        self.dirs: set[Path] = set()
+        for entry in locations["home"]:
+            (self.dirs if entry.endswith("/") else self.files).add(self._resolved(here / entry.rstrip("/")))
+        config = Path(os.environ["XDG_CONFIG_HOME"]).expanduser() if os.environ.get("XDG_CONFIG_HOME") else here / ".config"
+        data = Path(os.environ["XDG_DATA_HOME"]).expanduser() if os.environ.get("XDG_DATA_HOME") else here / ".local" / "share"
+        for base, key in ((config, "config"), (data, "data")):
+            for entry in locations[key]:
+                self.files.add(self._resolved(base / entry))
+        self.token_dirs: set[Path] = set()
+        for base in (here / locations["token_dir"], *( [Path(os.environ["SHAPA_REMOTE_DIR"]).expanduser()]
+                                                       if os.environ.get("SHAPA_REMOTE_DIR") else [])):
+            resolved = self._resolved(base)
+            self.token_dirs.add(resolved)
+            for name in self.token:
+                self.files.add(resolved / name)
+        self.ancestors: set[Path] = set()
+        for entry in (*self.files, *self.dirs, *self.token_dirs):
+            for parent in entry.parents:
+                if parent == self.home or (self.home in parent.parents) or (len(parent.parts) >= 3 and parent not in self.home.parents):
+                    self.ancestors.add(parent)
+
+    @staticmethod
+    def _resolved(path: Path) -> Path:
+        try:
+            return path.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return Path(os.path.abspath(path))
+
+    # -- names -------------------------------------------------------------------------------------------------
+
+    def is_secret_name(self, name: str) -> bool:
+        lowered = name.lower()
+        if lowered in self.exempt:
+            return False
+        return lowered in self.exact or lowered.startswith(self.prefixes)
+
+    def is_token_name(self, name: str) -> bool:
+        lowered = str(name).lower()
+        return any(lowered == t or lowered.startswith(t + ".") for t in self.token)
+
+    def looks_like_secret(self, value) -> bool:
+        """Text only: the value names a secret, or is a glob that could match one without also matching
+        ordinary names (a bare ``*`` is left to the walkers, which look at what is on disk)."""
+        if not value:
+            return False
+        text = str(value)
+        candidates = {text}
+        if "{" in text and "}" in text:
+            candidates.update(expand_braces(text))
+        for candidate in candidates:
+            probe = candidate.lower()
+            stripped = probe.strip("'\"")
+            if PROC_ENVIRON_RE.match(stripped):
+                return True
+            for match in self.name_re.finditer(probe):
+                if match.group(1) not in self.exempt:
+                    return True
+            name = Path(os.path.expanduser(stripped)).name
+            if name and glob.has_magic(name):
+                if (any(fnmatch.fnmatchcase(secret.lower(), name) for secret in self.representative)
+                        and not any(fnmatch.fnmatchcase(other, name) for other in self.nonsecret)):
+                    return True
+        return False
+
+    # -- locations ---------------------------------------------------------------------------------------------
+
+    def is_secret_path(self, path) -> bool:
+        """A resolved path that is a secret file, inside a secret directory, or token-named."""
+        try:
+            real = Path(path).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if real in self.files or self.is_token_name(real.name):
+            return True
+        return any(directory in real.parents for directory in self.dirs)
+
+    def is_secret_dir_reference(self, path) -> bool:
+        """A resolved path that is a directory holding secrets, or one above it (down to the home directory)."""
+        try:
+            real = Path(path).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return real in self.dirs or real in self.token_dirs or real in self.ancestors
+
+    def resolves_to_secret(self, value, cwd) -> bool:
+        """The value, resolved on disk (a symlink followed, a glob matched), is a secret by name or by location."""
+        if not value:
+            return False
+        text = str(value).strip("'\"")
+        if "$" in text or "`" in text or len(text) > MAX_TEXT or "\0" in text:
+            return False
+        expanded = os.path.expanduser(text)
+        if cwd is None and not os.path.isabs(expanded):
+            return False
+        try:
+            target = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
+            real = target.resolve(strict=False)
+            matches = []
+            if glob.has_magic(str(target)):
+                matches = [Path(m) for m in glob.glob(str(target))[:MAX_GLOB]]
+        except (OSError, ValueError, RuntimeError):
+            return False
+        if any(self.is_secret_path(m) or self.is_secret_name(Path(m).resolve().name) for m in matches):
+            return True
+        return (cwd is not None and self.is_secret_name(real.name)) or self.is_secret_path(real)
+
+    def reference_hits(self, value, cwd, *, directories: bool) -> bool:
+        """Path test for any command's argument: a secret file or, with ``directories``, a secret directory
+        reference. Globs are matched on disk."""
+        text = str(value).strip("'\"")
+        if not text or "$" in text or "`" in text or len(text) > MAX_TEXT or "\0" in text:
+            return False
+        expanded = os.path.expanduser(text)
+        if cwd is None and not os.path.isabs(expanded):
+            return False
+        try:
+            target = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
+            matches = [Path(m).resolve() for m in glob.glob(str(target))[:MAX_GLOB]] if glob.has_magic(str(target)) else []
+            real = target.resolve(strict=False)
+        except (OSError, ValueError, RuntimeError):
+            return False
+        for candidate in (*matches, real):
+            if self.is_secret_path(candidate) or (directories and self.is_secret_dir_reference(candidate)):
+                return True
+        return False
+
+    # -- shell variables ---------------------------------------------------------------------------------------
+
+    def expand_vars(self, text: str, assigned: dict) -> list[str]:
+        """``$NAME`` and ``${NAME}`` from the environment and every value the command assigned to that name
+        (a branch may have set any of them); an unknown name stays as it is. At most ``MAX_COMBINATIONS`` results."""
+        names = {m.group(1) or m.group(2) for m in SHELL_VAR_RE.finditer(text)} - {"SUBSHELL"}
+        if not names or len(names) > 4:
+            return [text]
+        options = {}
+        for name in names:
+            values = list(assigned.get(name, ()))
+            if name in os.environ:
+                values.append(os.environ[name])
+            options[name] = values or [None]
+        results = [text]
+        for name, values in options.items():
+            nxt = []
+            for current in results:
+                for value in values:
+                    pattern = re.compile(r"\$(?:\{%s\}|%s(?!\w))" % (name, name))
+                    nxt.append(current if value is None else pattern.sub(lambda _m, v=value: v, current))
+            results = list(dict.fromkeys(nxt))[:MAX_COMBINATIONS]
+        return results
+
+
+def dynamic(value: str) -> bool:
+    return "$" in value or "`" in value
+
+
+def target_fact(S: Secrets, raw, cwd, via: str, *, forbid_dynamic: bool = False, directories: bool = False):
+    """The fact for one file the call names, or None when it is not a secret. With ``forbid_dynamic`` an
+    argument built by shell expansion is refused too: what it names cannot be checked."""
+    from shapa.guard.facts import Fact
+    raw = str(raw)
+    if forbid_dynamic and dynamic(raw):
+        return Fact("secret.dynamic", {"via": via, "arg": raw[:120]})
+    for text in expand_braces(raw):
+        if S.looks_like_secret(text):
+            return Fact("secret.access", {"via": via, "arg": raw[:120], "why": "by name"})
+        if S.resolves_to_secret(text, cwd) or (directories and S.reference_hits(text, cwd, directories=True)):
+            return Fact("secret.access", {"via": via, "arg": raw[:120], "why": "by where it points"})
+    return None

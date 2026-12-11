@@ -20,12 +20,14 @@ import os
 import re
 import shlex
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from shapa.guard.event import PATCH_START, Event
 from shapa.guard.facts import Budget, Fact, inside
 from shapa.guard.files import analyze as _analyze_files
 from shapa.guard.packs import PackError
 from shapa.guard.scope import is_protected
+from shapa.guard.secrets import ARG_PIECE_RE, Secrets, expand_braces as expand_secret_braces, target_fact
 
 MAX_DEPTH = 6          # nested shell -c, eval, $( ) and find -exec levels
 MAX_SEGMENTS = 20000   # commands read in one call
@@ -33,6 +35,7 @@ MAX_TARGETS = 2000     # write targets reported in one call
 MAX_GLOB = 5000        # matches of one glob
 MAX_BRACE = 64
 MAX_TARGET_LEN = 4096
+MAX_CANDIDATES = 4000  # arguments and pieces of arguments checked for a secret in one command
 MAX_PROGRAM = 8000     # characters of a sed or awk program that are read
 KEPT_BACKSLASH = "\x00"  # a backslash the shell keeps inside double quotes, read without it by the name checks
 SEGMENT_SPLIT = {";", "&&", "||", "\n", "|", "&", "(", ")", "`"}
@@ -564,6 +567,9 @@ class _Scan:
         self.home = str(Path.home().resolve())
         self.segments = 0
         self.targets = 0
+        self.sec = Secrets(budget.tables)
+        self.assigned: dict[str, list[str]] = {}  # every value the command gives a variable, for the secret checks
+        self.candidates = 0
 
     # -- facts -------------------------------------------------------------------------------------------------
 
@@ -597,6 +603,9 @@ class _Scan:
             return self.dynamic(raw, via, "shell expansion")
         if cwd is None and not raw.startswith(("/", "~")):
             return self.dynamic(raw, via, "the working directory is not known here")
+        found = target_fact(self.sec, raw, cwd, via)
+        if found:
+            self.facts.append(found)
         expanded = os.path.expanduser(raw)
         path = str((Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded).resolve())
         root_delete = recursive and (path in ("/", self.home) or path in self.roots)
@@ -656,6 +665,8 @@ class _Scan:
                 count = 1  # a run of assignments is dropped in one slice, not one pop(0) each
                 while count < len(words) and ASSIGNMENT_RE.match(words[count]):
                     count += 1
+                for word in words[:count]:
+                    self.assign(word)
                 del words[:count]
             elif name in ("command", "env", "builtin"):
                 words.pop(0)
@@ -703,6 +714,10 @@ class _Scan:
                     break
                 words = stripped
         return self.strip_wrappers(words), effective, (replace if via_xargs else None)
+
+    def assign(self, word: str) -> None:
+        key, _, value = word.partition("=")
+        self.assigned.setdefault(key.rstrip("+"), []).append(value)
 
     def split(self, text: str) -> list:
         try:
@@ -798,6 +813,8 @@ class _Scan:
                 writes = value in WRITING or (value == ">&" and not target.isdigit() and target != "-")
                 if writes and target not in NO_FILE:
                     self.write(target, cwd, "a redirect")
+                elif value in ("<", "<&", "<>") and not target.isdigit() and target != "-":
+                    self.secret(target, cwd, "a redirect", forbid_dynamic=True)
             elif operator is False:
                 words.append(value)
         words, effective, replace = self.prefixes(words, cwd)
@@ -811,6 +828,11 @@ class _Scan:
         if _dynamic(base) or (glob.has_magic(base) and base not in ("[", "[[")):
             self.facts.append(Fact("shell.dynamic_command", {"raw": words[0][:80]}))
             return cwd
+        if name in ("export", "declare", "local", "readonly", "typeset"):
+            for arg in args:
+                if ASSIGNMENT_RE.match(arg):
+                    self.assign(arg)
+        self.secret_args(name, words[0], args, effective)
         sourcing = words[0] in (".", "source")
         shellish = name in t.shells or normalize_interpreter(name) in t.interpreters
         if (shellish or sourcing) and (heredoc or herestring):
@@ -855,7 +877,11 @@ class _Scan:
             arg = args[index]
             index += 1
             volume = mount = None
-            if arg in ("-v", "--volume"):
+            if arg == "--env-file" or arg.startswith("--env-file="):
+                value = arg.split("=", 1)[1] if "=" in arg else (args[index] if index < len(args) else "")
+                index += 0 if "=" in arg else 1
+                self.secret(value, cwd, "a docker env file", forbid_dynamic=True)
+            elif arg in ("-v", "--volume"):
                 volume = args[index] if index < len(args) else None
                 index += 1
             elif arg.startswith("--volume="):
@@ -887,6 +913,110 @@ class _Scan:
             return self.dynamic(whole[:80], "a docker mount", "shell expansion")
         if source and (source.startswith(("/", "./", "../", "~")) or re.match(r"^[A-Za-z]:[\\/]", source)):
             self.write(source, cwd, "a docker bind mount", create=True)
+
+    # -- secrets -----------------------------------------------------------------------------------------------
+
+    def secret(self, arg, cwd, via: str, *, forbid_dynamic: bool = False) -> None:
+        found = target_fact(self.sec, arg, cwd, via, forbid_dynamic=forbid_dynamic)
+        if found:
+            self.facts.append(found)
+
+    def count(self, n: int = 1) -> None:
+        self.candidates += n
+        if self.candidates > MAX_CANDIDATES:
+            raise _stop("shell.too_deep", f"more than {MAX_CANDIDATES} arguments to check for secret files")
+        self.budget.check()
+
+    def secret_args(self, name: str, command: str, args: list, cwd) -> None:
+        """The arguments of a command, as the files it reads or sends, and as paths of any kind."""
+        sec = self.sec
+        if len(args) > MAX_CANDIDATES:
+            raise _stop("shell.too_deep", f"more than {MAX_CANDIDATES} arguments to check for secret files")
+        if name in sec.file_touching or command in (".", "source"):
+            for arg in self.file_operands(name, args):
+                self.count()
+                self.secret(arg, cwd, name, forbid_dynamic=True)
+        if name in sec.upload:
+            for arg in args:
+                self.count()
+                for candidate in (arg, arg.rpartition("@")[2], arg.partition("=")[2]):
+                    if candidate is not arg and _dynamic(candidate) and "@" in arg:
+                        self.facts.append(Fact("secret.dynamic", {"via": name, "arg": arg[:120]}))
+                    else:
+                        self.secret(candidate, cwd, name)
+        for arg in args:
+            self.path_secrets(arg, cwd, name, directories=name not in sec.dir_exempt)
+        if name == "dd":
+            for arg in args:
+                if arg.startswith("if="):
+                    self.secret(arg[3:], cwd, "dd", forbid_dynamic=True)
+
+    def file_operands(self, name: str, args: list) -> list:
+        """The files a file-touching command names. The program of sed and awk and the pattern of grep are text,
+        not files (``awk '{print $1}'`` holds a ``$`` that is no expansion); a script or pattern file is."""
+        raw = [getattr(a, "raw", a) for a in args]
+        if name in ("sed", "gsed"):
+            inplace, scripts, files = sed_parse(raw)
+            return files + option_values(args, "f", ("file",), "efl")
+        if name in ("awk", "gawk", "mawk", "nawk"):
+            inplace, programs, writes, files, loads = awk_parse(raw)
+            return files + writes + option_values(args, "f", ("file",), "fvFilEe")
+        grep = name in self.sec.grep_family
+        operands, pattern_given, index = [], False, 0
+        while index < len(args):
+            arg = args[index]
+            index += 1
+            if arg == "--":
+                operands.extend(args[index:])
+                break
+            if arg.startswith("-") and len(arg) > 1:
+                if not grep:
+                    continue
+                if arg in ("-f", "--file"):  # a file of patterns: read like any file
+                    pattern_given = True
+                    if index < len(args):
+                        operands.append(args[index])
+                        index += 1
+                elif arg.startswith("--file="):
+                    pattern_given = True
+                    operands.append(arg.split("=", 1)[1])
+                elif arg in ("-e", "--regexp"):
+                    pattern_given = True
+                    index += 1
+                elif arg.startswith("--regexp="):
+                    pattern_given = True
+                elif arg in self.sec.grep_value_flags:  # --glob, --exclude and the like: a filter, not a file
+                    index += 1
+                continue
+            operands.append(arg)
+        if grep and not pattern_given and operands:
+            operands = operands[1:]  # the first operand is the pattern
+        return operands
+
+    def path_secrets(self, arg: str, cwd, via: str, *, directories: bool) -> None:
+        """Any argument that is, or holds a path-shaped piece that is, a secret file by location: the home
+        credential files, the device token, the harness credential files; and, for a command that might open
+        everything under it, a directory holding them or above them. A piece is an option's value, a quoted path,
+        an ``@file``, a ``file:`` URI."""
+        sec = self.sec
+        for text in expand_secret_braces(arg):
+            pieces = {piece for piece in ARG_PIECE_RE.split(text) if piece}
+            if re.match(r"-[A-Za-z].", text):
+                pieces.add(text[2:])
+            for candidate, whole in [(text, True), *[(piece, False) for piece in pieces - {text}]]:
+                self.count()
+                if candidate.lower().startswith("file:"):
+                    candidate = unquote(urlparse(candidate).path)
+                options = sec.expand_vars(candidate, self.assigned) if _dynamic(candidate) else [candidate]
+                for option in options:
+                    if _dynamic(option):
+                        tail = option.rstrip("/").rpartition("/")[2]
+                        if sec.is_token_name(tail) or sec.is_secret_name(tail):
+                            self.facts.append(Fact("secret.dynamic", {"via": via, "arg": arg[:120]}))
+                        continue
+                    if sec.reference_hits(option, cwd, directories=directories):
+                        self.facts.append(Fact("secret.access", {"via": via, "arg": arg[:120], "why": "by where it points"}))
+                        return
 
     def change_dir(self, name: str, args: list, cwd, cdpath: bool):
         if name == "popd" or "-" in args:

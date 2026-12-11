@@ -13,6 +13,8 @@ def guard_world(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("SHAPA_MEMORY", str(wiki))
     monkeypatch.setenv("SHAPA_GUARD_POLICY", str(home / ".shapa" / "policy.toml"))
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "SHAPA_REMOTE_DIR"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     monkeypatch.delenv("SHAPA_PROJECT_DIR", raising=False)
     return {"home": home, "wiki": wiki, "policy": home / ".shapa" / "policy.toml"}
