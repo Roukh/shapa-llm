@@ -91,7 +91,7 @@ class HooksFileWirer(Wirer):
         if hooks is not None and not isinstance(hooks, dict):
             raise ConnectError(f"{path}: hooks is not an object", "fix the file, then run `shapa connect` again; it was not changed")
         try:
-            change = connecthooks.strip(hooks, connect.legacy_markers(ctx)) if hooks else connecthooks.Change()
+            change = connecthooks.strip(hooks, connect.legacy_markers(ctx), legacy_scripts=True) if hooks else connecthooks.Change()
             if hooks is not None and not hooks:
                 base.pop("hooks")
             settings, notes = self.compile(ctx, base)
@@ -103,7 +103,7 @@ class HooksFileWirer(Wirer):
         self.extra(ctx, settings, report)
         if settings != data:
             if change.removed_legacy:
-                report.notes.append(f"removed {change.removed_legacy} legacy hook(s) matching a marker you listed")
+                report.notes.append(f"removed {change.removed_legacy} legacy hook(s): a marker you listed, or a script of the earlier runtime that shapa now does itself")
             if change.removed_prune:
                 report.notes.append(f"removed {change.removed_prune} prune hook(s): prune is operator-run only")
         report.notes += change.notes + notes

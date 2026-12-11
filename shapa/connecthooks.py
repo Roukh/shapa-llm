@@ -6,8 +6,8 @@
 them is removed wherever it stands (so a doubled, stale or retargeted entry cannot survive) and the current table is
 written once. A command that mixes a shapa call with a program that is not shapa's is the operator's or a third
 party's and is kept, unless it matches a legacy marker the operator listed (``legacy_hooks`` in
-``$SHAPA_HOME/connect.toml``) or it runs ``shapa maintain --prune``, which no hook may. A hook of another kind
-(``http``, ``prompt``) is never touched.
+``$SHAPA_HOME/connect.toml``), is one of the LEGACY_SCRIPTS below, or runs ``shapa maintain --prune``, which no hook
+may. A hook of another kind (``http``, ``prompt``) is never touched.
 
 Nothing here reads or writes a file: the functions take and return parsed settings.
 """
@@ -88,7 +88,7 @@ OWNED = (
     ("commit", lambda a: "--hook" in a),
     ("ledger", lambda a: a[:1] in (["hook-start"], ["hook-posttool"])),
     ("remote", lambda a: a[:1] == ["sync"] and "--hook" in a),
-    ("hook", lambda a: a[:1] in (["pretool"], ["posttool"])),
+    ("hook", lambda a: a[:1] in (["pretool"], ["posttool"], ["stop"], ["subagent-stop"])),
     ("lifecycle", lambda a: a[:1] in (["prune"], ["reap"], ["sweep"], ["worktree-create"])),
 )
 
@@ -157,8 +157,38 @@ def is_managed(command: str) -> bool:
     return p.owned > 0 and p.foreign == 0 and p.shapa_other == 0
 
 
-def is_legacy(command: str, markers) -> bool:
-    return any(m and m in command for m in markers)
+#: The hook scripts of the earlier, separate runtime (``<checkout>/scripts/runtime/NAME``) that shapa's own ``hook stop``,
+#: ``hook subagent-stop`` and session hooks now do: the skill gate, the audit queue, the learn directive, the reply
+#: check and the transcript. With both wired every agent is blocked twice and there are two audit queues, so connect
+#: replaces them. Every other script of that folder is a third party's here and stays.
+LEGACY_SCRIPTS = ("build_rule.py", "agent_transcript.py", "audit_queue.py", "learn.py", "learn_apply.py")
+
+
+def is_legacy_script(command: str) -> bool:
+    """The command runs only legacy runtime scripts (``python3 /x/scripts/runtime/learn.py 5``) and shell glue. The
+    script is read by its path (a folder ``scripts/runtime``), so an unrelated ``learn.py`` is not one."""
+    found = False
+    for segment in SPLIT.split(command[:MAX_COMMAND]):
+        tokens = _tokens(segment.strip())
+        if not tokens:
+            continue
+        got = _program(tokens)
+        if got is None:
+            continue
+        prog, args = got
+        if PurePath(prog).name in GLUE:
+            continue
+        script = next((a for a in args if not a.startswith("-")), "") if re.fullmatch(r"python[0-9.]*", PurePath(prog).name) else ""
+        parts = PurePath(script).parts
+        if len(parts) >= 3 and parts[-3:-1] == ("scripts", "runtime") and parts[-1] in LEGACY_SCRIPTS:
+            found = True
+        else:
+            return False
+    return found
+
+
+def is_legacy(command: str, markers, scripts: bool = False) -> bool:
+    return any(m and m in command for m in markers) or (scripts and is_legacy_script(command))
 
 
 # --- the table of hooks ---------------------------------------------------------------------------------------
@@ -201,9 +231,10 @@ class HooksError(ValueError):
     pass
 
 
-def strip(hooks: dict, legacy_markers=()) -> Change:
+def strip(hooks: dict, legacy_markers=(), legacy_scripts: bool = False) -> Change:
     """Remove from *hooks* (``{event: [group...]}``) every managed, legacy and prune command. A group left with no
-    hook goes; a group's own keys (its matcher) stay on what is left. Raises on a shape it cannot read."""
+    hook goes; a group's own keys (its matcher) stay on what is left. *legacy_scripts* also removes LEGACY_SCRIPTS
+    (a wiring run, never an uninstall: those are not shapa's to take out). Raises on a shape it cannot read."""
     change = Change()
     for event in list(hooks):
         groups = hooks[event]
@@ -221,7 +252,7 @@ def strip(hooks: dict, legacy_markers=()) -> Change:
                     rest.append(entry)
                 elif is_prune(command):
                     change.removed_prune += 1
-                elif is_legacy(command, legacy_markers):
+                elif is_legacy(command, legacy_markers, legacy_scripts):
                     change.removed_legacy += 1
                 elif is_managed(command):
                     change.removed_duplicates += 1
