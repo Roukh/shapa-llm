@@ -11,7 +11,7 @@
 # to the tool. Re-running is idempotent, and `shapa connect --uninstall` puts
 # every file back. The same two steps without this script:
 #
-#   uvx --from 'shapa[semantic,mcp] @ git+https://github.com/Roukh/shapa-llm.git' shapa connect --all
+#   uvx --from 'shapa @ git+https://github.com/Roukh/shapa-llm.git' shapa connect --all
 #
 # Extras (semantic search, MCP server): interactive by default (operator
 # decision, shapa-backend-spec.md §10.3) - asks whether to install `[semantic]`

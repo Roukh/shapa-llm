@@ -66,7 +66,7 @@ ALIASES = {"claude": "claude-code", "claudecode": "claude-code", "gemini-cli": "
 BINARIES = {"claude-code": "claude", "codex": "codex", "opencode": "opencode", "gemini": "gemini", "cursor": "cursor-agent",
             "qwen-code": "qwen", "factory-droid": "droid", "copilot-cli": "copilot"}
 ENV_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-SPEC_DEFAULT = "shapa[semantic,mcp] @ git+https://github.com/Roukh/shapa-llm.git"
+SPEC_DEFAULT = "shapa @ git+https://github.com/Roukh/shapa-llm.git"  # the core: hooks need no extra, and 60 s is the budget
 INSTALL_TIMEOUT = 300
 
 
@@ -574,6 +574,31 @@ def run(opts: Opts) -> tuple[list[Report], int]:
         return [Report("connect", "refused", reason=str(exc), hint=hint)], 1
 
 
+def _prompt_install(ctx: Ctx, names: list[str]) -> list:
+    """shapa's system prompt through ``shapa harness install`` (the stored mode of a harness is kept when none is asked
+    for). It runs AFTER connect's own files are written: its install takes its block out and puts it back at the end of
+    the file, so a second run of both leaves the same bytes only when the harness block is the last thing written."""
+    opts = ctx.opts
+    if opts.prompt_mode == "skip" or not any(n in harness.SUPPORTED for n in names):
+        return []
+    return harness.install([n for n in names if n in harness.SUPPORTED], opts.prompt_mode, dry_run=ctx.plan,
+                           follow_symlinks=opts.follow_symlinks, allow_repo_config=opts.allow_repo_config)
+
+
+def _merge_prompt(reports: list[Report], results: list) -> None:
+    for res in results:
+        r = next((x for x in reports if x.harness == res.harness), None)
+        if r is None:
+            continue
+        if res.action == "refused":
+            r.action, r.reason, r.hint = "refused", res.reason, res.hint
+        else:
+            r.changes += [f"prompt: {c}" for c in res.changes]
+            r.notes += res.notes
+            if res.action in ("installed", "updated") and r.action == "unchanged":
+                r.action = "wired"
+
+
 def _connect(ctx: Ctx) -> tuple[list[Report], int]:
     opts = ctx.opts
     names = targets(ctx)
@@ -590,66 +615,41 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
     ctx.state = state
     state_existed = state is not None
     pending: dict[str, bytes] = {}
-    tracked = tracked_paths(ctx, names)
     if not ctx.plan:
-        state, pending = snapshot(tracked, state)
-    before_prompt = {h: h in ((harness.load_state().get("harnesses")) or {}) for h in names}
-    prompt_results = []
-    if opts.prompt_mode != "skip" and any(n in harness.SUPPORTED for n in names):
-        # first: it writes CLAUDE.md, AGENTS.md and opencode.json, which the wirers below read afresh
-        prompt_results = harness.install([n for n in names if n in harness.SUPPORTED], opts.prompt_mode,
-                                         dry_run=ctx.plan, follow_symlinks=opts.follow_symlinks,
-                                         allow_repo_config=opts.allow_repo_config)
+        state, pending = snapshot(tracked_paths(ctx, names), state)
     ctx.fs = FS(ctx.plan, opts.follow_symlinks)
-    try:
-        for name in names:
-            report = Report(name)
+    for name in names:
+        report = Report(name)
+        cp = ctx.checkpoint()
+        try:
+            WIRERS[name].wire(ctx, report)
+        except (ConnectError, HarnessError) as exc:
+            ctx.rollback(cp)
+            report.action, report.reason, report.hint = "refused", str(exc), getattr(exc, "hint", "")
+        reports.append(report)
+    if not opts.no_host and EXTRAS:
+        host = Report("host")
+        for extra in EXTRAS:
             cp = ctx.checkpoint()
             try:
-                WIRERS[name].wire(ctx, report)
+                extra.wire(ctx, host)
             except (ConnectError, HarnessError) as exc:
                 ctx.rollback(cp)
-                report.action, report.reason, report.hint = "refused", str(exc), getattr(exc, "hint", "")
-            reports.append(report)
-        if not opts.no_host and EXTRAS:
-            host = Report("host")
-            for extra in EXTRAS:
-                cp = ctx.checkpoint()
-                try:
-                    extra.wire(ctx, host)
-                except (ConnectError, HarnessError) as exc:
-                    ctx.rollback(cp)
-                    host.action, host.reason, host.hint = "refused", str(exc), getattr(exc, "hint", "")
-            reports.append(host)
-    except BaseException:
-        _rollback_prompt(prompt_results, before_prompt, ctx)
-        raise
+                host.action, host.reason, host.hint = "refused", str(exc), getattr(exc, "hint", "")
+        reports.append(host)
     _ensure_wiki(ctx, reports)
     changed = ctx.fs.changed()
     for verb, path in changed:
-        owner = _owner(reports, path)
-        owner.changes.append(f"{verb} {path}")
+        _owner(reports, path).changes.append(f"{verb} {path}")
     for r in reports:
         if r.action != "refused":
             r.action = "wired" if r.changes else "unchanged"
-    for res in prompt_results:
-        r = next((x for x in reports if x.harness == res.harness), None)
-        if r is None:
-            continue
-        if res.action == "refused":
-            r.action, r.reason, r.hint = "refused", res.reason, res.hint
-        else:
-            r.changes += [f"prompt: {c}" for c in res.changes]
-            r.notes += res.notes
-            if res.action in ("installed", "updated") and r.action == "unchanged":
-                r.action = "wired"
     if ctx.plan:
+        _merge_prompt(reports, _prompt_install(ctx, names))
         if opts.check:
             _check_hooks_resolve(ctx, reports[0] if reports else Report("connect"), _settings_files(ctx, names))
-        for r in reports:
-            r.diff = ""
-        if reports:
-            reports[0].diff = _diff(ctx.fs) if opts.dry_run else ""
+        if reports and opts.dry_run:
+            reports[0].diff = _diff(ctx.fs)
     else:
         ctx.fs.flush()
         for action in ctx.actions:
@@ -657,8 +657,10 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
                 action.fn()
             except Exception as exc:  # an external CLI must not undo the files
                 _owner(reports, None).notes.append(f"{action.text}: failed ({type(exc).__name__}: {str(exc)[:120]})")
+        results = _prompt_install(ctx, names)
+        _merge_prompt(reports, results)
         state["harnesses"] = sorted(set(state.get("harnesses", [])) | {r.harness for r in reports if r.harness in WIRERS and r.action != "refused"})
-        if state_existed or changed or any(res.action in ("installed", "updated") for res in prompt_results):
+        if state_existed or changed or any(res.action in ("installed", "updated") for res in results):
             for hid, owned_names in ctx.mcp_owned.items():
                 state.setdefault("mcp", {})[hid] = sorted(owned_names)
             if ctx.links:
@@ -708,13 +710,6 @@ def _owner(reports: list[Report], path) -> Report:
                 and p.startswith(str(WIRERS[r.harness].root())):
             return r
     return next((r for r in reports if r.harness == "host"), reports[0])
-
-
-def _rollback_prompt(results, before: dict, ctx: Ctx) -> None:
-    fresh = [r.harness for r in results if r.action in ("installed", "updated") and not before.get(r.harness)]
-    if fresh and not ctx.plan:
-        with contextlib.suppress(Exception):
-            harness.uninstall(fresh)
 
 
 def _uninstall(ctx: Ctx) -> tuple[list[Report], int]:
