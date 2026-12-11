@@ -152,7 +152,7 @@ describe("scale: reads stay flat as the data grows", () => {
     const text = await sessionText(token);
     expect(mempmIn(text).P.map((e) => `${e[0]} ${e[2]}`)).toContain("R9000 scale baseline rule");
     expect(text).not.toContain("scale task"); // the tasks are the `tasks` tool's, however many there are
-    expect(text.length).toBeLessThan(3500);
+    expect(text.length).toBeLessThan(14_000); // every live rule is loaded now, so the text fills toward the default budget (14,000), never past it
     expect((await get("/v1/projects/scale-7", token)).body.tasks.length).toBeGreaterThan(20);
   }, 600_000);
 });

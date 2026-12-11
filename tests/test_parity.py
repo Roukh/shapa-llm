@@ -167,6 +167,45 @@ def test_the_mempm_block_has_the_same_heading_keys_order_and_limits():
     assert consts["PRINCIPLE"] == "principle" and "principle" in db.LEARNING_TAGS
 
 
+def test_the_rules_a_session_start_reads_are_bounded_and_ordered_alike_on_both_sides():
+    """Every live rule in scope loads (operator, 2026-12-11): the bound of one read, and the order the other rules follow
+    the stage-0 rules and the principles in, are the same text on both sides."""
+    assert re.search(r"export const RULE_READ = 2 \* MEMPM_MAX\.P;", _ts_files())
+    assert bootstrap.RULE_READ == 2 * bootstrap.MEMPM_MAX["P"]
+    ts = _ts_files()
+    py = (SRC.parent.parent / "shapa" / "bootstrap.py").read_text(encoding="utf-8")
+    order = ["the rules of the repo wiki the request names", "the global rules tagged", "the staged global rules", "the newest of the other global rules"]
+    assert all(x in ts for x in order)
+    assert all(x in py for x in ("repo\n    wiki's own rules", "the global rules tagged for the project", "the staged global rules", "newest of the other global rules"))
+    assert "project:" in ts and bootstrap.db.PROJECT_PREFIX == "project:"
+
+
+def test_the_same_subject_test_an_agents_supersede_passes_is_the_same_on_both_sides():
+    """An agent deletes a rule by superseding it, and only one it is about: the word lists, the threshold and the
+    shared cases (hosted/test/subject-cases.json) of the lexical test agree."""
+    import json
+    from types import SimpleNamespace
+
+    from shapa import learn
+
+    assert _list("STOP_WORDS") == sorted(learn.STOP, key=_list("STOP_WORDS").index) and set(_list("STOP_WORDS")) == set(learn.STOP)
+    assert set(_list("NEGATION_WORDS")) == set(learn.NEGATION)
+    assert _number_float("SAME_SUBJECT") == learn.CHURN_NEAR
+    cases = json.loads((SRC.parent / "test" / "subject-cases.json").read_text(encoding="utf-8"))
+    assert len(cases) >= 20
+    for c in cases:
+        old = SimpleNamespace(summary=c["summary"], body=c["body"])
+        assert bool(learn._same_subject(c["text"], old, None)) is c["same"], c
+    assert str(learn.MAX_SUPERSEDES) in (SRC / "ledger.ts").read_text(encoding="utf-8")
+    assert re.search(r"export const MAX_SUPERSEDES = (\d+);", _ts_files()).group(1) == str(learn.MAX_SUPERSEDES)
+
+
+def _number_float(name: str) -> float:
+    m = re.search(rf"\bconst {name}\s*=\s*([\d.]+)\s*;", _ts_files())
+    assert m, f"{name} not found in hosted/src"
+    return float(m.group(1))
+
+
 def test_the_agent_label_of_a_p_entry_is_the_same_on_both_sides():
     """An agent's rule opens its P entry with `[agent:NAME] `: the source prefix, the name cut to 24 safe characters, the shape."""
     assert _consts()["AGENT_SOURCE_PREFIX"] == db.AGENT_SOURCE_PREFIX == "agent:"
@@ -191,15 +230,15 @@ def test_the_cut_note_has_the_same_prefix_words_and_count_shape_on_both_sides():
     """The calls differ (CLI here, MCP tools there); the prefix, the per-key words and `N words (K)` do not."""
     assert _consts()["MEMPM_CUT"] == bootstrap.MEMPM_CUT == "MEMPM CUT: left out "
     ts = _ts_files()
-    assert 'const CUT_WORDS = { P: "principles", X: "mistakes", M: "memories" }' in ts
-    assert bootstrap._CUT_WORDS == {"P": "principles", "X": "mistakes", "M": "memories"}
-    assert "`${left[k]} ${CUT_WORDS[k]} (${k})`" in ts
+    assert 'const CUT_WORDS = { P: "rules", X: "mistakes", M: "memories" }' in ts
+    assert bootstrap._CUT_WORDS == {"P": "rules", "X": "mistakes", "M": "memories"}
+    assert '`${left[k]}${more[k] ? "+" : ""} ${CUT_WORDS[k]} (${k})`' in ts   # the Worker alone marks a floor with `+` (a bounded count)
     assert "; not shown above. Load them: " in ts and "; not shown above. Load them: " in (SRC.parent.parent / "shapa" / "bootstrap.py").read_text(encoding="utf-8")
     for key in "PXM":                                   # the per-key refusals of the maximum are added to what the fit cut
         assert f"(m.cut?.{key} ?? 0)" in ts
     assert 'int(earlier.get(k, 0))' in (SRC.parent.parent / "shapa" / "bootstrap.py").read_text(encoding="utf-8")
     note = bootstrap.cut_note({"P": 3, "X": 0, "M": 2})
-    assert note.startswith(bootstrap.MEMPM_CUT + "3 principles (P), 2 memories (M); not shown above. Load them: ")
+    assert note.startswith(bootstrap.MEMPM_CUT + "3 rules (P), 2 memories (M); not shown above. Load them: ")
     assert bootstrap.parse_cut(note) == {"P": 3, "X": 0, "M": 2}
 
 

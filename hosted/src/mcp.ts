@@ -14,8 +14,8 @@ import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
 import type { Cred } from "./store.js";
 
 export const SERVER_INSTRUCTIONS =
-  "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, the principles, mistakes and memories as compact JSON, and how to write back), " +
-  "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `tasks` for what the operator must do, `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
+  "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, every live rule and principle, mistakes and memories as compact JSON, and how to write back), " +
+  "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `tasks` for what the operator must do (overall work; a repo's code work is in its ledger, `ledger_list`), `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 const text = (t: string): ToolResult => ({ content: [{ type: "text", text: t }] });
@@ -45,7 +45,7 @@ const misplaced = (tool: string, stray: string[], expected: string): ToolResult 
   content: [{ type: "text", text: `invalid: ${tool} has no field ${stray.map((k) => JSON.stringify(k.slice(0, 40))).join(", ")}. Put every field at the top level (nothing nested under "data"); this tool takes: ${expected}.` }],
 });
 
-const SAVE_FIELDS = ["summary", "title", "body", "tags", "alias", "path", "project", "merge"] as const;
+const SAVE_FIELDS = ["summary", "title", "body", "tags", "alias", "path", "project", "merge", "supersedes"] as const;
 
 const READ = { readOnlyHint: true, openWorldHint: false } as const;
 const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
@@ -221,7 +221,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     {
       title: "Save a memory, rule, issue, idea, decision, task, document or note",
       description:
-        "Create a record. memory: something the operator said that matters or a strategy shift. rule: a standing rule (ONE imperative sentence). issue: a mistake the operator corrected. decision: a decision the operator made, with its reason. idea: a thought worth keeping. human_task: something the operator must do. agent_task: something an agent can do. document: longer text (give title and body). note: a file (give path and body). `project` links a task, idea, decision or document to a project. Identical text returns the existing record. Every field is a top-level argument (nothing nested under `data`). A stage:0 tag on a rule from an agent device (an OAuth connection) puts it in the baseline, inside its 6,000-character budget; on any other record or device it is stored as stage-proposed:0.",
+        "Create a record. memory: something the operator said that matters or a strategy shift. rule: a standing rule (ONE imperative sentence). issue: a mistake the operator corrected. decision: a decision the operator made, with its reason. idea: a thought worth keeping. human_task: something the operator must do. agent_task: something an agent can do. document: longer text (give title and body). note: a file (give path and body). `project` links a task, idea, decision or document to a project. Identical text returns the existing record. Every field is a top-level argument (nothing nested under `data`). A stage:0 tag on a rule from an agent device (an OAuth connection) puts it in the baseline, inside its 6,000-character budget; on any other record or device it is stored as stage-proposed:0. A rule that conflicts with an older one of the same wiki names it in `supersedes` (at most 5, each about the same subject, never a stage-0 rule): the older is deleted and its text kept in the new rule's evidence.",
       inputSchema: z.object({
         wiki: wikiKey,
         type: z.enum(["memory", "idea", "decision", "human_task", "agent_task", "rule", "issue", "document", "note"]),
@@ -233,6 +233,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
         path: z.string().max(200).optional().describe("Note path, e.g. research/topic.md (note only)."),
         project: z.string().max(80).optional().describe("The project key. A document is the project's file (default: the wiki's own project; a project keeps ONE document); a task, idea, decision, rule or memory is linked to the project."),
         merge: z.boolean().optional().describe("document only: append to the project's existing document as a section instead of refusing."),
+        supersedes: z.array(z.string().max(120)).max(20).optional().describe("rule only: the rules of THIS wiki (R<n>) the new one replaces, at most 5, each about the same subject (they share words with it). Never a stage-0 rule. The old rule is deleted (tombstoned); its text stays in the new rule's evidence."),
       }).passthrough(),
       annotations: { ...WRITE, idempotentHint: true },
     },
@@ -240,8 +241,8 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       guarded(async () => {
         const stray = strayFields(rest, SAVE_FIELDS);
         if (stray) return misplaced("save", stray, `wiki, type, ${SAVE_FIELDS.join(", ")}`);
-        const { record, created, notice, warnings } = await unwrap(s.create(cred, wiki, { type, ...rest }));
-        const note = (notice ? ` (${notice})` : "") + (warnings?.length ? ` Warning: ${warnings.join(" ")}` : "");
+        const { record, created, notice, warnings, superseded } = await unwrap(s.create(cred, wiki, { type, ...rest }));
+        const note = (notice ? ` (${notice})` : "") + (warnings?.length ? ` Warning: ${warnings.join(" ")}` : "") + (superseded?.length ? ` Superseded ${superseded.join(", ")} (deleted; the old text is in this rule's evidence).` : "");
         if (!created && type === "document") return text(`Merged into ${record.id} in ${wiki} as a section.${note}`);
         return text(`${created ? "Saved" : "Already saved as"} ${record.id} in ${wiki}.${note}`);
       }),
@@ -421,8 +422,8 @@ export function buildServer(env: Env, cred: Cred): McpServer {
   server.registerTool(
     "tasks",
     {
-      title: "The operator's task list",
-      description: "What the operator needs to do: open `human_task` tasks across every wiki you may read, rank first, then oldest (100 at most, with the total). owner agent lists the agent tasks; status closed or all widens it; project narrows it to one project key.",
+      title: "The overall task list",
+      description: "What the operator needs to do: open tasks of one owner across every wiki you may read, rank first, then oldest (100 at most, with the total). owner human (the default) is the operator's own list, owner agent the tasks an agent may take; status closed or all widens it; project narrows it to one project key. Tasks are overall work (errands, duties, requests); one repo's code work is a feature, job or task of that repo's ledger (`ledger_list`).",
       inputSchema: z.object({
         owner: z.enum(["human", "agent"]).default("human"), status: z.enum(["open", "closed", "all"]).default("open"),
         project: z.string().max(80).optional(), wiki: wikiKey.optional(),

@@ -169,7 +169,7 @@ describe("focus: session start", () => {
     expect(text).not.toContain("names:");
     expect(text).not.toContain(`${b} `);
     expect(text).not.toContain("A job of the third feature");
-    expect(text).not.toContain("Always run the tests first");
+    expect(text).toContain("Always run the tests first"); // every live rule of the wiki loads (operator, 2026-12-11)
     expect(text).toContain("`focus` (a fire's jobs and tasks)");
     const full = await sessionText(token, { wiki: w, full: true });
     expect(full).toContain("Always run the tests first");
@@ -184,9 +184,10 @@ describe("focus: session start", () => {
     await putFocus(token, w, { northstar: "North", fires: [{ feature: fs[0] }, { feature: fs[1] }, { feature: fs[2] }] });
     const small = (await sessionText(token, { wiki: w }));
     const big = (await sessionText(token, { wiki: w, full: true, budget: 40000 }));
-    // measured on this fixture: full 6379 characters, focused 2578 (1.7 KB of that is the fixed write-back text)
-    expect(small.length, `bytes: full=${big.length} focused=${small.length}`).toBeLessThan(big.length * 0.5);
-    expect(small).not.toContain("Rule 3:");
+    // every live rule loads (operator, 2026-12-11), so the focused text is no longer half the full one: it is smaller, and no job is in it
+    expect(small.length, `bytes: full=${big.length} focused=${small.length}`).toBeLessThan(big.length);
+    expect(small).toContain("Rule 3:");
+    expect(small).not.toContain("Job 3:");
   });
 
   it("cannot be given a line, a heading or a tag of its own by a northstar, a title or a skill body", async () => {

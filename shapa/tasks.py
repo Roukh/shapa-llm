@@ -1,14 +1,21 @@
-"""``shapa tasks`` - the operator's universal task list, and the task type aliases.
+"""``shapa tasks`` - the overall task list, and the task type aliases.
+
+Global tasks are for overall work: errands, cross-project duties, requests, standing chores (operator,
+2026-12-11). Code work on a repo is a feature, job or task of that repo's own ledger instead; a global
+task that is really one repo's code work points at that ledger item and closes when the item is done.
 
 A task is a ledger ``T`` item. ``human_task`` (the operator must do it) and ``agent_task`` (an
 agent may take it) are type aliases that create a ``T`` carrying that tag, the way ``idea`` is a
 memory carrying ``idea``. The global wiki accepts tasks, standalone, and each must carry exactly
-one of the two tags; a repo wiki accepts them too. A ``project:KEY`` tag ties a task to a project
-(and its ``about`` link to the project's document, kept by :mod:`shapa.db`).
+one of the two tags; a repo wiki accepts them too (a task of that repo, listed here, never
+dispatched by the session start, which reads the global wiki only). A ``project:KEY`` tag ties a
+task to a project (a sub-component bound to its repo, with one document in the global wiki; the
+task's ``about`` link to that document is kept by :mod:`shapa.db`).
 
-One read answers "what do I need to do": every open ``human_task`` of every wiki in scope (the
-global one and this repo's; ``--all``: every registered wiki), ``rank:N`` first (1-999, lower
-first), then oldest. It reads by tag, so it costs the number of tasks, not of records.
+One read answers "what do I need to do": every open task of one owner (default ``human``: the
+operator's own; ``--owner agent``: the ones an agent may take) of every wiki in scope (the global
+one and this repo's; ``--all``: every registered wiki), ``rank:N`` first (1-999, lower first), then
+oldest. It reads by tag, so it costs the number of tasks, not of records.
 
 CLI::
 
@@ -293,8 +300,9 @@ def render(task: dict) -> str:
 
 
 def run_tasks(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(prog="shapa tasks", description="The operator's task list: open "
-                                "human_task tasks across every wiki in scope.")
+    p = argparse.ArgumentParser(prog="shapa tasks", description="The overall task list: open tasks of "
+                                "one owner (default human: the operator's own; agent: the ones an agent may take) "
+                                "across every wiki in scope. Code work of a repo is in its `shapa ledger`.")
     p.add_argument("--cwd", default=None)
     p.add_argument("--owner", choices=OWNERS, default="human")
     p.add_argument("--project", default=None)

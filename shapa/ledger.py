@@ -67,13 +67,14 @@ def _roots(cwd=None):
 
 
 def repo_root(cwd=None) -> Path:
-    """The repo wiki for *cwd* - the only place features, jobs and tasks
-    live (a global wiki has no work ledger)."""
+    """The repo wiki for *cwd* - the only place a repo's code work (features, jobs, and the tasks
+    under a job) lives. The global wiki has no features or jobs: it holds the operator's overall
+    tasks, standing alone."""
     for wr in _roots(cwd):
         if wr.kind == "repo":
             return Path(wr.path)
-    raise CommandError("no repo wiki here - the work ledger lives in a repo's own .shapa "
-                       "(the global wiki holds memories, rules and issues only)")
+    raise CommandError("no repo wiki here - a repo's code work (features, jobs, tasks) lives in that repo's own .shapa "
+                       "(the global wiki holds memories, rules, issues and the overall human_task and agent_task items)")
 
 
 def scoped_root(scope: str, cwd=None) -> Path:
@@ -539,14 +540,15 @@ def _subcommand_adder(sub):
 
 def _add_task_cmd(args) -> int:
     """``shapa ledger add human_task|agent_task TITLE [--scope global|repo]``: a task alias, or
-    any task into the global wiki (which holds tasks only, each standalone and owned)."""
+    any task into the global wiki (which holds the operator's overall work as tasks only, each
+    standalone and owned). A task in a repo wiki is a step under a job of that repo's code work."""
     from shapa import tasks
 
     scope = args.scope or "repo"
     owner = db.OWNER_TAGS.get(args.kind, "")
     if scope == "global" and args.kind.upper() in ("F", "J"):
-        raise CommandError("the global wiki holds tasks only: features and jobs are bound to a "
-                           "branch and a commit, so they live in a repo wiki")
+        raise CommandError("the global wiki holds overall tasks only: features and jobs are a repo's code work, "
+                           "bound to a branch and a commit, so they live in that repo's wiki")
     if args.verify:
         raise CommandError("a task alias takes no --verify")
     conn = _connect(scoped_root(scope, args.cwd), create=scope == "global")
@@ -561,24 +563,27 @@ def _add_task_cmd(args) -> int:
 
 
 def ledger_main(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(prog="shapa ledger", description="The work ledger: features "
-                                "(a new capability: branch + PR), jobs (one commit; fixes, docs "
-                                "and release work stand alone), tasks (no git artifact).")
+    p = argparse.ArgumentParser(prog="shapa ledger", description="A repo's work ledger, for that repo's code: "
+                                "features (a new capability: branch + PR), jobs (one commit; fixes, docs "
+                                "and release work stand alone), tasks (a step under a job, no git artifact). "
+                                "Overall work that is not one repo's code is a global human_task or agent_task "
+                                "(--scope global).")
     p.add_argument("--cwd", default=None)
     sub = p.add_subparsers(dest="cmd")
     add = _subcommand_adder(sub)
     ls = add("list", help="live features with their jobs and tasks (default)")
     ls.add_argument("--all", action="store_true", help="include closed items")
-    ls.add_argument("--scope", choices=["repo", "global"], default=None, help="the global wiki holds tasks")
-    a = add("add", help="add a feature, job or task (human_task and agent_task are task aliases)")
+    ls.add_argument("--scope", choices=["repo", "global"], default=None, help="the global wiki holds the overall tasks")
+    a = add("add", help="add a feature, job or task to this repo's ledger; human_task and agent_task are task aliases "
+                        "for overall work (--scope global)")
     a.add_argument("kind", choices=["F", "J", "T", "f", "j", "t", *db.OWNER_TAGS])
     a.add_argument("title")
     a.add_argument("--parent")
     a.add_argument("--body", default="")
     a.add_argument("--verify", help="shell command that exits 0 only when the item is done")
     a.add_argument("--scope", choices=["repo", "global"], default=None,
-                   help="where it goes (default repo); the global wiki takes human_task and "
-                        "agent_task only, standalone")
+                   help="where it goes (default repo: code work of this repo); the global wiki takes the "
+                        "overall work, human_task and agent_task only, standalone")
     a.add_argument("--project", default=None, help="a task: the project it belongs to (project:KEY)")
     for name in ("claim", "release"):
         c = add(name)

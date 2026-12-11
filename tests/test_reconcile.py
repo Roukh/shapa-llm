@@ -156,12 +156,13 @@ def test_the_learning_switch_the_stage_and_the_budget_still_work(wikis, g, monke
     db.add_row(g, "R", "Stage one rule", "A body.", tags=["stage:1"], privileged=True)
     learned(wikis)
     with_learning = bootstrap.build_context(start=wikis.repo)
-    assert PNPM_RULE in with_learning and "Stage one rule" not in with_learning
+    assert PNPM_RULE in with_learning and "Stage one rule" in with_learning     # every live rule loads, whatever its stage
     assert "Stage one rule" in bootstrap.build_context(start=wikis.repo, stage=1)
     assert "shapa session bootstrap" in bootstrap.build_context(start=wikis.repo, full=True)
     monkeypatch.setenv("SHAPA_LEARNING", "0")
     off = bootstrap.build_context(start=wikis.repo)
-    assert PNPM_RULE not in off and "PRECEDENCE:" in off and "northstar [global]" in off
+    assert "PRECEDENCE:" in off and "northstar [global]" in off
+    assert PNPM_RULE in off and "awaits learning" not in off  # a principle is a live rule, only the learning lines are off
     monkeypatch.delenv("SHAPA_LEARNING")
     small = bootstrap.build_context(start=wikis.repo, budget=700)
     assert "PRECEDENCE:" in small and "northstar [global]" in small     # the fixed lines are never cut

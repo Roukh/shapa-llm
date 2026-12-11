@@ -96,10 +96,6 @@ def pii_screen(summary: str, body: str, tags, alias=None, privileged: bool = Fal
         return [], str(exc)
 
 
-SUPERSEDE_REFUSAL = ("superseding deletes a rule, so only the operator's local CLI does it "
-                     "(`shapa save --type rule --supersedes R<n>`); the MCP tool never deletes")
-
-
 def save_row(root, scope: str, note_type: str, summary: str, body: str, tags, alias=None,
              project: str | None = None, merge: bool = False, privileged: bool = False,
              supersedes=None, distinct_from=None, repo: str | None = None, agent: bool = False) -> dict:
@@ -112,7 +108,8 @@ def save_row(root, scope: str, note_type: str, summary: str, body: str, tags, al
     gate (T123). The learning loop's own tags are refused from every
     caller (see :func:`db.check_row_tags`). A rule is ONE rule (:func:`db.check_atomic_rule`); a rule near
     an existing one is refused with the candidates (``{"error", "candidates"}``) unless it names what it
-    *supersedes* (deleted once it is written; baseline rules only from the privileged CLI) or claims it is
+    *supersedes* (deleted once it is written, from any caller: only rules of the same wiki the new one shares words or a
+    vector with, at most 5, and baseline rules only from the privileged CLI; :func:`learn.plan_supersede`) or claims it is
     *distinct_from* it. An agent task takes *repo*: the repo (its ``hierarchy.repo_key``) whose next
     session start dispatches it (the ``repo:KEY`` tag)."""
     from shapa import tasks
@@ -123,8 +120,6 @@ def save_row(root, scope: str, note_type: str, summary: str, body: str, tags, al
         return {"error": "repo applies to an agent_task only"}
     if repo:
         tags = [*(tags or []), db.REPO_PREFIX + repo.strip()]
-    if supersedes and not privileged:
-        return {"error": SUPERSEDE_REFUSAL}
 
     try:
         db.check_row_tags(tags)

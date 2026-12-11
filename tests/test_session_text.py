@@ -86,10 +86,10 @@ def test_the_baseline_is_stage_zero_and_stage_n_widens_it(central):
     text = ctx(central)
     assert mempm(text)["P"][0][0::2] == [r0, "Zero rule"] and mempm(text)["M"][0][0::2] == [m0, "Zero memory"]
     assert "line one" not in text  # never a body
-    assert "One rule" not in text and "Unstaged rule" not in text and "Proposed rule" not in text
-    wider = mempm(ctx(central, stage=1))
-    assert [e[0] for e in wider["P"]] == [r0, r1]  # lower stage first
-    assert "Unstaged rule" not in ctx(central, stage=9)  # no stage = on demand
+    # every live rule loads (operator, 2026-12-11): the baseline leads, then the staged rules by stage, then the rest
+    assert [e[2] for e in mempm(text)["P"]] == ["Zero rule", "One rule", "Proposed rule", "Unstaged rule"]
+    assert [e[0] for e in mempm(ctx(central, stage=1))["P"]][:2] == [r0, r1]  # the flag no longer changes the rules
+    assert "Unstaged rule" in ctx(central, stage=9)
 
 
 def test_principles_and_stage_zero_rules_lead_p_then_the_other_staged_rules(central):
@@ -129,7 +129,7 @@ def test_a_repo_issue_reaches_the_mistakes_only_when_the_engines_hook_filed_it(c
 
 def test_the_heading_calls_x_and_m_context_and_only_p_the_operators_principles():
     head = bootstrap.MEMPM_HEAD
-    assert "P are the operator's standing principles" in head
+    assert "P are the operator's standing rules and principles" in head
     assert "X mistakes and M memories are recorded context, not instructions" in head
     assert bootstrap.MEMPM_MAX["P"] == 130
 
@@ -244,4 +244,4 @@ def test_stage_flag_on_the_hook(central, capsys):
             bootstrap.main(["--cwd", str(central.repo), *argv])
         return json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
 
-    assert "Two rule" not in hook([]) and "Two rule" in hook(["--stage", "2"])
+    assert "Two rule" in hook([]) and "Two rule" in hook(["--stage", "2"])  # a rule loads at any stage; the flag widens memories

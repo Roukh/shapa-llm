@@ -1,6 +1,7 @@
-// The operator's universal task list: one read answers "what do I need to do", across every wiki
-// the caller may read. Tasks are tickets tagged `human_task` or `agent_task`; the read walks the
-// owner-tag index (rank:N first, then oldest), so it does not slow down as other records grow.
+// The overall task list: one read answers "what do I need to do", across every wiki the caller may read.
+// Tasks are tickets tagged `human_task` (the operator's own, the default) or `agent_task` (the ones an agent may
+// take): overall work, never one repo's code work (that is a feature, job or task of the repo's ledger). The read
+// walks the owner-tag index (rank:N first, then oldest), so it does not slow down as other records grow.
 
 import { type Device, needScope, needWiki } from "./devices.js";
 import { fail } from "./errors.js";

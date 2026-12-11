@@ -1393,13 +1393,14 @@ def plan_supersede(conn, target: Scope, refs, *, principle: str, emb=None, into_
         if not privileged and not _same_subject(principle, r, emb):
             raise db.LedgerError(f"{r.id} is not about the same subject as this rule: a write supersedes only "
                                  "what it conflicts with")
-        out.append(r)
+        if all(r.id != o.id for o in out):  # `R1` and `repo/R1` name one rule
+            out.append(r)
     return out
 
 
 def supersede_lines(olds: list[db.Row]) -> list[str]:
     """The evidence a superseding principle keeps of what it replaced: ``- supersedes R3 (date): old text``."""
-    return [f"- supersedes {o.id} ({date_of(o)}): {flatten(o.summary, 140)}" for o in olds]
+    return [f"- supersedes {o.id} ({date_of(o)}): {flatten(o.summary, db.SUMMARY_MAX)}" for o in olds]
 
 
 def _repoint(ss: list[Scope], target: Scope, src: str, dst: str, conn=None) -> None:
@@ -1448,9 +1449,6 @@ def write_rule(root, label: str, summary: str, body: str, tags, *, alias: str | 
     caller; here: a rule this near an existing one (a share of its words, or a near vector) is refused with
     the candidates unless the write names what it ``supersedes`` (deleted once this one is written, its text
     kept in the evidence) or claims ``distinct_from`` it. Returns ``{"id", "created", "superseded"}``."""
-    if supersedes and not privileged:
-        raise db.LedgerError("superseding deletes a rule, so only the operator's local CLI does it "
-                             "(`shapa save --type rule --supersedes R<n>`)")
     now = now or datetime.now(timezone.utc)
     emb = _embedder(embedder)
     target = Scope(label, Path(root), metrics.repo_key(root))

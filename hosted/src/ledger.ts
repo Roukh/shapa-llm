@@ -13,12 +13,13 @@ import { onFeatureClosed } from "./focus.js";
 import { BASELINE_EDIT_REFUSAL, budgetProblem, gateStage, kindProblem, tagProblem } from "./gates.js";
 import { checkAtomicRule } from "./atomic.js";
 import { piiGate } from "./piigate.js";
+import { sameSubject } from "./subject.js";
 import { isStage0 } from "./pii.js";
 import { backlinkProject, projectLinks } from "./projectapi.js";
 import { documentTags, gateNewDocument, gateProjectNote, mergedBody, projectHolder, refusal } from "./projects.js";
 import { AGENT_DELETES_PER_HOUR, SURVIVOR_MIN_AGE_MS, baselineKeepsEngineTags, baselineKeepsEngineText, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isAgent, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
 import {
-  AGENT_SOURCE_PREFIX, CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PATCH_FIELDS, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, projectOf,
+  AGENT_SOURCE_PREFIX, CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PATCH_FIELDS, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, oneLine, projectOf,
   type CreateIn, type CreateType, type Data, type Kind, type Normalized, type PatchIn, type RecordWire,
 } from "./records.js";
 import { Repo, stampAfter, toNormalized, toWire, type Stored } from "./repo.js";
@@ -112,6 +113,56 @@ export interface Created {
   notice?: string;
   /** Allowed hits of the personal-data gate (a public IP address, a postcode, a named relative): categories only, never the value. */
   warnings?: string[];
+  /** The ids of the rules this write replaced (tombstoned). */
+  superseded?: string[];
+}
+
+/** The most rules one write replaces (the local engine's `learn.MAX_SUPERSEDES`). */
+export const MAX_SUPERSEDES = 5;
+const SUPERSEDE_REF = /^(?:([^/]{1,64})\/)?(R[1-9]\d{0,8})$/;
+
+/** The rules a write replaces, all checked before anything is written (the local engine's `learn.plan_supersede`): rules of
+ *  THIS wiki only (`R<n>` or `<wiki>/R<n>`), at most MAX_SUPERSEDES, each live and about the same subject as the new text
+ *  (a share of its words), none baseline (stage 0: the operator's own CLI replaces those), none churned (needs enforcement,
+ *  not a successor that sheds the mark). An agent device also takes what `agentMayDelete` allows and counts against its hourly
+ *  delete cap; any other device replaces only what it wrote, unless it holds the delete scope. */
+function planSupersede(repo: Repo, d: Device, wiki: string, text: string, refs: readonly string[]): Stored[] {
+  const names = [...new Set(refs.map((r) => String(r).trim()).filter(Boolean))];
+  if (!names.length) return [];
+  if (names.length > MAX_SUPERSEDES) fail("invalid", `a write supersedes at most ${MAX_SUPERSEDES} rules`);
+  const olds: Stored[] = [];
+  for (const name of names) {
+    const m = SUPERSEDE_REF.exec(name);
+    if (!m) fail("invalid", `supersedes names rules as R<n>, got ${JSON.stringify(name.slice(0, 40))}`);
+    if (m[1] !== undefined && m[1] !== wiki) fail("invalid", `a rule supersedes only rules of its own wiki (${wiki}), not ${JSON.stringify(name.slice(0, 80))}`);
+    const old = repo.find(wiki, m[2]!);
+    if (!old || old.deleted || old.kind !== "R" || old.id !== m[2]) fail("not_found", `no rule ${m[2]} in ${wiki} to supersede`);
+    if (hasBaseline(old.tags)) fail("forbidden", `${old.id} is baseline (stage 0): only the operator's local CLI supersedes it (\`shapa save --type rule --supersedes ${old.id}\`)`);
+    if (old.tags.includes("churn")) fail("invalid", `${old.id} needs enforcement, not rewording: it is not superseded to shed that`);
+    if (isAgent(d)) agentMayDelete(d, wiki, old);
+    else if (!d.scopes.includes("delete") && old.device !== d.name) fail("forbidden", `${old.id} was not written by this device: you replace only your own rules (the operator replaces any)`);
+    if (!sameSubject(text, String(old.data["summary"] ?? ""), String(old.data["body"] ?? ""))) {
+      fail("invalid", `${old.id} is not about the same subject as this rule: a write supersedes only what it conflicts with`);
+    }
+    if (!olds.some((o) => o.id === old.id)) olds.push(old); // `R1` and `wiki/R1` name one rule
+  }
+  if (isAgent(d)) agentDeleteBudget(repo, d, olds.length);
+  return olds;
+}
+
+/** What a superseded rule leaves in the new one: `- supersedes R3 (2026-10-01): old text`, one line each (the local engine's `supersede_lines`). */
+const supersedeLines = (olds: readonly Stored[]): string =>
+  olds.map((o) => `- supersedes ${o.id} (${String(o.updated || o.created).slice(0, 10)}): ${oneLine(String(o.data["summary"] ?? ""), 160)}`).join("\n");
+
+/** Tombstone the replaced rules, the new one standing as their survivor (the tombstone keeps what they held: restorable). */
+function retire(repo: Repo, d: Device, wiki: string, olds: readonly Stored[], survivor: Stored): string[] {
+  const gone: string[] = [];
+  for (const old of olds) {
+    if (old.id === survivor.id) continue; // a rule is never retired in favour of itself
+    repo.save(wiki, tombstone(old, survivor), d.name, old);
+    gone.push(old.id);
+  }
+  return gone;
 }
 
 export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn): Created {
@@ -139,7 +190,9 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   baselineKeepsEngineTags(d, [], tags, kind);
   guardSerial(d, [], tags, false);
   const text = body.title ?? body.summary ?? "";
+  if (body.supersedes?.length && kind !== "R") fail("invalid", "supersedes applies to a rule only");
   if (kind === "R") checkAtomicRule(text, body.body); // one rule per object (a sync put is never refused for it)
+  const olds = kind === "R" && body.supersedes?.length ? planSupersede(repo, d, wiki, text, body.supersedes) : [];
   if (body.parent !== undefined && !isLedger(kind)) fail("invalid", "only a job or task takes a parent");
   if (body.parent !== undefined && kind === "F") fail("invalid", "a feature has no parent");
   const gated = gateStage({ stored: null, next: tags, privileged: false, kind, agent: isAgent(d) });
@@ -174,6 +227,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
     // so the session start can label an agent's stage-0 rule apart from the operator's.
     raw = { summary: text, body: body.body ?? "", alias: body.alias ?? null, ...(kind === "R" && isAgent(d) ? { source: AGENT_SOURCE_PREFIX + d.name } : {}) };
   }
+  if (olds.length) raw = { ...raw, body: [String(raw["body"] ?? "").trimEnd(), "Evidence:", supersedeLines(olds)].filter(Boolean).join("\n") };
   const built = wrap(() => buildData(kind, id, raw));
   guardPrinted(d, wiki, [body.path, body.alias, built.alias]);
   guardNodeAlias([body.alias, built.alias]);
@@ -191,7 +245,11 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
     // Identical text is stored once. The holder is found through the caller's view, and merged into only as far as
     // the caller could edit it directly.
     const same = repo.identicalRow(wiki, kind, String(built.data["summary"]), String(built.data["body"]));
-    if (same) return warn(saveIntoHolder(repo, d, wiki, same, tags));
+    if (same) {
+      const held = warn(saveIntoHolder(repo, d, wiki, same, tags));
+      const gone = retire(repo, d, wiki, olds, same);
+      return gone.length ? { ...held, superseded: gone } : held;
+    }
   }
   const owner = tags.find((t) => t in OWNER_TAGS);
   if (kind === "T" && owner && body.parent === undefined) {
@@ -232,7 +290,8 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   // A lesson is filed into a skill only from the operator's own writers: never from a baseline device.
   if ((kind === "M" || kind === "R" || kind === "I") && !isAgent(d)) lessonFromRow(repo.raw, wiki, saved, d.name);
   if (kind === "D" && projectOf(tags)) backlinkProject(repo, wiki, saved, d.name);
-  return warn({ record: toWire(saved), created: true, ...(notice ? { notice } : {}) });
+  const superseded = retire(repo, d, wiki, olds, saved);
+  return warn({ record: toWire(saved), created: true, ...(notice ? { notice } : {}), ...(superseded.length ? { superseded } : {}) });
 }
 
 // --- read -----------------------------------------------------------------------------------
@@ -481,15 +540,20 @@ function tombstoneWire(saved: Stored): RecordWire {
   return toWire({ ...saved, data });
 }
 
+/** An agent device's deletes in the last hour, with `adding` more, stay under the hourly cap (a supersede deletes as it writes). */
+function agentDeleteBudget(repo: Repo, d: Device, adding: number): void {
+  const since = new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const n = Number(repo.raw.sql.exec(`SELECT COUNT(*) AS n FROM records WHERE device = ? AND deleted = 1 AND updated >= ?`, d.name, since).one()["n"]);
+  if (n + adding > AGENT_DELETES_PER_HOUR) {
+    throw new ApiError("rate_limited", `this device has deleted ${n} records in the last hour (the limit is ${AGENT_DELETES_PER_HOUR}): wait, or ask the operator to delete the rest`);
+  }
+}
+
 /** The extra limits on an agent (baseline) device's delete: a cap per hour (the tombstones this device wrote in the last hour,
  *  read from the store), and a survivor that is not this device's own new record (a chain of deletes each naming the record
  *  the last one created would leave nothing that was there before). */
 function agentDeleteLimits(repo: Repo, d: Device, sv: Stored): void {
-  const since = new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
-  const n = Number(repo.raw.sql.exec(`SELECT COUNT(*) AS n FROM records WHERE device = ? AND deleted = 1 AND updated >= ?`, d.name, since).one()["n"]);
-  if (n >= AGENT_DELETES_PER_HOUR) {
-    throw new ApiError("rate_limited", `this device has deleted ${n} records in the last hour (the limit is ${AGENT_DELETES_PER_HOUR}): wait, or ask the operator to delete the rest`);
-  }
+  agentDeleteBudget(repo, d, 1);
   // A note carries no creation time, so its last edit stands for it.
   const born = Date.parse(sv.created || sv.updated);
   if (sv.device === d.name && Number.isFinite(born) && Date.now() - born < SURVIVOR_MIN_AGE_MS) {

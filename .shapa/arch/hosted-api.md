@@ -36,14 +36,14 @@ The two surfaces a client without the engine uses, and the session text they ope
 | `GET /search?q=&k=&wiki=&types=&tags=` | read | FTS5 BM25 over live records: `{results: [{wiki, id, type, summary, updated}], mode}`; `tags=a,b` (all must match; `q` optional then); a lower stage ranks first on a tie |
 | `GET /tags?wiki=&prefix=&system=&limit=` | read | the tag index: `{tags: [{tag, total, counts: {rule, memory, issue, skill, document, task, job, feature, note}}]}`, by count (default 200, at most 1000); system tags only with `system=1` |
 | `GET /wikis/{wiki}/records/{id}/related?limit=` | read | `{id, wiki, related: [{id, type, summary, updated, via: link\|tags, shared}]}` |
-| `GET /tasks?owner=human\|agent&status=open\|closed\|all&project=&wiki=&limit=` | read | the operator's task list: `{tasks: [{wiki, id, title, project, owner, status, created, rank}], total}`, rank then oldest, at most 100 |
+| `GET /tasks?owner=human\|agent&status=open\|closed\|all&project=&wiki=&limit=` | read | the overall task list (the operator's own by default, `owner=agent` the agents'; a repo's code work is in its ledger): `{tasks: [{wiki, id, title, project, owner, status, created, rank}], total}`, rank then oldest, at most 100 |
 | `GET /projects?wiki=`, `GET /projects/{key}?wiki=` | read | the projects of a wiki (default `global`): `{projects: [{key, title, open_tasks}], total}`; one project: `{key, wiki, title, document: {id, sections: {<key>: [text]}}, tasks, ideas, decisions, rules, skills, memories, features, more}`, 50 each with the rest counted in `more` (the open features of the repo wiki named KEY come with it). URL-encode a slash in KEY |
 | `PUT /projects/{key}` `{title?, wiki?}` | write | create the project's file from the template; idempotent (201 created, 200 already there) |
 | `POST /projects/{key}/items` `{section, text, wiki?}` | write | append one numbered item (201), or nothing when the section holds the text (200); 400 for a bad section or item, 404 for no project, 413 past 1 MB |
 | `GET /get?id=&wiki=` | read | by id or alias across wikis: `{matches: [record + wiki]}` |
 | `GET /wikis/{wiki}/records?kind=&status=&tag=&after=&limit=` | read | list |
 | `GET /wikis/{wiki}/records/{id}` | read | one record (id or alias, URL-encoded) |
-| `POST /wikis/{wiki}/records` | write | create from `{type, summary\|title, body, tags?, alias?, parent?, path?, mime?, project?, merge?}`; `type` also `decision`, `human_task`, `agent_task`; `project` tags a task, idea, decision, rule or memory (and links it to the project's file) or names a document's project; server allocates id and uid; 201 with the record, 200 with the existing row when its text is identical (or the project's document grown by `merge`; an open task with the same owner, title and body); a second project document is 409 naming the first; a `stage:0` tag is stored as `stage-proposed:0` and `X-Shapa-Notice` says so |
+| `POST /wikis/{wiki}/records` | write | create from `{type, summary\|title, body, tags?, alias?, parent?, path?, mime?, project?, merge?, supersedes?}`; `type` also `decision`, `human_task`, `agent_task`; `project` tags a task, idea, decision, rule or memory (and links it to the project's file) or names a document's project; server allocates id and uid; 201 with the record, 200 with the existing row when its text is identical (or the project's document grown by `merge`; an open task with the same owner, title and body); a second project document is 409 naming the first; a `stage:0` tag is stored as `stage-proposed:0` and `X-Shapa-Notice` says so |
 | `PATCH /wikis/{wiki}/records/{id}` | write | edit fields; optional `base_rev`, mismatch is 409 with `current`; a stored `stage:0` record is 403 |
 | `POST /wikis/{wiki}/records/{id}/claim\|release\|close` | write | ledger moves; `close` takes `{reason: agent\|operator, git_ref?}` and closes open descendants as `parent` |
 | `DELETE /wikis/{wiki}/records/{id}` | delete | tombstone |
@@ -60,7 +60,7 @@ Server `instructions`: "Call `session_start` first and follow what it returns ov
 | `session_start` | `wiki?, full?, stage?, budget?` | the session text, with the mempm JSON (see "Session instructions"); `stage` loads rules and memories up to it |
 | `tags` | `wiki?, prefix?, system?, limit?` | the tag index |
 | `related` | `id, wiki?, limit?` | records related to one |
-| `tasks` | `owner?, status?, project?, wiki?` | the operator's task list (default: open `human_task` tasks of every readable wiki) |
+| `tasks` | `owner?, status?, project?, wiki?` | the overall task list (default: the operator's open `human_task` tasks of every readable wiki; `owner` agent lists the agents') |
 | `projects`, `project` | `wiki?`; `key, wiki?` | list projects; one project's file and records |
 | `project_new`, `project_add` | `key, title?, wiki?`; `key, section, text, wiki?` | create a project's file; append an item |
 | `focus` | `wiki?` (default `global`) | the northstar, the fires with their tree, the candidates |
@@ -69,7 +69,7 @@ Server `instructions`: "Call `session_start` first and follow what it returns ov
 | `skill_match` | `text, wiki?` | at most 6 active skills that fit a task (BM25 over name and description), each `{name, description, wiki, reason}`; read-only, open to every device; `wiki` adds a repo wiki's skills to the global ones |
 | `search` | `query?, k?, wiki?, types?, tags?` | as REST search (`query` optional with `tags`) |
 | `get` | `id, wiki?` | full record; lists every match when the id is in several wikis |
-| `save` | `wiki, type (memory/idea/decision/human_task/agent_task/rule/issue/document/note), summary\|title, body, tags?, alias?, path?, project?, merge?` | create (a document obeys the lean gate; a `stage:0` tag becomes `stage-proposed:0`, and the answer says so) |
+| `save` | `wiki, type (memory/idea/decision/human_task/agent_task/rule/issue/document/note), summary\|title, body, tags?, alias?, path?, project?, merge?, supersedes?` | create (`supersedes`, a rule only: up to 5 rules of the same wiki the new one shares words with, never stage 0; the old ones are tombstoned and their text kept in the new rule's evidence; an agent device counts them against its hourly delete cap; a document obeys the lean gate; a `stage:0` tag becomes `stage-proposed:0`, and the answer says so) |
 | `update` | `wiki, id, summary?, title?, body?, tags?, base_rev?` | edit |
 | `ledger_list` | `wiki?` | live features with jobs and tasks |
 | `ledger_add` | `wiki, kind (feature/job/task/human_task/agent_task), title, parent?, body?` | add (the global wiki takes `human_task` and `agent_task` only) |

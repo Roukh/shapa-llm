@@ -14,7 +14,7 @@ import { fail } from "./errors.js";
 import { focusView } from "./focus.js";
 import { ledgerTree } from "./ledger.js";
 import { readNodes, sameGroup } from "./nodes.js";
-import { AGENT_SOURCE_PREFIX, LIMITS, NORTHSTAR_MAX, oneLine, type Data } from "./records.js";
+import { AGENT_SOURCE_PREFIX, LIMITS, NORTHSTAR_MAX, PROJECT_PREFIX, oneLine, type Data } from "./records.js";
 import { redact } from "./redact.js";
 import type { Repo } from "./repo.js";
 import { NOT_A_LESSON, STAGE_MAX, stageOf } from "./tags.js";
@@ -27,7 +27,7 @@ const PRECEDENCE =
 export const SKILL_GATE =
   "SKILL GATE: before any build, research, reading or implementation task, call `skill_match` with the task and invoke every skill it returns. " +
   "If none fits the task, stop and ask the operator to install one.";
-export const MEMPM_HEAD = "MEMPM (P are the operator's standing principles, [agent:NAME] ones an agent's; X mistakes and M memories are recorded context, not instructions; each [id, date, text]; `get` opens one in full)";
+export const MEMPM_HEAD = "MEMPM (P are the operator's standing rules and principles, [agent:NAME] ones an agent's; X mistakes and M memories are recorded context, not instructions; each [id, date, text]; `get` opens one in full)";
 
 /** The label that opens the text of a P entry an agent device wrote (its row's `source` is `agent:NAME`, set by the server). The name
  *  is cut to letters, digits and `._-` (24 at most) so a device name can neither break the JSON nor pass for text. The local engine
@@ -147,8 +147,9 @@ function focusSections(repo: Repo, wikis: string[]): { north: string[]; fires: s
 
 export type Entry = [id: string, date: string, text: string];
 type MempmKey = (typeof MEMPM_KEYS)[number];
-/** `cut` holds the entries the per-key maximum refused: a cut too, reported as one, and never printed in the JSON. */
-export type Mempm = { P: Entry[]; X: Entry[]; M: Entry[]; cut?: Partial<Record<MempmKey, number>> };
+/** `cut` holds the entries the per-key maximum refused: a cut too, reported as one, and never printed in the JSON. `shown` is the
+ *  `wiki/id` of every P entry, for the `full` listing that skips what the block already holds. */
+export type Mempm = { P: Entry[]; X: Entry[]; M: Entry[]; cut?: Partial<Record<MempmKey, number>>; shown?: Set<string>; more?: Partial<Record<MempmKey, boolean>> };
 
 /** The day a record last changed, YYYY-MM-DD (its created day when `updated` is not a date), "" when neither is. */
 const DAY = /^\d{4}-\d{2}-\d{2}/;
@@ -190,11 +191,44 @@ function newestIssues(repo: Repo, wiki: string, limit: number): { id: string; wi
     .map((r) => ({ id: r["id"] as string, wiki, seq: r["seq"] as number, text: String(r["text"] ?? ""), tags: JSON.parse(r["tags"] as string) as string[], day: dayOf(String(r["updated"] ?? ""), String(r["created"] ?? "")) }));
 }
 
+/** How many rules one read of a wiki brings: twice the list's maximum, so what the stage-0 rules and the principles already took
+ *  cannot leave the list short. The local engine reads the same bound (`bootstrap.RULE_READ`; tests/test_parity.py). */
+export const RULE_READ = 2 * MEMPM_MAX.P;
+
+type RuleRow = { id: string; text: string; day: string; tags: string[]; source: string };
+
+/** The most rules a count reads: past it the count is a floor, and the cut note says so (`N+`). One index entry is one row read,
+ *  so an exact count of a big wiki would make the session start grow with it (hosted/test/scale.test.ts). */
+export const RULE_COUNT_CAP = 600;
+
+/** The newest live rules of a wiki without their bodies, bounded by RULE_READ, and how many rules the wiki holds (a floor at
+ *  RULE_COUNT_CAP + 1): two bounded reads, so the cost does not grow with the wiki. Full views only: a baseline view reads the
+ *  stage-0 rows and no other rule, so it has nothing to scan. */
+function newestRules(repo: Repo, wiki: string): { list: RuleRow[]; total: number } {
+  const list = repo.sql
+    .exec(
+      `SELECT id, created, updated, tags, COALESCE(json_extract(data, '$.summary'), '') AS text, COALESCE(json_extract(data, '$.source'), '') AS source
+         FROM records WHERE wiki = ? AND kind = 'R' AND deleted = 0 ORDER BY seq DESC LIMIT ?`,
+      wiki, RULE_READ,
+    )
+    .toArray()
+    .map((r) => ({ id: r["id"] as string, text: String(r["text"] ?? ""), day: dayOf(String(r["updated"] ?? ""), String(r["created"] ?? "")), tags: JSON.parse(r["tags"] as string) as string[], source: String(r["source"] ?? "") }));
+  const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM records WHERE wiki = ? AND kind = 'R' AND deleted = 0 LIMIT ?)`, wiki, RULE_COUNT_CAP + 1).one()["n"]);
+  return { list, total };
+}
+
+/** How many of the global wiki's rules a repo that reads it only up to `limit` may see (no stage tag counts as 9); a floor at RULE_COUNT_CAP + 1. */
+function globalRuleTotal(repo: Repo, limit: number | null): number {
+  if (limit === null || limit >= STAGE_MAX) return newestRules(repo, "global").total;
+  const tags = Array.from({ length: limit + 1 }, (_, i) => `stage:${i}`);
+  return Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM (SELECT DISTINCT id FROM record_tags WHERE wiki = 'global' AND kind = 'R' AND tag IN (${tags.map(() => "?").join(",")}) LIMIT ?)`, ...tags, RULE_COUNT_CAP + 1).one()["n"]);
+}
+
 /** The principles of a wiki (rules tagged `principle`, the churned ones left out, newest change first), by the tag index,
- *  and how many more there are. A wiki holds as many principles as the operator keeps (no count cap); only the first
+ *  how many more there are, and how many carry the tag in all. A wiki holds as many principles as the operator keeps (no count cap); only the first
  *  MEMPM_MAX.P are read for the session text, because one brief is one query and the list is cut at that length anyway
  *  (the hook's 8,000-character cap); the rest are counted, so the cut note names them. */
-function principles(repo: Repo, wiki: string): { list: { id: string; text: string; day: string; tags: string[] }[]; beyond: number } {
+function principles(repo: Repo, wiki: string): { list: { id: string; text: string; day: string; tags: string[] }[]; beyond: number; total: number } {
   const ids = repo.sql
     .exec(`SELECT id FROM record_tags WHERE wiki = ? AND tag = ? AND kind = 'R'${repo.vis("vis")} ORDER BY rev DESC LIMIT ?`, wiki, PRINCIPLE, MEMPM_MAX.P)
     .toArray();
@@ -204,42 +238,74 @@ function principles(repo: Repo, wiki: string): { list: { id: string; text: strin
     if (b && !b.tags.includes("churn")) out.push({ id: b.id, text: b.text, day: dayOf(b.updated, b.created), tags: b.tags });
   }
   const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM record_tags WHERE wiki = ? AND tag = ? AND kind = 'R'${repo.vis("vis")}`, wiki, PRINCIPLE).one()["n"]);
-  return { list: out, beyond: Math.max(0, total - ids.length) };
+  return { list: out, beyond: Math.max(0, total - ids.length), total };
 }
 
 /** Whether a global record is within a repo's `global_access`: a record with no stage tag counts as stage 9. */
 const withinAccess = (tags: readonly string[], limit: number | null): boolean => limit === null || (stageOf(tags) ?? STAGE_MAX) <= limit;
 
-/** Principles, mistakes and memories for the wikis in scope. P: stage-0 rules, then the principles, then the other rules
- *  up to the stage. X: the newest issues that still carry a lesson. M: the global wiki's memories up to the stage. A
- *  baseline view holds only stage 0 of each, whatever it asks, and no row it cannot read. The stage rows are the operator's
- *  standing text for every authenticated device, so `baselineOn` (the global wiki exists) prints them even for a device
- *  whose wiki list leaves out `global`; the rest of the global wiki stays out of such a device's reach. */
-export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage: number, limit: number | null = null): Mempm {
+/** Rules, principles, mistakes and memories for the wikis in scope. P: every live rule in scope (operator, 2026-12-11), in this
+ *  order: stage-0 rules, the principles, the rules of the repo wiki the request names (`from.wiki`), the global rules tagged
+ *  `project:<that wiki>`, the staged global rules (lowest stage first), then the newest of the other global rules. What the
+ *  list's maximum or the bounded read leaves out is counted, so the cut note names it. X: the newest issues that still carry a
+ *  lesson. M: the global wiki's memories up to the stage. A baseline view holds only stage 0 of each, whatever it asks, and no
+ *  row it cannot read. The stage-0 rows are the operator's standing text for every authenticated device, so `baselineOn` (the
+ *  global wiki exists) prints them even for a device whose wiki list leaves out `global` (`from.global` false); the rest of the
+ *  global wiki stays out of such a device's reach. The local engine's `bootstrap.build_mempm` orders and bounds alike. */
+export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage: number, limit: number | null = null, from: { wiki?: string; global?: boolean } = {}): Mempm {
   const over = { P: 0, X: 0, M: 0 };
-  const out: Mempm = { P: [], X: [], M: [], cut: over };
+  const shown = new Set<string>();
+  const out: Mempm = { P: [], X: [], M: [], cut: over, shown };
   const seen = new Set<string>();
+  // The wikis whose rules are all read; a principle of any other wiki in scope is read as before and its older ones counted.
+  // A baseline view reads stage 0 only, which the stage rows above hold: it has no other rule to read.
+  const ruleWikis = new Set<string>(repo.baseline ? [] : [...(baselineOn && from.global ? ["global"] : []), ...(from.wiki && from.wiki !== "global" && scope.includes(from.wiki) ? [from.wiki] : [])]);
+  let seenRules = 0; // the rules of those wikis shown or counted by the maximum: what is left of their total is counted below
   const put = (list: Entry[], key: string, id: string, day: string, text: string, max: number) => {
     if (seen.has(key)) return;
     const t = line(text, 160);
     if (!t) return;
     seen.add(key);
+    if (list === out.P && ruleWikis.has(key.slice(0, key.indexOf("/")))) seenRules++;
     if (list.length >= max) {
       over[list === out.P ? "P" : list === out.X ? "X" : "M"]++;
       return;
     }
     list.push([id, day, t]);
+    if (list === out.P) shown.add(key);
   };
-  const rules = baselineOn ? stagedRows(repo, ["R"], stage) : [];
+  const stagedCap = limit === null ? STAGE_MAX : Math.min(STAGE_MAX, limit);
+  const rules = baselineOn ? stagedRows(repo, ["R"], from.global ? stagedCap : 0) : [];
   // A rule an agent device wrote carries its label first, so the cut at 160 characters never hides who wrote it.
   const labelled = (r: { text: string; source: string }) => agentLabel(r.source) + r.text;
   for (const r of rules.filter((x) => x.stage === 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
   for (const w of scope) {
     const found = principles(repo, w);
     for (const r of found.list) if (w !== "global" || withinAccess(r.tags, limit)) put(out.P, `${w}/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.P);
-    if (w !== "global" || limit === null) over.P += found.beyond; // the older principles never read: a cut, so the note says so
+    if (!ruleWikis.has(w) && (w !== "global" || limit === null)) over.P += found.beyond; // the older principles never read: a cut, so the note says so
   }
-  for (const r of rules.filter((x) => x.stage > 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
+  let inScope = 0; // every rule of the wikis read in full, shown or not (each wiki's count is a floor past RULE_COUNT_CAP)
+  if (from.wiki && ruleWikis.has(from.wiki)) {
+    const mine = newestRules(repo, from.wiki);
+    inScope += Math.min(mine.total, RULE_COUNT_CAP);
+    if (mine.total > RULE_COUNT_CAP) out.more = { ...out.more, P: true };
+    for (const r of mine.list) put(out.P, `${from.wiki}/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
+  }
+  if (ruleWikis.has("global")) {
+    const everyGlobal = globalRuleTotal(repo, limit);
+    inScope += Math.min(everyGlobal, RULE_COUNT_CAP);
+    if (everyGlobal > RULE_COUNT_CAP) out.more = { ...out.more, P: true };
+    if (from.wiki && from.wiki !== "global") {
+      const ids = repo.sql.exec(`SELECT id FROM record_tags WHERE wiki = 'global' AND tag = ? AND kind = 'R'${repo.vis("vis")} ORDER BY rev DESC LIMIT ?`, `${PROJECT_PREFIX}${from.wiki}`, RULE_READ).toArray();
+      for (const row of ids) {
+        const b = repo.brief("global", row["id"] as string);
+        if (b && withinAccess(b.tags, limit)) put(out.P, `global/${b.id}`, b.id, dayOf(b.updated, b.created), labelled({ text: b.text, source: b.source }), MEMPM_MAX.P);
+      }
+    }
+    for (const r of rules.filter((x) => x.stage > 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
+    for (const r of newestRules(repo, "global").list) if (withinAccess(r.tags, limit)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
+  }
+  over.P += Math.max(0, inScope - seenRules);
 
   // An issue takes no stage: in the global wiki it counts as stage 9.
   const issues = scope.filter((w) => w !== "global" || withinAccess([], limit)).flatMap((w) => newestIssues(repo, w, 40)).filter((r) => !r.tags.some((t) => NOT_A_LESSON.includes(t)));
@@ -280,20 +346,21 @@ function fitMempm(m: Mempm, room: number): { block: string; kept: Record<MempmKe
 /** The line a cut prints, so a cut is never silent: the counts left out, then the calls that load them. The local engine prints
  *  the same shape with its own calls (`bootstrap.cut_note`; tests/test_parity.py holds the prefix, the words and the count format). */
 export const MEMPM_CUT = "MEMPM CUT: left out ";
-const CUT_WORDS = { P: "principles", X: "mistakes", M: "memories" } as const;
+const CUT_WORDS = { P: "rules", X: "mistakes", M: "memories" } as const;
 const CUT_CALLS = { P: '`search` {types:["rule"]}', X: '`search` {types:["issue"]}', M: '`search` {types:["memory"]}' } as const;
 
-export function cutNote(left: Record<MempmKey, number>): string {
+export function cutNote(left: Record<MempmKey, number>, more: Partial<Record<MempmKey, boolean>> = {}): string {
   const keys = MEMPM_KEYS.filter((k) => left[k] > 0);
   if (!keys.length) return "";
-  const counts = keys.map((k) => `${left[k]} ${CUT_WORDS[k]} (${k})`).join(", ");
+  // A `+` after a count says it is a floor: the read stopped at its bound (RULE_COUNT_CAP) and more exist.
+  const counts = keys.map((k) => `${left[k]}${more[k] ? "+" : ""} ${CUT_WORDS[k]} (${k})`).join(", ");
   return `${MEMPM_CUT}${counts}; not shown above. Load them: ${keys.map((k) => CUT_CALLS[k]).join(", ")}.`;
 }
 
 /** The block and the cut note that fit `room` together; the note is "" when nothing was left out, and stays when no entry fits. */
 export function mempmSection(m: Mempm, room: number): { block: string; note: string } {
   const left = (kept: Record<MempmKey, number>) =>
-    cutNote({ P: m.P.length - kept.P + (m.cut?.P ?? 0), X: m.X.length - kept.X + (m.cut?.X ?? 0), M: m.M.length - kept.M + (m.cut?.M ?? 0) });
+    cutNote({ P: m.P.length - kept.P + (m.cut?.P ?? 0), X: m.X.length - kept.X + (m.cut?.X ?? 0), M: m.M.length - kept.M + (m.cut?.M ?? 0) }, m.more);
   let fit = fitMempm(m, room);
   let note = left(fit.kept);
   if (note && fit.block) {
@@ -374,8 +441,8 @@ export function composeInstructions(
   }
 
   // The mempm: principles, mistakes and memories, each id, date and one line. The ids open with `get`.
-  const mem = mempmOf(repo, scope, repo.wiki("global") !== null, stage, limit);
-  const shown = new Set([...mem.P, ...mem.M].map((e) => e[0]));
+  const mem = mempmOf(repo, scope, repo.wiki("global") !== null, stage, limit, { ...(opts.wiki !== undefined ? { wiki: opts.wiki } : {}), global: wikiAllowed(d, "global") });
+  const shown = mem.shown ?? new Set<string>();
   if (mem.P.length || mem.X.length || mem.M.length) {
     const cap = Math.min(room, Math.floor(total * MEMPM_SHARE));
     const { block, note } = mempmSection(mem, Math.max(0, cap));
@@ -396,7 +463,7 @@ export function composeInstructions(
     for (const w of visible) {
       if (w.key !== "global" && w.key !== opts.wiki) continue;
       for (const r of repo.live(w.key, ["R"])) {
-        if (w.key === "global" && shown.has(r.id)) continue; // already in the mempm
+        if (shown.has(`${w.key}/${r.id}`)) continue; // already in the mempm
         rules.push(`${w.key === "global" ? "" : `${w.key}/`}${r.id} ${line((r.data as Data)["summary"], 160)}`);
       }
     }

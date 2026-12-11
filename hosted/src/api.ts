@@ -194,7 +194,7 @@ export function registerV1(app: App): void {
   app.openapi(
     createRoute({
       method: "get", path: "/v1/tasks", tags: tag, security,
-      summary: "The operator's task list: open tasks of an owner (default human) in every wiki this device may read, rank first, then oldest",
+      summary: "The overall task list: open tasks of an owner (default human: the operator's own; agent: the ones an agent may take) in every wiki this device may read, rank first, then oldest. A repo's code work is in its ledger",
       request: {
         query: z.object({
           owner: z.enum(["human", "agent"]).default("human"),

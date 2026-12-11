@@ -29,9 +29,22 @@ feature cleans the database.
   .shapa-code.db         derived code map of the checkout: `shapa map` (gitignored, rebuilt)
 ```
 
-A repo wiki holds the work ledger and its own memories, rules and issues. The
-global wiki holds memories, rules and issues only - no work ledger. Placement
-of a new row: [[placement]].
+A repo wiki holds the work ledger of that repo's code and its own memories,
+rules and issues. The global wiki holds memories, rules and issues and the
+operator's overall tasks (below); it has no features or jobs. Placement of a
+new row: [[placement]].
+
+Where work goes (operator, 2026-12-11):
+
+- Overall work - errands, cross-project duties, requests, standing chores - is
+  a global task: `human_task` (the operator does it) or `agent_task` (an agent
+  may take it), standing alone in the global wiki.
+- Code work on a repo is a feature, job or task of THAT repo's ledger. A global
+  task that is really one repo's code work names that ledger item in its body
+  and is linked `about` it; it closes when the item is done.
+- A project is a sub-component (getreely, GHOBZ), bound to its repo. It has one
+  document in the global wiki, the tasks and rules tagged `project:KEY`, and no
+  wiki of its own; its code work is in the repo's ledger.
 
 ## The work ledger (repo wikis)
 
@@ -40,6 +53,10 @@ of a new row: [[placement]].
 | `F` feature | jobs | branch `F<n>-slug` and a PR | the PR's merge |
 | `J` job | tasks | one commit whose subject starts `J<n>:` | that commit |
 | `T` task | - | none | `shapa ledger close T<n>` |
+
+A `T` is one kind with one rule: no git artifact, closed by `shapa ledger close`.
+In a repo ledger it is a step under a job. In the global wiki it is the
+operator's overall task (`human_task` or `agent_task`), standing alone.
 
 - A feature is a new capability: something the project could not do before
   (a new command, integration, file format or workflow), built over several
@@ -100,10 +117,13 @@ of a new row: [[placement]].
 
 ## The global wiki as the one brain
 
-- Tasks: `shapa save --type human_task|agent_task` (or `shapa ledger add`)
-  files a `T` item tagged with its owner, standing alone, with no feature.
-  `shapa tasks` lists the operator's open `human_task` items (`--all` for
-  every wiki); open text identical to a stored task is stored once.
+- Tasks: `shapa save --type human_task|agent_task` (or `shapa ledger add
+  --scope global`) files the overall work as a `T` item tagged with its owner,
+  standing alone, with no feature. `shapa tasks` lists the operator's open
+  `human_task` items (`--owner agent` lists the agents', `--all` every wiki);
+  open text identical to a stored task is stored once. A repo wiki takes owned
+  tasks too (one of that repo's), but the session start dispatches the global
+  ones only.
 - Stages: the tag `stage:N` (one digit, one per record) on a rule, memory or
   skill version. `stage:0` is the baseline, served at every session start as
   one-line summaries within 6,000 characters. Only `shapa stage set|clear|list|pending` at
@@ -127,7 +147,7 @@ of a new row: [[placement]].
   `project:KEY` marks a record as part of project KEY and keeps an `about`
   link to that project's document.
 - Project files: `shapa project new KEY`, `show`, `list`, `add KEY SECTION
-  TEXT`. A project is one document built from `assets/project-template.md`;
+  TEXT`. A project (a sub-component bound to its repo) is one document built from `assets/project-template.md`;
   `add` appends one line under a section (`issues`, `questions`,
   `implementations`, `problem`, `solution`, `diff`, `advantages`, `villains`,
   `loop_market`, `loop_product`).

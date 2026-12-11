@@ -45,7 +45,13 @@ describe("the mempm block", () => {
     }
     expect(mempmSection(m, 5).block).toBe("");
     expect(mempmSection(m, 5).note).toBe(cutNote({ P: 60, X: 25, M: 47 }));
-    expect(cutNote({ P: 3, X: 0, M: 2 }).startsWith("MEMPM CUT: left out 3 principles (P), 2 memories (M); not shown above. Load them: ")).toBe(true);
+    expect(cutNote({ P: 3, X: 0, M: 2 }).startsWith("MEMPM CUT: left out 3 rules (P), 2 memories (M); not shown above. Load them: ")).toBe(true);
+  });
+
+  it("marks a count that is a floor with a plus, only where the read was bounded", () => {
+    expect(cutNote({ P: 470, X: 0, M: 2 }, { P: true })).toContain("left out 470+ rules (P), 2 memories (M);");
+    expect(cutNote({ P: 3, X: 1, M: 0 })).toContain("left out 3 rules (P), 1 mistakes (X);");
+    expect(cutNote({ P: 0, X: 0, M: 0 }, { P: true })).toBe("");
   });
 
   it("says what a cut left out: exact counts, one line, never when nothing was cut, and the maximum's refusals count", () => {
