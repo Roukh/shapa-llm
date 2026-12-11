@@ -69,7 +69,10 @@ describe("skill gate: who is held, and what is held", () => {
     for (const [name, args] of [["search", { query: "anything" }], ["wikis", {}], ["tasks", {}], ["ledger_list", {}], ["focus", { wiki: w }], ["session_start", {}]] as const) {
       expect((await tool(bot.token, name, { ...args })).isError, name).toBe(false);
     }
-    expect((await tool(bot.token, "correction", { wiki: w, text: "The operator told me to match skills first." })).isError).toBe(false);
+    // The one write the gate never holds is a correction, from an agent device that may file one (a full grant; a baseline device may not).
+    const grant = await oauthLogin({ name: "Corrector Bot" });
+    expect((await save(grant.access, w)).text).toBe(`forbidden: ${SKILL_GATE_REFUSAL}`);
+    expect((await tool(grant.access, "correction", { wiki: w, text: "The operator told me to match skills first." })).isError).toBe(false);
     expect((await match(bot.token)).isError).toBe(false);
   });
 });

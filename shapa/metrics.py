@@ -411,7 +411,7 @@ def _days(a: str | None, b: str | None) -> float | None:
 def _empty() -> dict:
     return {"sessions": 0, "prompts": 0, "frustration_sum": 0.0,
             "corrections": {"total": 0, "repeats": 0, "violations": 0, "learned": 0, "pending": 0,
-                            "dismissed": 0, "meta": 0},
+                            "dismissed": 0, "meta": 0, "relayed": 0},
             "learn": {"applied": 0, "serving": 0, "serving_nothing": 0},
             "skills": {"created": 0, "updated": 0, "activated": 0, "uses": {}, "uses_total": 0},
             "features": {"opened": 0, "closed": 0, "lead_days_sum": 0.0, "lead_n": 0, "jobs_sum": 0},
@@ -426,12 +426,12 @@ _FLAGS = ("repeat", "violation", "meta-learning", "learned", "dismissed", "soft"
 
 
 def _corrections_in(conn, ctx: dict, s: str, u: str) -> list[tuple]:
-    """``(id, session, flags)`` of every correction created in ``[s, u)``: one indexed pass over the
+    """``(id, session, flags, source)`` of every correction created in ``[s, u)``: one indexed pass over the
     correction tag (kept in *ctx* for the other windows of a report), then the flags of the ones in the window."""
     if "corr" not in ctx:
-        ctx["corr"] = conn.execute("SELECT m.id, m.created, m.session FROM tags c JOIN mri m ON m.id = c.id "
+        ctx["corr"] = conn.execute("SELECT m.id, m.created, m.session, m.source FROM tags c JOIN mri m ON m.id = c.id "
                                    "WHERE c.tag = 'correction' AND c.id >= 'I' AND c.id < 'J'").fetchall()
-    inside = {r[0]: r[2] for r in ctx["corr"] if s <= r[1] < u}
+    inside = {r[0]: (r[2], r[3]) for r in ctx["corr"] if s <= r[1] < u}
     flags: dict[str, set] = {}
     ids = list(inside)
     for i in range(0, len(ids), 500):
@@ -440,13 +440,13 @@ def _corrections_in(conn, ctx: dict, s: str, u: str) -> list[tuple]:
         for rid, tag in conn.execute(f"SELECT id, tag FROM tags WHERE id IN ({marks}) AND tag IN "
                                      f"({','.join('?' * len(_FLAGS))})", [*part, *_FLAGS]):
             flags.setdefault(rid, set()).add(tag)
-    return [(rid, inside[rid], flags.get(rid, set())) for rid in ids]
+    return [(rid, inside[rid][0], flags.get(rid, set()), inside[rid][1]) for rid in ids]
 
 
 def compute(root, since: datetime, until: datetime, ctx: dict | None = None) -> dict:
     """The raw (additive) measures of one wiki over ``[since, until)``. Everything read from the rows goes
     through the tag index and primary keys, so it costs what the window holds, not what the wiki holds.
-    A soft candidate is not a correction until it is learned."""
+    A soft candidate is not a correction until it is learned, and one an agent device relayed is counted apart."""
     from shapa import learn, skills
 
     root = Path(root)
@@ -476,9 +476,13 @@ def compute(root, since: datetime, until: datetime, ctx: dict | None = None) -> 
         c["sessions"] = len(sessions)
         return c
     try:
-        for rid, session, fl in _corrections_in(conn, ctx, s, u):
+        for rid, session, fl, source in _corrections_in(conn, ctx, s, u):
             learned = "learned" in fl
             if "soft" in fl and not learned:
+                continue
+            if learn.agent_relayed(source) is not None:
+                # An agent's claim about what the operator said: counted apart, never as the operator's own correction.
+                c["corrections"]["relayed"] += 1
                 continue
             if session:
                 sessions.add(session)

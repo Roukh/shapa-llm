@@ -517,3 +517,15 @@ def test_every_mcp_tool_is_a_profile_tool_and_every_store_operation_names_one():
     reads = {"session_start", "focus", "skills", "skill", "scope_load", "workflows", "workflow", "skill_match", "serial",
              "search", "get", "ledger_list", "tags", "related", "tasks", "projects", "project", "wikis", "list", "record"}
     assert set(profiles.TOOLS) - set(profiles.WRITE_TOOLS) == reads
+
+
+def test_an_agent_relayed_correction_is_told_apart_the_same_way_on_both_sides():
+    """The Worker writes source `correction:agent:NAME` (the name cut to 24 safe characters) and a body line that says an agent relayed it;
+    `learn pending` and the metrics read the source."""
+    from shapa import learn
+
+    assert _consts()["CORRECTION_AGENT_PREFIX"] == learn.AGENT_RELAYED_PREFIX == "correction:agent:"
+    assert _consts()["CORRECTION_RELAYED_LINE"] == "Relayed by an agent, not typed by the operator: check it before acting on it."
+    assert learn.agent_relayed("correction:agent:Gr ok<Bot>:x") == "GrokBotx"
+    assert learn.agent_relayed("correction") is None and learn.agent_relayed("correction:manual") is None
+    assert learn.agent_relayed("correction:agent:") == "device"
