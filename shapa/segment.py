@@ -86,8 +86,13 @@ def _ids_for(conn: sqlite3.Connection, service: str, folder: str, types: list[st
         if folder:
             clause, args = _folder_filter(folder)
             put(conn.execute(f"SELECT id FROM tags WHERE {clause}", args), f"folder:{folder}")
+    own = db.SERVICE_PREFIX + service if service else ""
     for t in types:
-        put(conn.execute("SELECT id FROM tags WHERE tag = ?", (db.TYPE_PREFIX + t,)), f"type:{t}")
+        # a type only widens the segment: a record that names another service belongs to that service alone
+        put(conn.execute("SELECT id FROM tags WHERE tag = ? AND NOT EXISTS (SELECT 1 FROM tags s WHERE s.id = tags.id "
+                         "AND s.tag >= ? AND s.tag < ? AND s.tag != ?)",
+                         (db.TYPE_PREFIX + t, db.SERVICE_PREFIX, db.SERVICE_PREFIX[:-1] + ";", own)),
+            f"type:{t}")
     return found
 
 

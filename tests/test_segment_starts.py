@@ -267,3 +267,15 @@ def test_a_main_set_too_big_for_the_entries_is_counted_and_cut_by_whole_records(
     text = "\n".join(outs)
     assert all(len(o) <= CAP for o in outs) and "MAIN SET CUT:" in text and "--unscoped" in text
     assert len(hierarchy.record_types()) >= 12
+
+
+def test_a_record_of_another_service_never_reaches_a_subagent_through_its_type(world):
+    r = world.conn(world.wiki)
+    leak = db.add_row(r, "R", "WORKER-TYPED-RULE keep the queue small", "", tags=["service:worker", "folder:worker", "type:code"], privileged=True)[0]
+    own = db.add_row(r, "R", "API-TYPED-RULE keep the schema small", "", tags=["service:api", "type:code"], privileged=True)[0]
+    r.close()
+    roots = config.wiki_roots(world.repo)
+    in_api = {x.id for x in segment.collect(roots, service="api", folder="api", types=["code"])}
+    assert own in in_api and world.ids["code"] in in_api and leak not in in_api
+    typed_only = {x.id for x in segment.collect(roots, types=["code"])}          # no service: a type brings only unserviced records
+    assert leak not in typed_only and own not in typed_only and world.ids["code"] in typed_only
