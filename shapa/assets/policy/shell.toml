@@ -1,0 +1,271 @@
+# Shell rules. The analyzer (shapa/guard/shell.py) reads the tables below and emits facts; the rules at the end
+# turn facts into verdicts. Format: shapa/guard/packs.py. A command that is not named here is not modelled:
+# it is allowed, and only what the redirects and the writer tables below can see of it is checked.
+
+[pack]
+name = "shell"
+version = 1
+
+# --- tables the analyzer reads -------------------------------------------------------------------------------
+
+[tables.shells]
+names = ["bash", "sh", "zsh", "dash", "ash", "ksh"]
+
+# Reserved words that open a command position: the command is the word after them.
+[tables.keywords]
+names = ["{", "}", "!", "if", "then", "elif", "else", "do", "while", "until", "done", "fi", "esac"]
+
+[tables.multicall]
+names = ["busybox", "toybox"]
+
+# GNU tools installed with a `g` prefix and wrappers that only decorate another tool: the checks of the real name apply.
+[tables.aliases]
+gtar = "tar"
+bsdcpio = "cpio"
+colordiff = "diff"
+gdiff = "diff"
+gcp = "cp"
+gsort = "sort"
+gsed = "sed"
+gzcat = "zcat"
+gmv = "mv"
+grm = "rm"
+gln = "ln"
+gtee = "tee"
+gdd = "dd"
+
+# Interpreters with a flag that takes the program text on the command line. An enumeration, not a closed set:
+# a flag heuristic that matched any `-c` or `-e` would misfire on `jq -c`, `pip install -e` and `kubectl exec -c`.
+[tables.inline_flags]
+python = ["-c"]
+python2 = ["-c"]
+python3 = ["-c"]
+node = ["-e", "--eval", "-p", "--print"]
+nodejs = ["-e", "--eval", "-p", "--print"]
+ruby = ["-e"]
+irb = ["-e"]
+pry = ["-e"]
+php = ["-r"]
+bun = ["-e", "--eval"]
+ts-node = ["-e", "--eval"]
+tsx = ["-e", "--eval"]
+ipython = ["-c"]
+ipython3 = ["-c"]
+jupyter = ["-c"]
+Rscript = ["-e"]
+R = ["-e"]
+julia = ["-e", "--eval"]
+lua = ["-e"]
+"lua5.1" = ["-e"]
+"lua5.3" = ["-e"]
+"lua5.4" = ["-e"]
+luajit = ["-e"]
+groovy = ["-e"]
+elixir = ["-e"]
+iex = ["-e"]
+erl = ["-eval"]
+escript = ["-e"]
+ghci = ["-e"]
+guile = ["-c"]
+tclsh = ["-c"]
+osascript = ["-e"]
+pwsh = ["-c", "-C", "-command", "-Command", "--command", "--Command"]
+powershell = ["-c", "-C", "-command", "-Command", "--command", "--Command"]
+
+# Interpreters beyond the table above that the analyzer still knows by name: perl (bundled flags such as -pe)
+# and deno (the `eval` subcommand) are read by code.
+[tables.interpreters]
+names = ["perl", "deno"]
+
+# Package runners launch another program after an optional subcommand: [] = directly (`npx`), else one of the words.
+[tables.package_runners]
+uv = ["run"]
+uvx = []
+npx = []
+bunx = []
+bun = ["x"]
+npm = ["exec", "x"]
+pnpm = ["dlx", "exec"]
+yarn = ["dlx", "exec"]
+poetry = ["run"]
+pipx = ["run"]
+
+# Process wrappers run their argument as the real command: options that take a separate value, and the
+# positional words before the command.
+[tables.process_wrappers.timeout]
+value_options = ["-s", "--signal", "-k", "--kill-after"]
+positionals = 1
+[tables.process_wrappers.nice]
+value_options = ["-n", "--adjustment"]
+positionals = 0
+[tables.process_wrappers.ionice]
+value_options = ["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"]
+positionals = 0
+[tables.process_wrappers.stdbuf]
+value_options = ["-i", "-o", "-e", "--input", "--output", "--error"]
+positionals = 0
+[tables.process_wrappers.setsid]
+value_options = []
+positionals = 0
+[tables.process_wrappers.nohup]
+value_options = []
+positionals = 0
+[tables.process_wrappers.exec]
+value_options = ["-a"]
+positionals = 0
+[tables.process_wrappers.unbuffer]
+value_options = []
+positionals = 0
+[tables.process_wrappers.time]
+value_options = ["-f", "--format", "-o", "--output"]
+positionals = 0
+[tables.process_wrappers.chrt]
+value_options = []
+positionals = 1
+[tables.process_wrappers.taskset]
+value_options = []
+positionals = 1
+[tables.process_wrappers.flock]
+value_options = ["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"]
+positionals = 1
+[tables.process_wrappers.strace]
+value_options = ["-o", "-e", "-p", "-s", "-u", "-E", "-I", "-a", "-b", "-O", "-P", "-S", "-X"]
+positionals = 0
+[tables.process_wrappers.ltrace]
+value_options = ["-o", "-e", "-p", "-s", "-u", "-a", "-n"]
+positionals = 0
+[tables.process_wrappers.sudo]
+value_options = ["-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"]
+positionals = 0
+[tables.process_wrappers.doas]
+value_options = ["-u", "-C"]
+positionals = 0
+
+# Commands whose heredoc or here-string is plain input: its lines are data, not commands. Any other command's
+# heredoc body is read as a script (an unknown consumer might run it). An unquoted body still has its $( ) and
+# backtick spans checked.
+[tables.heredoc_data]
+names = ["cat", "tee", "grep", "egrep", "fgrep", "rg", "sort", "uniq", "wc", "head", "tail", "tr", "cut", "less", "more", "diff", "jq", "sed", "awk", "gawk", "mawk", "nawk", "base64", "xxd", "patch", "apply_patch", "git", "gh", "curl", "read", "mapfile", "readarray", "cmp", "comm", "column", "fmt", "fold", "nl", "paste", "rev", "tac", "od", "hexdump", "strings", "md5sum", "sha1sum", "sha256sum", "sha512sum", "cksum", "iconv", "sponge", "split", "csplit"]
+
+# Programs that write the files an option names (or an operand, or a default). `short`: option letters, `long`:
+# option names (any unique prefix of three letters), `value_letters`: short letters that take a value (so a
+# cluster is read up to the first of them), `operand`: index of an operand that is written ("last" = the last one,
+# needs `min_operands`), `default`: where it writes when it is given no target. `flag_targets`: option letters
+# whose presence alone writes into the working directory (curl -O).
+[tables.writers.sort]
+short = "o"
+long = ["output"]
+value_letters = "okStT"
+[tables.writers.shuf]
+short = "o"
+long = ["output"]
+value_letters = "ino"
+[tables.writers.iconv]
+short = "o"
+long = ["output"]
+value_letters = "fto"
+[tables.writers.curl]
+short = "oDc"
+long = ["output", "dump-header", "cookie-jar", "trace", "trace-ascii", "stderr", "output-dir"]
+value_letters = "AbcCdDeEFHKmoPQrtTuUwxXyYz"
+flag_targets = "O"
+flag_long = ["remote-name"]
+[tables.writers.wget]
+short = "OPoa"
+long = ["output-document", "directory-prefix", "output-file", "append-output", "save-cookies"]
+value_letters = "OPoaeiBTtUlwQIAXRDHV"
+[tables.writers.sponge]
+operand = "last"
+min_operands = 1
+[tables.writers.uniq]
+operand = 1
+value_letters = "fsw"
+[tables.writers.split]
+operand = "last"
+min_operands = 2
+value_letters = "abClnt"
+default = "."
+[tables.writers.csplit]
+short = "f"
+long = ["prefix"]
+value_letters = "fbn"
+default = "."
+[tables.writers.patch]
+short = "odr"
+long = ["output", "directory", "reject-file"]
+value_letters = "ioDdprBYzFVTx"
+operand = 0
+
+# --- rules -------------------------------------------------------------------------------------------------
+
+[[rule]]
+id = "shell.write-outside-roots"
+kind = ["shell"]
+fact = "shell.write"
+outside_roots = "path"
+decision = "deny"
+reason = "Write outside the allowed workspace: {path} ({via}). An agent writes only inside the directory its session was launched in ({root}); to work elsewhere, the operator launches a session there."
+
+[[rule]]
+id = "shell.delete-workspace-root"
+kind = ["shell"]
+fact = "shell.write"
+where = { root_delete = [true] }
+decision = "deny"
+reason = "Recursive deletion of a workspace or home root is blocked: {path}."
+
+[[rule]]
+id = "shell.dynamic-write-target"
+kind = ["shell"]
+fact = "shell.dynamic_write"
+decision = "deny"
+reason = "The write target of {via} cannot be determined ({why}: {raw}); name the path explicitly, because shell expansion cannot be checked."
+
+[[rule]]
+id = "shell.dynamic-command"
+kind = ["shell"]
+fact = "shell.dynamic_command"
+decision = "deny"
+reason = "The command name is built by shell expansion ({raw}), so what runs cannot be checked; write the command name out."
+
+[[rule]]
+id = "shell.inline-interpreter-code"
+kind = ["shell"]
+fact = "shell.inline_code"
+decision = "deny"
+reason = "Inline {interpreter} code ({flag}) cannot be checked for its write and read targets; write it to a file inside the allowed workspace and run that file instead."
+
+[[rule]]
+id = "shell.heredoc-into-interpreter"
+kind = ["shell"]
+fact = "shell.heredoc_interpreter"
+decision = "deny"
+reason = "A heredoc or here-string feeding {interpreter} cannot be checked statically; write the script to a file inside the allowed workspace and run that file instead."
+
+[[rule]]
+id = "shell.piped-script"
+kind = ["shell"]
+fact = "shell.piped_script"
+decision = "deny"
+reason = "A piped script feeding {interpreter} cannot be checked statically (its stdin content is not visible here); write it to a file inside the allowed workspace and run that file instead."
+
+[[rule]]
+id = "shell.writer-program"
+kind = ["shell"]
+fact = "shell.writer_program"
+decision = "deny"
+reason = "{tool}: {detail}"
+
+[[rule]]
+id = "shell.unreadable"
+kind = ["shell"]
+fact = "shell.parse_error"
+decision = "deny"
+reason = "The command cannot be read with certainty: {detail}."
+
+[[rule]]
+id = "shell.too-deep"
+kind = ["shell"]
+fact = "shell.too_deep"
+decision = "deny"
+reason = "The command is nested or branched too deeply to check ({detail}); split it into simpler commands."

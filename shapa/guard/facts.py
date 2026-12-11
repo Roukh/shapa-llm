@@ -17,6 +17,15 @@ from pathlib import Path
 KNOWN: dict[str, tuple[str, ...]] = {
     "file.write": ("path", "raw", "via"),
     "file.patch_unreadable": ("detail",),
+    "shell.write": ("path", "raw", "via", "create", "recursive", "root_delete"),
+    "shell.dynamic_write": ("raw", "via", "why"),
+    "shell.dynamic_command": ("raw",),
+    "shell.inline_code": ("interpreter", "flag"),
+    "shell.heredoc_interpreter": ("interpreter",),
+    "shell.piped_script": ("interpreter",),
+    "shell.writer_program": ("tool", "detail"),
+    "shell.parse_error": ("detail",),
+    "shell.too_deep": ("detail",),
 }
 
 
@@ -26,11 +35,12 @@ class DeadlineExceeded(BaseException):
 
 
 class Budget:
-    """A monotonic deadline that analyzers poll with :meth:`check`; the hook's alarm is the backstop for code
-    that never polls (a single slow regular expression)."""
+    """A monotonic deadline that analyzers poll with :meth:`check`, and the data tables they read; the hook's
+    alarm is the backstop for code that never polls (a single slow regular expression)."""
 
-    def __init__(self, seconds: float):
+    def __init__(self, seconds: float, tables: dict | None = None):
         self.end = time.monotonic() + seconds
+        self.tables = tables or {}  # the data tables of the loaded packs, for the analyzers
 
     def check(self) -> None:
         if time.monotonic() > self.end:

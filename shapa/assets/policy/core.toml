@@ -6,7 +6,7 @@ version = 1
 
 [[rule]]
 id = "core.write-outside-roots"
-kind = ["write"]
+kind = ["write", "shell"]
 fact = "file.write"
 outside_roots = "path"
 decision = "deny"
@@ -14,7 +14,7 @@ reason = "Write outside the allowed workspace: {path}. An agent writes only insi
 
 [[rule]]
 id = "core.patch-unreadable"
-kind = ["write"]
+kind = ["write", "shell"]
 fact = "file.patch_unreadable"
 decision = "deny"
 reason = "The patch cannot be checked: {detail}, so what it touches cannot be verified."

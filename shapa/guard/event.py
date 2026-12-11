@@ -114,10 +114,29 @@ def _command(data: dict) -> str:
     raise Malformed("shell call without a command")
 
 
+WORKDIR_KEYS = ("directory", "workdir", "working_directory", "workingDirectory", "cwd")
+
+
+def _workdir(data: dict, cwd: str) -> str:
+    """Where a shell call runs when the tool names a directory of its own (Gemini ``directory``, Codex and
+    OpenCode ``workdir``): relative names in the command then resolve there, not in the session cwd."""
+    for key in WORKDIR_KEYS:
+        value = data.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value:
+            raise Malformed(f"{key} is not a directory name")
+        value = os.path.expanduser(value)
+        return value if os.path.isabs(value) else str(Path(cwd) / value)
+    return cwd
+
+
 def default_roots(cwd: str) -> tuple[str, ...]:
-    """The directory the session was launched in: Claude Code pins ``CLAUDE_PROJECT_DIR`` to it, so a later
-    ``cd`` cannot move the boundary; harnesses that set nothing fall back to the session cwd."""
-    launched = os.environ.get("CLAUDE_PROJECT_DIR")
+    """The directory the session was launched in. Claude Code pins ``CLAUDE_PROJECT_DIR`` to it, so a later
+    ``cd`` cannot move the boundary; ``SHAPA_PROJECT_DIR`` is the same pin for a harness that sets nothing of
+    its own (the installer writes it into the hook command). Without either the boundary is the cwd of the
+    call, which a harness that keeps the shell's directory between calls lets a ``cd`` move."""
+    launched = os.environ.get("CLAUDE_PROJECT_DIR") or os.environ.get("SHAPA_PROJECT_DIR")
     base = Path(cwd)
     root = Path(os.path.expanduser(launched)) if launched else base
     root = root if root.is_absolute() else base / root
@@ -151,9 +170,10 @@ def normalize(harness: str, payload) -> Event:
         raise Malformed("tool input is not an object")
     if kind == "shell":
         command = _command(data)
+        roots = default_roots(cwd)
         if command.startswith(PATCH_START):  # a patch handed to a shell tool is a write
-            return Event(harness, name, "write", cwd, default_roots(cwd), patch=command, session=session)
-        return Event(harness, name, "shell", cwd, default_roots(cwd), command=command, session=session)
+            return Event(harness, name, "write", _workdir(data, cwd), roots, patch=command, session=session)
+        return Event(harness, name, "shell", _workdir(data, cwd), roots, command=command, session=session)
     if kind == "write":
         paths = tuple(_text(data[key], key) for key in PATH_KEYS if key in data)
         patch = next((_text(data[key], key) for key in PATCH_KEYS + ("command",)

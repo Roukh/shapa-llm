@@ -6,7 +6,7 @@ the deadline) is a deny that says why. ``decide`` never raises and never returns
 
 from __future__ import annotations
 
-from shapa.guard import files, packs as packmod
+from shapa.guard import files, packs as packmod, shell
 from shapa.guard.event import ASK, DENY, ALLOW, Decision, Event
 from shapa.guard.facts import Budget, DeadlineExceeded, Fact, inside
 
@@ -18,7 +18,7 @@ MAX_COMMAND = 256 * 1024
 
 #: event kind -> analyzer(event, budget) -> list[Fact]. Looked up at call time, so a test (or a later pack
 #: of analyzers) replaces an entry rather than patching the engine.
-ANALYZERS = {"write": files.analyze}
+ANALYZERS = {"write": files.analyze, "shell": shell.analyze}
 
 
 def _matches(rule: packmod.Rule, event: Event, fact: Fact) -> bool:
@@ -62,6 +62,7 @@ def decide(event: Event, *, packs: packmod.PackSet | None = None, deadline_s: fl
     budget = Budget(deadline_s)
     try:
         loaded = packs if packs is not None else packmod.load_default()
+        budget.tables = loaded.tables
         return _evaluate(event, loaded, budget)
     except DeadlineExceeded:
         return Decision(DENY, "The policy check ran past its deadline, so the call is refused.", "engine.deadline")
