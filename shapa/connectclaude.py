@@ -23,7 +23,11 @@ from shapa import connect, connecthooks, connectmcp, harness, policycompile
 from shapa.connect import ConnectError, Ctx, Report, Wirer
 from shapa.connecthooks import Spec, chain
 
-SYNC = "shapa remote sync --hook"
+#: The sync says what it did on stdout, which would land ahead of the session start's JSON and make the whole output text
+#: to Claude Code; the line reaches the session from ``last-hook.json`` through bootstrap (the ``SYNC:`` line).
+QUIET = ">/dev/null 2>&1"
+SYNC = f"shapa remote sync --hook {QUIET}"
+SYNC_IF_CHANGED = f"shapa remote sync --hook --if-changed {QUIET}"
 START = "SHAPA_SERVE_AUTOSTART=1 shapa bootstrap"
 #: Hooks of the lifecycle housekeeping (F42): fail soft, local, bounded.
 LIFECYCLE = (("SessionStart", "prune", "--session-start"), ("SessionStart", "reap", "--session-start"),
@@ -49,7 +53,7 @@ def table(ctx: Ctx, guard: bool) -> list[Spec]:
         Spec("UserPromptSubmit", "shapa serial --hook"),
         Spec("UserPromptSubmit", "shapa reload --hook"),
         Spec("SubagentStart", "shapa reload --hook"),
-        Spec("Stop", chain("shapa capture", f"{SYNC} --if-changed")),
+        Spec("Stop", chain("shapa capture", SYNC_IF_CHANGED)),
         Spec("SubagentStop", "shapa capture"),
         Spec("PostToolUse", "shapa ledger hook-posttool", matcher="Bash"),
     ]

@@ -1,5 +1,5 @@
 """The entry points of connect: `install.sh` and `bootstrap.sh` as thin callers, a machine with no global wiki, and the
-SYNC line a session start shows now that the hook output is not discarded (J126). `shapa update` step 2 is in
+SYNC line a session start shows from the last sync (J126), and its output a valid envelope. `shapa update` step 2 is in
 tests/test_update.py."""
 
 from __future__ import annotations
@@ -149,7 +149,7 @@ def test_a_check_and_a_dry_run_do_not_create_the_wiki(box):  # noqa: F811
     assert not (box.shapa / "memory").exists()
 
 
-# --- the SYNC line is no longer discarded ---------------------------------------------------------------------
+# --- the SYNC line, and a session start output that is one envelope ---------------------------------------------------------------------
 
 def test_the_session_start_command_shows_the_sync_line_of_the_hook_that_ran_before_it(box, monkeypatch):  # noqa: F811
     monkeypatch.setattr(remote, "hosted_mcp_url", lambda: None)
@@ -164,3 +164,22 @@ def test_the_session_start_command_shows_the_sync_line_of_the_hook_that_ran_befo
                        env=box.env(SHAPA_REMOTE_DIR=str(rdir)))
     assert r.returncode == 0, r.stderr
     assert "SYNC: sent 2, received 1 (my-repo)" in r.stdout  # in the hook output the session reads, not in a discarded stream
+
+
+def test_a_sync_that_prints_a_line_leaves_the_session_start_output_one_valid_envelope(box, monkeypatch):  # noqa: F811
+    """`shapa remote sync --hook` says what it did (sent, received, or why it could not) on stdout; ahead of bootstrap's JSON
+    that makes the whole output text, which Claude Code reads as plain text and not as the session context."""
+    monkeypatch.setattr(remote, "hosted_mcp_url", lambda: None)
+    shim = box.shapa_bin()
+    real = shim.read_text()
+    shim.write_text("#!/bin/sh\ncase \"$1 $2\" in\n  \"remote sync\") echo 'shapa remote: sync skipped - the stored login cannot be read'; exit 0;;\nesac\n"
+                    + real.split("\n", 1)[1])
+    box.claude.mkdir()
+    reports, status = connect.run(connect.Opts(harnesses=["claude-code"], prompt_mode="skip", no_mcp=True, no_host=True, no_install=True))
+    assert status == 0
+    command = hook_commands(box.settings(), "SessionStart")[0]
+    r = subprocess.run(["sh", "-c", command], input="{}", text=True, capture_output=True, timeout=60, cwd=str(box.root), env=box.env())
+    assert r.returncode == 0, r.stderr
+    envelope = json.loads(r.stdout)  # the whole output parses: nothing is printed ahead of the envelope
+    assert "additionalContext" in json.dumps(envelope)
+    assert "sync skipped" not in r.stdout

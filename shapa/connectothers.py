@@ -26,7 +26,7 @@ from pathlib import Path
 
 from shapa import connect, connectmcp, harness, policycompile
 from shapa.connect import ConnectError, Ctx, Report, Wirer
-from shapa.connectclaude import HooksFileWirer, SYNC, START, _copy
+from shapa.connectclaude import HooksFileWirer, SYNC, SYNC_IF_CHANGED, START, _copy
 from shapa.connecthooks import Spec, chain
 
 PLUGIN_NAME = "shapa-guard.js"
@@ -81,7 +81,7 @@ class CodexWirer(HooksFileWirer):
         specs += [Spec("UserPromptSubmit", "shapa fetch", timeout=60), Spec("UserPromptSubmit", "shapa correction", timeout=60),
                   Spec("UserPromptSubmit", "shapa serial --hook", timeout=60), Spec("UserPromptSubmit", "shapa reload --hook", timeout=60),
                   Spec("SubagentStart", "shapa reload --hook", timeout=60),
-                  Spec("Stop", chain("shapa capture", f"{SYNC} --if-changed"), timeout=60)]
+                  Spec("Stop", chain("shapa capture", SYNC_IF_CHANGED), timeout=60)]
         return specs
 
     def extra(self, ctx: Ctx, settings: dict, report: Report) -> None:

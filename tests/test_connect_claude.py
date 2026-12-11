@@ -76,9 +76,14 @@ def test_the_sync_hook_is_wired_and_runs_before_the_session_start_it_reports(on,
     assert "SHAPA_SERVE_AUTOSTART=1" in start
 
 
-def test_the_hooks_output_is_not_discarded(on):
+def test_only_the_syncs_own_output_is_discarded(on):
+    """The sync's line would come ahead of the session start's JSON (its `SYNC:` line reaches the session through bootstrap,
+    from last-hook.json); every other hook says what it did where the harness reads it."""
     go()
-    assert not [c for c in all_commands(on.settings()) if ">/dev/null" in c.replace(" ", "") or "2>&1" in c]
+    for command in all_commands(on.settings()):
+        for call in command.split(";"):
+            quiet = ">/dev/null" in call.replace(" ", "") or "2>&1" in call
+            assert quiet == ("shapa remote sync --hook" in call), call
 
 
 def test_no_auto_commit_leaves_out_both_commit_hooks(on):
