@@ -16,7 +16,8 @@ from tests.gatekit import Env, git
 def env(tmp_path, monkeypatch):
     e = Env(tmp_path, monkeypatch)
     (e.wiki / "keep.txt").write_text("wiki marker\n", encoding="utf-8")
-    git(e.repo, "add", ".shapa/AGENTS.md")
+    (e.wiki / ".gitignore").write_text("temp/\n", encoding="utf-8")  # what `shapa init` writes
+    git(e.repo, "add", ".shapa/AGENTS.md", ".shapa/.gitignore")
     git(e.repo, "commit", "-q", "-m", "wiki")
     return e
 
@@ -49,7 +50,7 @@ def test_a_feature_is_queued_on_its_whole_branch(env, capsys):
     brief = out(capsys)
     assert "security-audit" in brief and "profile `standard`" in brief
     assert "a.py" in brief and "b.py" in brief and "app.py" not in brief
-    assert str(env.repo) in brief and "outside the target" in brief
+    assert str(env.repo) in brief and "ignored by git" in brief
 
 
 def test_a_job_is_queued_from_the_parent_of_its_oldest_own_commit(env, capsys):
@@ -192,7 +193,35 @@ def test_an_audit_waits_for_the_running_one_with_wait(env, capsys):
     assert result["r"][0] == 0
 
 
-def test_the_command_line_route_and_the_runs_live_outside_every_checkout(env):
+def test_the_audit_runs_in_a_folder_the_guard_lets_the_auditor_write_and_git_ignores(env, capsys):
+    from shapa.guard import engine, event as ev
+
+    feature_branch(env)
+    assert run(env, "add", "F5") == 0 and run(env, "next", "F5") == 0
+    brief = out(capsys)
+    folder = next(line for line in brief.splitlines() if "Output directory:" in line)
+    path = folder.split("Output directory: ", 1)[1].split(" (", 1)[0]
+    assert path.startswith(str(env.repo / ".shapa" / "temp" / "audit")) and path.endswith("run-1")
+    for name in ("REPORT.md", "findings.json", "agents/hunter/scratch/x.txt"):
+        target = f"{path}/{name}"
+        payload = {"tool_name": "Write", "tool_input": {"file_path": target}, "cwd": str(env.repo)}
+        verdict = engine.decide(ev.normalize("claude", payload))
+        assert verdict.verdict == ev.ALLOW, f"{target}: {verdict.reason}"
+    ignored = subprocess.run(["git", "-C", str(env.repo), "check-ignore", "-q", f"{path}/REPORT.md"])
+    assert ignored.returncode == 0
+    assert "$SHAPA_HOME" not in brief and str(env.home) not in brief
+
+
+def test_an_audit_run_folder_git_would_commit_is_refused(env, capsys):
+    (env.wiki / ".gitignore").write_text("", encoding="utf-8")
+    feature_branch(env)
+    assert run(env, "add", "F5") == 0
+    assert run(env, "next", "F5") == 1
+    assert "not ignored by git" in capsys.readouterr().err
+    assert not (env.wiki / "temp").exists()
+
+
+def test_the_command_line_route_and_the_runs_live_inside_the_wiki_scratch(env):
     feature_branch(env)
     base = [sys.executable, "-m", "shapa", "ledger", "--cwd", str(env.repo), "audit"]
     environ = {"PATH": "/usr/bin:/bin", "HOME": str(env.user), "SHAPA_HOME": str(env.home),
@@ -200,6 +229,6 @@ def test_the_command_line_route_and_the_runs_live_outside_every_checkout(env):
     for argv, want in ((["add", "F5"], 0), (["next", "F5"], 0), (["list"], 0)):
         done = subprocess.run([*base, *argv], capture_output=True, text=True, env=environ, timeout=60)
         assert done.returncode == want, done.stderr
-    assert "F5 running" in done.stdout and str(env.home / "audits") in done.stdout
-    assert any((env.home / "audits").glob("*/run-1"))
-    assert not (env.repo / ".local").exists()
+    assert "F5 running" in done.stdout and str(env.wiki / "temp" / "audit") in done.stdout
+    assert (env.wiki / "temp" / "audit" / "run-1").is_dir()
+    assert not (env.home / "audits").exists() and not (env.repo / ".local").exists()

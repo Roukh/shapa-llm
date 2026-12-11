@@ -7,8 +7,8 @@ directory, a run number and the prior findings each reads, so a repo has a queue
 The queue is per device and per repo: a table of the repo wiki's derived index (``a_audit`` in
 ``.shapa-index.db``, never synced, never committed), in the PRIMARY checkout's wiki so every linked worktree
 sees the same queue. Every change is one ``BEGIN IMMEDIATE`` transaction, so parallel sessions cannot both
-start. Losing the index loses the queue, not the audits. Runs are written under ``$SHAPA_HOME/audits/<repo>/``
-(outside every checkout; the audit skill writes only into a directory the operator chose).
+start. Losing the index loses the queue, not the audits. Runs are written under the wiki's gitignored
+``temp/audit/run-N`` (the one place an agent under the guard may write that no commit takes).
 
     add ITEM [--target PATH] [--base REF]   queue ITEM (F12, J3): its scope runs from --base, else from the head
                                             ITEM's last complete audit reached (a re-audit covers the fixes
@@ -71,18 +71,6 @@ def git(cwd, *args: str) -> str | None:
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     return done.stdout.strip() if done.returncode == 0 else None
-
-
-def primary_checkout(path) -> Path:
-    common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if not common:
-        raise AuditError(f"not inside a git repository: {path}")
-    return Path(common).parent
-
-
-def repo_key(primary: Path) -> str:
-    import hashlib
-    return hashlib.sha1(str(primary).encode()).hexdigest()[:12]
 
 
 def index_path(cwd) -> Path:
@@ -214,13 +202,25 @@ def changed_files(target: Path, base: str | None) -> list[str]:
     return sorted({name for text in (tracked, untracked) if text for name in text.splitlines()})
 
 
-def run_dir_for(primary: Path) -> Path:
-    from shapa.gates import state
+RUNS_UNDER = ("temp", "audit")  # inside the wiki folder: gitignored scratch, and a place the guard lets an agent write
 
-    parent = state.state_dir().parent / "audits" / repo_key(primary)
-    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    numbers = [int(m.group(1)) for child in parent.iterdir() if (m := re.fullmatch(r"run-(\d+)", child.name))]
+
+def run_dir_for(cwd) -> Path:
+    """A new ``run-N`` folder in the wiki's gitignored ``temp/audit/``: in the checkout the session was launched in when
+    that has a wiki folder (the guard lets an agent write only inside its launch directory, and a worktree has its own
+    copy of the tracked wiki folder), else in the primary checkout's. Prior runs are the ``run-*`` folders beside it."""
+    home = index_path(cwd).parent
+    top = git(cwd, "rev-parse", "--show-toplevel")
+    own = Path(top) / home.name if top else None
+    wiki = own if own is not None and own.is_dir() else home
+    parent = wiki.joinpath(*RUNS_UNDER)
+    numbers = [int(m.group(1)) for child in parent.iterdir() if (m := re.fullmatch(r"run-(\d+)", child.name))] \
+        if parent.is_dir() else []
     run = parent / f"run-{1 + max(numbers, default=0)}"
+    if git(wiki, "check-ignore", "-q", str(run / "REPORT.md")) is None:
+        raise AuditError(f"{run} is not ignored by git (the wiki's .gitignore lacks temp/; run `shapa upgrade`), and "
+                         "an audit's output must not land in a commit")
+    parent.mkdir(parents=True, exist_ok=True)
     run.mkdir()
     return run
 
@@ -243,7 +243,7 @@ def start(conn, cwd, item: str) -> tuple[int, str]:
         target = Path(entry["target"])
         now = snapshot(target)
         files = changed_files(target, entry["base"])
-        run = run_dir_for(primary_checkout(target))
+        run = run_dir_for(cwd)
         conn.execute("UPDATE a_audit SET state='running', started=?, run_dir=?, head=?, dirty=?, files=? WHERE id=?",
                      (_now().isoformat(), str(run), now["head"], int(now["dirty"]), "\n".join(files), entry["id"]))
         fresh = conn.execute("SELECT * FROM a_audit WHERE id = ?", (entry["id"],)).fetchone()
@@ -281,8 +281,8 @@ def brief(entry, files: list[str]) -> str:
     return (f"Started A{entry['id']} ({item}). Launch one subagent with this brief:\n\n"
             f"You are the security auditor for {item}. Invoke the `{SKILL}` skill through the Skill tool and run it in "
             f"full audit mode (the operator asked for {asked}), profile `{profile}`, as {scope}. Target: "
-            f"{entry['target']}. Output directory: {entry['run_dir']} (outside the target); the run-* directories "
-            f"beside it are the prior runs.{revision} Never modify target source. When the run reaches a terminal "
+            f"{entry['target']}. Output directory: {entry['run_dir']} (chosen by the operator, inside the target, ignored by git); the "
+            f"run-* directories beside it are the prior runs.{revision} Never modify target source. When the run reaches a terminal "
             f"state, run `shapa ledger audit done A{entry['id']} --status complete` (or `incomplete` or `failed`) and "
             "report each confirmed finding with its smallest fix; the builder then fixes each one with a "
             "regression test.")
