@@ -391,6 +391,22 @@ def test_gh_stays_usable_in_the_sandbox_while_the_tools_still_cannot_open_its_to
     assert not [e for e in s["sandbox"].get("excludedCommands", []) if e == "gh" or e.startswith("gh ")]
 
 
+def test_the_gh_folder_is_open_to_sandboxed_commands_but_its_two_files_are_never_writable(on):
+    """gh runs the pager, editor and browser named in config.yml as programs and sends its token traffic to the
+    socket it names, and an unsandboxed gh later does so: a sandboxed command must read the folder (gh itself does)
+    but never rewrite config.yml or hosts.yml, by the sandbox or by the Edit tool."""
+    go()
+    s = on.settings()
+    fs = s["sandbox"]["filesystem"]
+    for name in ("config.yml", "hosts.yml"):
+        assert f"{GH}/{name}" in fs["denyWrite"], name
+        assert f"Edit({GH}/{name})" in s["permissions"]["deny"], name
+    assert GH in fs["allowWrite"]  # the rest of the folder (gh's cache and lock files) stays writable
+    first = on.snapshot()
+    go()
+    assert on.snapshot() == first
+
+
 def test_an_operators_own_gh_write_allow_survives_and_a_stale_gh_read_deny_of_an_earlier_compile_is_lifted(on):
     seed(on, {"sandbox": {"filesystem": {"allowWrite": [GH, "~/work"], "denyRead": [GH, "~/.ssh", "~/mine"]}}})
     reports, _ = go()

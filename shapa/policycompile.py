@@ -12,8 +12,11 @@ Everything else is left as it was. A compile only ever adds restrictions: an ``o
 and touches nothing else. The one thing a compile takes away from the operator's file is a sandbox write allow that
 would reach the shapa device token or a credential folder, with a note. One exception: a credential folder whose own
 CLI runs inside the sandbox (``sandbox_open`` in the pack: ``~/.config/gh``) is denied to the harness's file tools only
-and is readable and writable to sandboxed commands, because gh as an excluded command would run outside the sandbox's
-network and write limits (and its aliases and extensions are programs), where the guard alone would hold it.
+and is readable to sandboxed commands, because gh as an excluded command would run outside the sandbox's network and
+write limits (and its aliases and extensions are programs), where the guard alone would hold it. The files in it that
+gh runs programs from or keeps its token in (``sandbox_readonly``: config.yml, hosts.yml) are never writable, by the
+sandbox or the Edit tool; the guard keeps every program but gh from naming the folder and gh from changing its login or
+config (``secrets.toml``, ``cli.toml``).
 
 The lists of secret files, credential folders, the device token and the policy and harness settings files come from
 the public pack ``protect`` (``shapa/assets/policy/protect.toml``); this module names none of them. Those files are
@@ -123,6 +126,11 @@ def _own(tables: dict) -> tuple[tuple[str, ...], tuple[str, ...]]:
     files = [os.path.join(_absolute(str(config.global_root())), "shapa.toml"), _absolute(str(config.CONFIG_FILE))]
     for table in ("shapa_home", "home_settings"):
         files += [_absolute(f) for f in tables.get(table, {}).get("files", ())]
+    # files inside a folder the sandbox leaves open to its own CLI (gh): readable there, never writable
+    creds = tables.get("credential_dirs", {})
+    opened = [_absolute(h) for h in creds.get("sandbox_open", ())]
+    files += [a for a in (_absolute(f) for f in creds.get("sandbox_readonly", ()))
+              if any(a.startswith(o + os.sep) for o in opened)]
     claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
     if claude_dir:
         files += [os.path.join(_absolute(claude_dir), n) for n in ("settings.json", "settings.local.json")]

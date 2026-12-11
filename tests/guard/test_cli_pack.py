@@ -78,6 +78,23 @@ def test_verbs_that_print_a_token_or_write_secrets_to_disk_are_operator_actions(
     ])
 
 
+def test_gh_verbs_that_plant_a_program_or_touch_the_login_are_operator_actions(world):
+    """gh runs `pager`, `editor`, `browser` and an extension as programs, and `http_unix_socket` redirects its token
+    traffic: none of it is for an agent to set, and the login commands are the operator's."""
+    cases(world, denied=[
+        "gh config set pager 'sh -c x'", "gh config set editor vim", "gh config set browser x", "gh config set http_unix_socket /tmp/s",
+        "gh config set git_protocol ssh -h github.com", "gh -R o/r config set pager x", "env X=1 gh config set pager x",
+        "bash -c 'gh config set pager x'", "/usr/bin/gh config set pager x", "command gh config set pager x", "cd out && gh config set editor x",
+        "gh auth login", "gh auth login --with-token < in.txt", "gh auth refresh -s repo", "gh auth logout", "gh auth setup-git",
+        "gh auth token", "gh auth status --show-token", "gh auth status -t",
+        "gh extension install owner/gh-x", "gh extension install https://example.com/x", "gh ext install owner/gh-x",
+        "timeout 5 gh config set pager x", "sudo gh auth login",
+    ], allowed=[
+        "gh config get pager", "gh config list", "gh auth status", "gh auth switch --user someone", "gh pr view 1", "gh pr create --fill",
+        "gh extension list", "gh config set --help", "gh auth login --help", "echo gh config set pager x",
+    ])
+
+
 # -- the installer gate -------------------------------------------------------------------------------------------
 
 
