@@ -192,6 +192,78 @@ def test_a_flood_of_changed_files_is_capped_and_still_seen(env, monkeypatch):
     assert blocked(stop(env)) and len(tree.snapshot(str(env.repo))["files"]) <= 30
 
 
+def git(path, *args):
+    subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True, text=True)
+
+
+def ignore_worktrees(env):
+    (env.repo / ".gitignore").write_text(".worktrees/\n", encoding="utf-8")
+    git(env.repo, "add", ".gitignore")
+    git(env.repo, "commit", "-qm", "ignore worktrees")
+
+
+def test_a_build_in_a_linked_worktree_under_the_ignored_folder_is_seen(env):
+    ignore_worktrees(env)
+    start(env)
+    work = env.repo / ".worktrees" / "J1"
+    git(env.repo, "worktree", "add", "-q", "-b", "J1-build", str(work))
+    (work / "app.py").write_text("print('built in the worktree')\n", encoding="utf-8")
+    git(work, "commit", "-qam", "J1: the build")
+    env.write_transcript("a1", edit_call(str(work / "app.py"), "e1"))
+    out = stop(env)
+    assert blocked(out) and ".worktrees/J1/app.py" in out["reason"]
+
+
+def test_an_edit_left_uncommitted_in_an_existing_worktree_is_seen(env):
+    ignore_worktrees(env)
+    work = env.repo / ".worktrees" / "J2"
+    git(env.repo, "worktree", "add", "-q", "-b", "J2-build", str(work))
+    start(env)
+    (work / "app.py").write_text("print('dirty')\n", encoding="utf-8")
+    env.write_transcript("a1", bash_call("echo", "b1"))
+    assert blocked(stop(env))
+
+
+def test_a_commit_on_a_side_branch_with_the_tree_switched_back_is_seen(env):
+    start(env)
+    git(env.repo, "switch", "-q", "-c", "sneak")
+    write_code(env, "app.py", "print('shipped on a branch')\n")
+    git(env.repo, "commit", "-qam", "J1: the build")
+    git(env.repo, "switch", "-q", "main")
+    env.write_transcript("a1", bash_call("git switch -c sneak", "b1"))
+    assert blocked(stop(env))
+
+
+def test_a_full_clone_under_the_worktrees_folder_is_seen(env):
+    ignore_worktrees(env)
+    clone = env.repo / ".worktrees" / "C1"
+    subprocess.run(["git", "clone", "-q", str(env.repo), str(clone)], check=True, capture_output=True)
+    start(env)
+    (clone / "app.py").write_text("print('in a clone')\n", encoding="utf-8")
+    git(clone, "-c", "user.email=a@b.c", "-c", "user.name=n", "commit", "-qam", "J1: the build")
+    env.write_transcript("a1", bash_call("echo", "b1"))
+    assert blocked(stop(env))
+
+
+def test_a_fetch_or_an_untouched_worktree_is_no_change(env):
+    git(env.repo, "worktree", "add", "-q", "-b", "J3-build", str(env.tmp / "wt-untouched"))
+    start(env)
+    env.write_transcript("a1", bash_call("git fetch", "b1"))
+    assert not blocked(stop(env))
+
+
+def test_the_snapshot_of_a_repo_with_many_worktrees_is_bounded(env, monkeypatch):
+    for number in range(12):
+        git(env.repo, "worktree", "add", "-q", "-b", f"B{number}", str(env.tmp / f"wt{number}"))
+    began = time.monotonic()
+    snap = tree.snapshot(str(env.repo))
+    elapsed = time.monotonic() - began
+    print(f"snapshot of {len(snap['others'])} extra checkouts: {elapsed:.3f}s")
+    assert len(snap["others"]) == 12 and elapsed < 2.0
+    monkeypatch.setattr(tree, "MAX_CHECKOUTS", 5)
+    assert len(tree.snapshot(str(env.repo))["others"]) == 5
+
+
 # --- 3. spoofed transcript paths and unreadable transcripts -------------------------------------------------
 
 def test_a_transcript_path_in_the_payload_that_is_not_the_agents_is_ignored(env, tmp_path):
