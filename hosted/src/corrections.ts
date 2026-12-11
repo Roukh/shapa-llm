@@ -7,8 +7,8 @@
 //   - the agent gives the operator's words (`text`) and optionally what it had just said (`before`); both are flattened to one line,
 //     so a text with a line break cannot forge a second `Operator:` line, and pass the FULL personal-data gate;
 //   - tags, source and the line that names the filing device are set here; the agent sets none of them;
-//   - one filing of the same words is one row (identical text is stored once); a device files at most CORRECTIONS_PER_HOUR an hour,
-//     counted from its own rows, on top of any profile quota;
+//   - one filing of the same words is one row (identical text is stored once); there is no cap of its own (a count of rows is capped
+//     only where a measured limit needs it): the write quota of the device profile is the only limit, a correction is one write;
 //   - the row carries no `soft` tag: it is a stated correction. The learning loop still decides what becomes a principle.
 
 import { type Device, needScope, randomHex } from "./devices.js";
@@ -20,7 +20,6 @@ import { wikiFor } from "./ledger.js";
 
 export const CORRECTION_TEXT_MAX = 600;
 export const CORRECTION_BEFORE_MAX = 300;
-export const CORRECTIONS_PER_HOUR = 20;
 export const CORRECTION_TAG = "correction";
 /** What the engine's own hook writes as the row's source: the session start and the learning loop read it. */
 export const CORRECTION_SOURCE = "correction";
@@ -58,11 +57,6 @@ export function fileCorrection(repo: Repo, d: Device, wiki: string, input: { tex
   const same = repo.raw.identicalRow(wiki, "I", summary, body);
   if (same) return warn({ id: repo.get(wiki, same.id) ? same.id : null, created: false });
 
-  const hourAgo = new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
-  const filed = Number(repo.raw.sql.exec(`SELECT COUNT(*) AS n FROM records WHERE kind = 'I' AND deleted = 0 AND device = ? AND created >= ?`, d.name, hourAgo).one()["n"]);
-  if (filed >= CORRECTIONS_PER_HOUR) {
-    throw new ApiError("rate_limited", `this device has filed ${filed} corrections in the last hour (the limit is ${CORRECTIONS_PER_HOUR}): wait, or tell the operator to file the rest`, undefined, { "Retry-After": "600" });
-  }
   const id = repo.allocId(wiki, "I");
   const built = buildData("I", id, { summary, body, alias: null, source: CORRECTION_SOURCE, session: "" });
   const ts = nowIso();

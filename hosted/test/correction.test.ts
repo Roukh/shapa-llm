@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 import { OWNER, freshKey, get, mintAll, rec, send, wiki } from "./helpers.js";
 import { rpc, tool } from "./mcp-helpers.js";
 import { oauthLogin } from "./oauth-helpers.js";
-import { CORRECTIONS_PER_HOUR } from "../src/corrections.js";
 
 async function baselineDevice(name = "bot") {
   const r = await send("POST", "/admin/devices", { token: OWNER, body: { name, scopes: ["read", "write"], reach: "baseline" } });
@@ -100,15 +99,19 @@ describe("correction tool: what the server writes", () => {
 });
 
 describe("correction tool: limits", () => {
-  it("files at most 20 an hour a device (429 with Retry-After), and another device is not held by it", async () => {
+  it("has no cap of its own: a device files as many corrections as the operator made, and the write quota is the only limit", async () => {
     const { w } = await setup();
     const bot = await baselineDevice("chatty");
-    for (let i = 0; i < CORRECTIONS_PER_HOUR; i++) expect((await tool(bot.token, "correction", { wiki: w, text: `Correction number ${i} about plain words.` })).isError, `#${i}`).toBe(false);
-    const over = await tool(bot.token, "correction", { wiki: w, text: "One correction too many for this hour." });
-    expect(over.isError).toBe(true);
-    expect(over.text).toMatch(/^rate_limited: .*20 corrections/);
+    for (let i = 0; i < 25; i++) expect((await tool(bot.token, "correction", { wiki: w, text: `Correction number ${i} about plain words.` })).isError, `#${i}`).toBe(false);
     const other = await baselineDevice("quiet");
     expect((await tool(other.token, "correction", { wiki: w, text: "A correction from a different device." })).isError).toBe(false);
+  });
+
+  it("ordinary issues another device saved do not count against a device that files a correction", async () => {
+    const { operator, w } = await setup();
+    for (let i = 0; i < 25; i++) expect((await send("POST", rec(w), { token: operator.token, body: { type: "issue", summary: `Ordinary issue number ${i} in this wiki.` } })).status).toBe(201);
+    const bot = await baselineDevice("operator-cli");
+    expect((await tool(bot.token, "correction", { wiki: w, text: "The first correction this device files." })).isError).toBe(false);
   });
 
   it("needs the write scope and a wiki the device may use", async () => {
