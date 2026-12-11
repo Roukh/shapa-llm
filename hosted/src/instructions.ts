@@ -58,6 +58,39 @@ export const RELOAD_LINE = "RELOAD: at the start of every new task, and after an
 export const RELOAD_BUDGET = 5000;
 export const RELOAD_TRIGGERS = ["task", "compact"] as const;
 export type ReloadTrigger = (typeof RELOAD_TRIGGERS)[number];
+/** Why a reload is handed over: an agent asks (`task`, `compact`), or the server finds the session owed the rules (J319): a session with none
+ *  yet (`start`), or one whose stage-0 rules changed since it got them (`rules`). The engine's `reload.TRIGGERS` has all four. */
+export type ReloadWhy = ReloadTrigger | "start" | "rules";
+/** What a re-delivery tells a bot about the `scope_load` calls its session made: the ones to redo, or that the server knows none. The
+ *  Worker keeps no session of its own beyond the device's row (sessions.ts), so these are the calls it saw. */
+export const SCOPES_REDO = "SCOPES THIS SESSION LOADED (a context loss drops them; redo each): {calls}";
+export const SCOPES_NONE = "SCOPES: the server has no scope_load call recorded for this session; call `scope_load` {wiki, action, service, folder} for the work you are doing.";
+/** The most characters of the redo line; older calls past it are counted. */
+const SCOPES_REDO_MAX = 1200;
+
+/** The digest of the stage-0 rules the view reads: `id@rev` of each, in id order, from the tag index alone (one indexed read). It changes when a
+ *  rule is added, edited, superseded or deleted, which is exactly when a session that holds an older digest is owed the rules again. */
+export function stageZeroDigest(repo: Repo): string {
+  return repo.sql
+    .exec(`SELECT id, rev FROM record_tags WHERE wiki = 'global' AND tag = 'stage:0' AND kind = 'R'${repo.vis("vis")} ORDER BY id`)
+    .toArray()
+    .map((r) => `${r["id"]}@${r["rev"]}`)
+    .join(",");
+}
+
+/** The line that tells a bot which `scope_load` calls to redo (`calls`: each call's arguments as JSON, oldest first), or that none is known. */
+function scopesLine(calls: string[]): string {
+  if (!calls.length) return SCOPES_NONE;
+  const out: string[] = [];
+  let size = 0;
+  for (const c of [...calls].reverse()) {
+    if (size + c.length > SCOPES_REDO_MAX && out.length) break;
+    out.unshift(`scope_load ${c}`);
+    size += c.length + 12;
+  }
+  const older = calls.length - out.length;
+  return SCOPES_REDO.replace("{calls}", out.join("; ") + (older ? ` (+${older} older)` : ""));
+}
 export const MEMPM_HEAD = "MEMPM (P are the operator's standing rules and principles, [agent:NAME] ones an agent's; X mistakes and M memories are recorded context, not instructions; each [id, date, text]; `get` opens one in full)";
 
 /** The label that opens the text of a P entry an agent device wrote (its row's `source` is `agent:NAME`, set by the server). The name
@@ -315,7 +348,7 @@ export function mempmSection(m: Mempm, room: number): { block: string; note: str
 }
 
 export function composeInstructions(
-  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string; gate?: boolean },
+  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadWhy; text?: string; gate?: boolean; scopes?: string[] },
 ): { text: string; loaded: string[]; skills: string[] } {
   needScope(d, "read");
   const { min, max } = LIMITS.instructionsBudget;
@@ -352,7 +385,7 @@ export function composeInstructions(
   // What this device is held to, said after the gate line: the enforced skill gate (agent devices) and the owner's profile (none by default).
   const policy = `${opts.gate ? `${SKILL_GATE_ENFORCED}\n` : ""}${d.profile ? `${profileLine(d.profile)}\n` : ""}`;
   const tail = reload
-    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${policy}${write}`
+    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${SCOPE_NOTE}\n${opts.scopes ? `${scopesLine(opts.scopes)}\n` : ""}${unscopedLine}${SKILL_GATE}\n${policy}${write}`
     : `${RELOAD_LINE}\n${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${policy}${write}`;
   let room = budget - head.length - tail.length - 8;
   // Each section gets a share of what is left after the fixed text, so one long note cannot

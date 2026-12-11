@@ -74,7 +74,8 @@ const DDL: string[] = [
   `CREATE INDEX IF NOT EXISTS call_log_dev ON call_log (device, id)`,
   // The skill gate (sessions.ts): one row per agent device, the session the SERVER made for it and when skill_match last ran in it.
   `CREATE TABLE IF NOT EXISTS device_sessions (
-     device TEXT PRIMARY KEY, session TEXT NOT NULL, started INTEGER NOT NULL, matched INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL) WITHOUT ROWID`,
+     device TEXT PRIMARY KEY, session TEXT NOT NULL, started INTEGER NOT NULL, matched INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL,
+     stage0 TEXT NOT NULL DEFAULT '', scopes TEXT NOT NULL DEFAULT '[]') WITHOUT ROWID`,
   // Hashes of refresh tokens the provider accepted once: presenting one again is a replay (index.ts).
   `CREATE TABLE IF NOT EXISTS refresh_seen (hash TEXT PRIMARY KEY, device TEXT NOT NULL, ts INTEGER NOT NULL) WITHOUT ROWID`,
   // The relation index: tags and links are the relations. Kept in step by Repo.save (every write path)
@@ -122,6 +123,9 @@ const COLUMNS: string[] = [
   `ALTER TABLE totp ADD COLUMN day_fails INTEGER NOT NULL DEFAULT 0`,
   // The owner's narrowing of one device (profiles.ts): the profile as JSON, empty for none.
   `ALTER TABLE devices ADD COLUMN profile TEXT NOT NULL DEFAULT ''`,
+  // Bot freshness (sessions.ts): the stage-0 digest last delivered to the session, and the scope_load calls it made.
+  `ALTER TABLE device_sessions ADD COLUMN stage0 TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE device_sessions ADD COLUMN scopes TEXT NOT NULL DEFAULT '[]'`,
 ];
 /** Meta key: set once the devices stored before verification existed were graded (see `gradeOnce`). */
 export const VERIFY_KEY = "verify_v1";

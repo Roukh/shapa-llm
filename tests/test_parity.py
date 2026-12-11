@@ -167,6 +167,9 @@ def test_the_reload_sentences_and_budget_are_the_same():
     line = _consts()["RELOAD_LINE"]
     assert "session_start" in line and "reload: true" in line and "compaction" in line
     assert set(re.findall(r'"(task|compact)"', re.search(r"RELOAD_TRIGGERS = \[([^\]]*)\]", _ts_files()).group(1))) <= set(reload.TRIGGERS)
+    # the words the Worker puts in a re-delivery's head when the server, not the agent, finds the session owed the rules (J319)
+    why = re.search(r"export type ReloadWhy = ([^;]*);", _ts_files())
+    assert why and set(re.findall(r'"(\w+)"', why.group(1))) == {"start", "rules"} <= set(reload.TRIGGERS)
 
 
 def test_the_mempm_block_has_the_same_heading_keys_order_and_limits():

@@ -39,6 +39,15 @@ export function validScopes(s: Scopes): Scopes {
     ...(s.unscoped === true ? { unscoped: true } : {}),
   };
 }
+/** One `scope_load` call as the JSON of the arguments that would repeat it (validated values only, `wiki` as the caller gave it). It is what a session
+ *  remembers, so a re-delivery can name the calls to redo (`sessions.ts`). */
+export function scopeCall(wiki: string | undefined, scopes: Scopes): string {
+  const v = validScopes(scopes);
+  return JSON.stringify({
+    ...(wiki ? { wiki } : {}),
+    ...(v.unscoped ? { unscoped: true } : { ...(v.actions.length ? { action: v.actions } : {}), ...(v.services.length ? { service: v.services } : {}), ...(v.folders.length ? { folder: v.folders } : {}) }),
+  });
+}
 export const scopeKeys = (s: Scopes): string[] => [...s.actions.map((a) => ACTION_PREFIX + a), ...s.services.map((v) => SERVICE_PREFIX + v), ...s.folders.map((f) => FOLDER_PREFIX + f)];
 const scopeLabel = (s: Scopes): string => (s.unscoped ? "unscoped" : scopeKeys(s).join(" "));
 const flags = (s: Scopes): string => s.unscoped ? "--unscoped" : [...s.actions.map((a) => `--action ${a}`), ...s.services.map((v) => `--service ${v}`), ...s.folders.map((f) => `--folder ${f}`)].join(" ");

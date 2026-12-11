@@ -8,6 +8,11 @@
 //   - `skill_match` marks the current session matched, only when it succeeded;
 //   - a session ends after SESSION_IDLE_MS without a call, and a match is good for SESSION_MAX_MS at most, so a long-lived credential
 //     cannot match once and write for days.
+//
+// The same row is the bot's freshness (J319): `stage0` is the digest of the stage-0 rules last handed to THIS session ('' = never), so
+// a call whose session holds an older digest (stage 0 changed, a new session, one past the idle limit) is owed the rules again; and
+// `scopes` are the `scope_load` calls the session made, which a re-delivery names so the bot redoes them. Like the match, both belong
+// to the authenticated device alone: nothing a request says reads or writes them.
 
 import { randomHex } from "./devices.js";
 
@@ -22,7 +27,14 @@ export interface Session {
   /** When `skill_match` last succeeded in this session (0: never). */
   matched: number;
   last: number;
+  /** The stage-0 digest last delivered to this session ('' = none). */
+  stage0: string;
+  /** The `scope_load` calls of this session, each as the JSON of its arguments (newest last, at most MAX_SCOPES). */
+  scopes: string[];
 }
+
+/** Distinct scope_load calls kept per session: bounded, so a bot that walks a whole tree cannot grow the row without limit. */
+export const MAX_SCOPES = 8;
 
 type Row = Record<string, SqlStorageValue>;
 
@@ -31,9 +43,9 @@ export class Sessions {
 
   /** The device's live session, or null (none, or idle past SESSION_IDLE_MS). */
   live(device: string, now: number): Session | null {
-    const r: Row | undefined = this.sql.exec(`SELECT session, started, matched, last FROM device_sessions WHERE device = ?`, device).toArray()[0];
+    const r: Row | undefined = this.sql.exec(`SELECT session, started, matched, last, stage0, scopes FROM device_sessions WHERE device = ?`, device).toArray()[0];
     if (!r) return null;
-    const s: Session = { id: String(r["session"]), started: Number(r["started"]), matched: Number(r["matched"]), last: Number(r["last"]) };
+    const s: Session = { id: String(r["session"]), started: Number(r["started"]), matched: Number(r["matched"]), last: Number(r["last"]), stage0: String(r["stage0"]), scopes: JSON.parse(String(r["scopes"])) as string[] };
     return now - s.last > SESSION_IDLE_MS ? null : s;
   }
 
@@ -46,13 +58,16 @@ export class Sessions {
     if (now - s.last >= TOUCH_EVERY_MS) this.sql.exec(`UPDATE device_sessions SET last = ? WHERE device = ?`, now, device);
   }
 
-  /** A new session: the server's own id, not matched. Replaces any session the device had. */
+  /** A new session: the server's own id, not matched, owed the stage-0 rules. Replaces any session the device had. The scopes of a session
+   *  that is still live carry over (a compaction loses the bot's context, not its work; a new task clears them, `forgetScopes`); those of
+   *  one gone idle do not. */
   open(device: string, now: number): Session {
-    const s: Session = { id: randomHex(4), started: now, matched: 0, last: now };
+    const s: Session = { id: randomHex(4), started: now, matched: 0, last: now, stage0: "", scopes: [] };
     this.sql.exec(
       `INSERT INTO device_sessions (device, session, started, matched, last) VALUES (?, ?, ?, 0, ?)
-       ON CONFLICT (device) DO UPDATE SET session = excluded.session, started = excluded.started, matched = 0, last = excluded.last`,
-      device, s.id, now, now,
+       ON CONFLICT (device) DO UPDATE SET session = excluded.session, started = excluded.started, matched = 0, last = excluded.last, stage0 = '',
+         scopes = CASE WHEN excluded.last - device_sessions.last > ? THEN '[]' ELSE device_sessions.scopes END`,
+      device, s.id, now, now, SESSION_IDLE_MS,
     );
     return s;
   }
@@ -62,6 +77,23 @@ export class Sessions {
     const s = this.live(device, now) ?? this.open(device, now);
     this.sql.exec(`UPDATE device_sessions SET matched = ?, last = ? WHERE device = ?`, now, now, device);
     return { ...s, matched: now, last: now };
+  }
+
+  /** The stage-0 rules were handed to this session: remember which, so the next call owes nothing until they change. */
+  delivered(device: string, digest: string): void {
+    this.sql.exec(`UPDATE device_sessions SET stage0 = ? WHERE device = ?`, digest, device);
+  }
+
+  /** A `scope_load` call of this session (its arguments as JSON), kept once each, the newest MAX_SCOPES. A session starts one when it has none. */
+  noteScope(device: string, now: number, entry: string): void {
+    const s = this.live(device, now) ?? this.open(device, now);
+    const kept = [...s.scopes.filter((e) => e !== entry), entry].slice(-MAX_SCOPES);
+    this.sql.exec(`UPDATE device_sessions SET scopes = ? WHERE device = ?`, JSON.stringify(kept), device);
+  }
+
+  /** A new task starts afresh: the scopes of the last one are not the bot's to redo. */
+  forgetScopes(device: string): void {
+    this.sql.exec(`UPDATE device_sessions SET scopes = '[]' WHERE device = ?`, device);
   }
 
   /** Drop the sessions that have been idle for longer than a day: a revoked or abandoned device leaves no row behind. */
