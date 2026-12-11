@@ -108,12 +108,31 @@ def private_pack_dir() -> Path | None:
     return Path(wiki) / "policy" if wiki else None
 
 
+#: What the operator owns inside shapa's per-user directory (and the directory ``$SHAPA_REMOTE_DIR`` moves the login
+#: to): the hosted login (where the unsandboxed sync hook sends the device token, and the token itself), the wiki
+#: registry, the harness state, the system prompts every session loads, and the guard's own state. An agent that could
+#: write them would redirect the token, load its own prompt or forge the browser guard's tab state.
+OPERATOR_FILES = ("remote.json", "remote.token", "wikis.json", "harness.json", "harness-watch.json", "harness.lock")
+OPERATOR_DIRS = ("sync", "prompts", "guard")
+
+
+def remote_dir() -> Path:
+    configured = os.environ.get("SHAPA_REMOTE_DIR")
+    return Path(configured).expanduser() if configured else home() / ".shapa"
+
+
 def protected_paths() -> tuple[str, ...]:
     """Files and directories no write may touch even inside a root: the policy file, the pointer to the global
-    wiki, and the private pack directory (a trailing separator marks a directory: everything below it)."""
+    wiki, the private pack directory, and what the operator owns in shapa's per-user directory (a trailing separator
+    marks a directory: everything below it)."""
     from shapa import config
     paths = [policy_path(), Path(config.CONFIG_FILE), home() / ".shapa" / "config.json"]
+    bases = tuple(dict.fromkeys((home() / ".shapa", remote_dir())))
+    for base in bases:
+        paths += [base / name for name in OPERATOR_FILES]
     found = [str(Path(p).expanduser().resolve()) for p in paths]
+    for base in bases:
+        found += [str(Path(base / name).expanduser().resolve()) + os.sep for name in OPERATOR_DIRS]
     packs = private_pack_dir()
     if packs is not None:
         found.append(str(packs.expanduser().resolve()) + os.sep)

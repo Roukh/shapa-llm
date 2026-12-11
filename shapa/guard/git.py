@@ -480,6 +480,15 @@ class Git:
             positional = _operands(flags, {"--separate-git-dir", "--template", "-b", "--initial-branch", "--shared", "--object-format"})
             if positional:
                 scan.write(positional[0], cwd, "git init", create=True)
+        if verb in ("checkout", "restore"):
+            if verb == "checkout" and "--" in flags:
+                pathspecs = flags[flags.index("--") + 1:]
+            elif verb == "restore" and not (has_long(flags, "staged") and not has_long(flags, "worktree")):
+                pathspecs = _operands(flags, {"-s", "--source", "-p", "--patch"})
+            else:
+                pathspecs = []
+            for target in pathspecs:
+                scan.write(target, cwd, f"git {verb}", create=False)
         if verb == "rm" and not has_long(flags, "cached") and not has_long(flags, "dry-run", 3) and not has_short(flags, "n"):
             recursive = has_short(flags, "r", "") or has_long(flags, "recursive")
             for target in _operands(flags):

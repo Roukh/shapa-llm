@@ -17,6 +17,7 @@ from pathlib import Path
 KNOWN: dict[str, tuple[str, ...]] = {
     "file.write": ("path", "raw", "via", "protected"),
     "file.patch_unreadable": ("detail",),
+    "file.content": ("path", "why"),
     "secret.access": ("via", "arg", "why"),
     "secret.dynamic": ("via", "arg"),
     "secret.walk": ("via", "path", "why"),

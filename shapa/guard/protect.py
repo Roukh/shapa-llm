@@ -58,6 +58,16 @@ class Rules:
         if not isinstance(classes, dict) or not classes:
             raise PackError("table protect: classes must name at least one class")
         self.classes = {name: tuple(p.casefold() for p in self._strings(classes, name)) for name in classes}
+        # a private pack adds classes of its own in a `protect_NAME` table (checked after these, first match wins)
+        for key, extra in sorted(tables.items()):
+            if not key.startswith("protect_"):
+                continue
+            if not isinstance(extra, dict) or set(extra) - {"classes"} or not isinstance(extra.get("classes"), dict):
+                raise PackError(f"table {key}: holds only classes")
+            for name in extra["classes"]:
+                if name in self.classes:
+                    raise PackError(f"table {key}: the class {name!r} already exists")
+                self.classes[name] = tuple(p.casefold() for p in self._strings(extra["classes"], name))
 
     @staticmethod
     def _int(table: dict, key: str) -> int:

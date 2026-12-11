@@ -28,7 +28,9 @@ A table can name::
     read_options / write_options   options whose value is a file read or written
     read_scope            a file it reads must be inside the allowed roots too (it runs outside the sandbox)
     nested                verbs whose positional words are each a command line of the same tool (checked inside)
-    upload_walk           [{words}] verbs that upload a directory: refused when it holds a secret file
+    upload_walk           [{words, why, gitignore, no_ignore_option}] verbs that upload a directory: refused when it
+                          holds a secret file; with gitignore = true (the tool skips what git ignores) a secret file the
+                          ignore files surely cover is let through, unless the command line has no_ignore_option
     deny_words            any argument equal to one of these (a script that routes to an operator-only task)
 
 Anything a table does not say is allowed: a table can only restrict. A table with an unknown key, or a regex
@@ -43,7 +45,7 @@ import shlex
 import shutil
 from pathlib import Path
 
-from shapa.guard import gitstate
+from shapa.guard import gitstate, ignore
 from shapa.guard.args import has_long, is_short
 from shapa.guard.facts import Fact, inside
 from shapa.guard.packs import PackError
@@ -54,7 +56,7 @@ KEYS = {"names", "names_regex", "resolve", "real_path_contains", "strict", "exac
         "write_options", "read_scope", "nested", "upload_walk", "deny_words", "why"}
 DENY_KEYS = {"words", "why", "has_option", "next_in", "next_not_in"}
 PATH_KEYS = {"words", "read_after", "write_after", "count"}
-UPLOAD_KEYS = {"words", "why"}
+UPLOAD_KEYS = {"words", "why", "gitignore", "no_ignore_option"}
 REDEFINING = {"alias", "unalias", "source", ".", "hash", "enable", "export", "declare", "typeset", "readonly", "eval",
               "function", "set", "shopt"}
 REDEFINING_ENV = {"PATH", "BASH_ENV", "ENV", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "CDPATH", "PROMPT_COMMAND",
@@ -365,8 +367,13 @@ class Cli:
         if not target.is_dir():
             return
         found, unknown = self.scan.walk.tree(target)
+        why = entry.get("why", "it uploads the directory, which holds a secret file")
+        if found and entry.get("gitignore") and not unknown:
+            # a secret by name that an ignore file surely covers is not uploaded; one by place never is let through
+            named = self.scan.walk.secret_files(target)
+            if found in named and entry.get("no_ignore_option") not in args:
+                found = next((path for path in named if not ignore.is_ignored(path)), None)
         if found or unknown:
-            why = entry.get("why", "it uploads the directory, which holds a secret file")
             self.refuse(spec, f"{why} ({found or unknown}); name a service directory without secret files")
 
 

@@ -22,7 +22,8 @@ import shlex
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from shapa.guard.args import has_long, has_short, is_short, operands_of, option_values
+from shapa.guard.args import (TAR_VALUE_OPTIONS, has_long, has_short, is_short, operands_of, option_values,
+                              parse_tar_args, parse_zip_args)
 from shapa.guard.cli import (Cli, FUNCTION_DEF_RE, REDEFINING, REDEFINING_ENV, env_problem, installer_problem,
                              installer_script, uv_problem)
 from shapa.guard.event import PATCH_START, Event
@@ -34,6 +35,7 @@ from shapa.guard.scope import is_protected
 from shapa.guard.secrets import ARG_PIECE_RE, Secrets, expand_braces as expand_secret_braces, target_fact
 from shapa.guard.walkers import Walkers
 
+QUOTED_RE = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 MAX_DEPTH = 6          # nested shell -c, eval, $( ) and find -exec levels
 MAX_SEGMENTS = 20000   # commands read in one call
 MAX_TARGETS = 2000     # write targets reported in one call
@@ -56,6 +58,11 @@ ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*\+?=")
 PATCH_ENVELOPE_RE = re.compile(r"\*\*\* Begin Patch\b.*", re.S)
 WRITE_GROUP = {"rm", "rmdir", "mkdir", "touch", "tee", "truncate", "mv", "cp", "ln", "install"}
 OWNERSHIP = {"chmod", "chown", "chgrp"}
+COMPRESSORS = {"gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd", "pigz", "unpigz"}
+SEVENZIP = {"7z", "7za", "7zr", "7zz"}
+EDITORS = {"ex", "vi", "vim", "nvim", "view"}
+XXD_VALUE_OPTIONS = {"-c", "-g", "-l", "-s", "-o", "-n", "-cols", "-groupsize", "-seek", "-len", "-offset", "-name"}
+REMOTE_SPEC_RE = re.compile(r"^(?:[\w.-]+@)?[\w.-]+::|^rsync://|^(?:[\w.-]+@)[\w.-]+:")
 HELP_ONLY = (["--help"], ["--version"], ["-h"])
 XARGS_VALUE_OPTIONS = {"-n", "-P", "-L", "-d", "-E", "-a", "-s", "--delimiter", "--max-args", "--max-procs",
                        "--max-lines", "--max-chars", "--eof", "--arg-file"}
@@ -450,6 +457,52 @@ def _dynamic(value: str) -> bool:
     return "$" in value or "`" in value
 
 
+class SecretRunners:
+    """Commands that run another command with the operator's secrets in its environment, outside the sandbox
+    (``shapa env run``, and whatever tools the operator names in a ``secret_runners_*`` table of a private pack). The
+    command they launch gets every check it would get typed on its own, plus the list of commands that stay
+    operator actions because they act on live services or the machine."""
+    KEYS = {"commands", "scripts", "dir_options", "cwd_options", "operator_only", "package_managers", "publish_verbs"}
+
+    def __init__(self, tables: dict):
+        self.commands, self.scripts, self.dir_options, self.cwd_options = [], set(), set(), set()
+        self.operator_only, self.package_managers, self.publish_verbs = set(), set(), set()
+        for key, table in sorted(tables.items()):
+            if not (key == "secret_runners" or key.startswith("secret_runners_")):
+                continue
+            unknown = set(table) - self.KEYS
+            if unknown:
+                raise PackError(f"table {key}: unknown key {sorted(unknown)[0]!r}")
+            for command in table.get("commands", []):
+                if not (isinstance(command, list) and command and all(isinstance(w, str) and w for w in command)):
+                    raise PackError(f"table {key}: commands holds lists of words")
+                self.commands.append(command)
+            self.scripts |= set(table.get("scripts", []))
+            self.dir_options |= set(table.get("dir_options", []))
+            self.cwd_options |= set(table.get("cwd_options", []))
+            self.operator_only |= set(table.get("operator_only", []))
+            self.package_managers |= set(table.get("package_managers", []))
+            self.publish_verbs |= set(table.get("publish_verbs", []))
+
+    def rest(self, words: list):
+        """The words after the runner's own name, or None when ``words`` is not a runner."""
+        if not words:
+            return None
+        for command in self.commands:
+            if Path(words[0]).name == command[0] and words[1:len(command)] == command[1:]:
+                return words[len(command):]
+        name = Path(words[0]).name
+        if name in self.scripts:
+            return words[1:]
+        if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", name):
+            rest = words[1:]
+            while rest and rest[0].startswith("-") and rest[0] != "-m":
+                rest = rest[1:]
+            if rest and Path(rest[0]).name in self.scripts:
+                return rest[1:]
+        return None
+
+
 class _Tables:
     def __init__(self, tables: dict):
         self.shells = set(_table(tables, "shells")["names"])
@@ -463,6 +516,7 @@ class _Tables:
         self.data_consumers = set(_table(tables, "heredoc_data")["names"])
         self.writers = _table(tables, "writers")
         self.containers = set(_table(tables, "container_clis")["names"])
+        self.secret_runners = SecretRunners(tables)
 
     def tool(self, word: str) -> str:
         name = Path(word).name
@@ -505,6 +559,7 @@ class _Scan:
         self.segment_env: list[str] = []   # variables assigned in front of the command being read
         self.lock_runs = None              # a tool that must be the whole command ran in this command line
         self.lock_redefines = None         # ... and something in it redefines what a command runs
+        self.aliases: dict = {}   # a path this command line makes (a link, a moved directory) -> what it stands for
         self.pending_find = None  # the find whose names the next command in a pipeline reads
         self.pending_feed = None  # (name, args, cwd) of the command whose output the next one reads
 
@@ -516,7 +571,8 @@ class _Scan:
     def writer_program(self, tool: str, detail: str) -> None:
         self.facts.append(Fact("shell.writer_program", {"tool": tool, "detail": detail}))
 
-    def write(self, raw, cwd, via: str, *, create: bool = True, recursive: bool = False, removal: bool = False) -> None:
+    def write(self, raw, cwd, via: str, *, create: bool = True, recursive: bool = False, removal: bool = False,
+              extract: bool = False) -> None:
         raw = str(raw)
         self.budget.check()
         self.targets += 1
@@ -533,9 +589,10 @@ class _Scan:
                 return self.dynamic(raw[:80], via, "a brace expansion that is too large")
             variants += [v for v in expanded if v != raw]
         for variant in variants:
-            self._write_one(variant, cwd, via, create, recursive, removal)
+            self._write_one(variant, cwd, via, create, recursive, removal, extract)
 
-    def _write_one(self, raw: str, cwd, via: str, create: bool, recursive: bool, removal: bool = False) -> None:
+    def _write_one(self, raw: str, cwd, via: str, create: bool, recursive: bool, removal: bool = False,
+                   extract: bool = False) -> None:
         if _dynamic(raw):
             return self.dynamic(raw, via, "shell expansion")
         if cwd is None and not raw.startswith(("/", "~")):
@@ -561,7 +618,8 @@ class _Scan:
             self.facts.append(Fact("shell.write", {
                 "path": candidate, "raw": raw, "via": via, "create": create, "recursive": recursive,
                 "root_delete": bool(root_delete and candidate == path),
-                "protected": is_protected(candidate, self.event.protected, ancestors=recursive or not create)}))
+                # an extraction directory counts as holding every member the archive may write into it
+                "protected": is_protected(candidate, self.event.protected, ancestors=recursive or not create or extract)}))
 
     # -- command lines -----------------------------------------------------------------------------------------
 
@@ -582,7 +640,8 @@ class _Scan:
                 segments[-1].append((value, operator))
         cdpath = "CDPATH" in text
         saved = (self.lock_runs, self.lock_redefines)
-        self.lock_runs, self.lock_redefines = None, ("a function definition" if FUNCTION_DEF_RE.search(text) else None)
+        unquoted = QUOTED_RE.sub("", text)  # a function written inside a quoted argument defines nothing here
+        self.lock_runs, self.lock_redefines = None, ("a function definition" if FUNCTION_DEF_RE.search(unquoted) else None)
         for index, segment in enumerate(segments):
             if not segment:
                 continue
@@ -644,7 +703,11 @@ class _Scan:
                 while words and words[0].startswith("-") and words[0] != "--":
                     option = words.pop(0)
                     if option in XARGS_VALUE_OPTIONS and words:
-                        words.pop(0)
+                        value = words.pop(0)
+                        if option in ("-a", "--arg-file"):  # the file whose lines become the arguments is read
+                            self.secret(value, effective, "xargs", forbid_dynamic=True)
+                    elif option.startswith("--arg-file="):
+                        self.secret(option.partition("=")[2], effective, "xargs", forbid_dynamic=True)
                     elif option == "-I" and words:
                         replace.add(words.pop(0))
                     elif option.startswith("-I") and len(option) > 2:
@@ -789,6 +852,10 @@ class _Scan:
                 self.command(body, effective, depth + 1)
             return cwd
         name, args = t.tool(words[0]), words[1:]
+        if t.secret_runners.commands or t.secret_runners.scripts:
+            handled = self.secret_runner(words, effective, depth)
+            if handled is not None:
+                return cwd
         if following == "|":
             self.pending_feed = (name, args, effective)
         base = Path(words[0]).name
@@ -832,6 +899,8 @@ class _Scan:
                 self.facts.append(Fact("shell.piped_script", {"interpreter": name}))
             if normalize_interpreter(name) == "perl" and has_short(args, "i", "IMmCDdFVxE"):
                 self.targets_of(operands_of(args, "IMmCDdFVxE")[1:], effective, "perl -i", replace, True)
+            if normalize_interpreter(name) == "ruby" and has_short(args, "i", "IrCEeFKWxl0"):
+                self.targets_of(operands_of(args, "IrCEeFKWxl0")[1:], effective, "ruby -i", replace, True)
             return cwd
         if name == "find":
             self.find(args, effective, depth, following)
@@ -845,6 +914,46 @@ class _Scan:
             check_gh(self.git, args)
         self.writers(name, args, effective, replace)
         return cwd
+
+    def secret_runner(self, words: list, cwd, depth: int):
+        """A command that runs another with the operator's secrets: its directory options must stay in scope, the
+        command it launches is read like any other (from the directory ``--cwd`` names), and the ones that act on live
+        services or the machine are refused. True when handled, None when ``words`` is not a runner."""
+        rules = self.t.secret_runners
+        rest = rules.rest(words)
+        if rest is None:
+            return None
+        rest, index, run_cwd, label = list(rest), 0, cwd, "env run"
+        while index < len(rest):
+            arg = rest[index]
+            if arg == "--":
+                break
+            option, equals, value = arg.partition("=")
+            if option in rules.dir_options:
+                used = 1 if equals else 2
+                if not equals:
+                    value = rest[index + 1] if index + 1 < len(rest) else ""
+                self.write(value, cwd, f"{label} {option}", create=False)
+                if option in rules.cwd_options:
+                    run_cwd = self.chdir(value, cwd)
+                del rest[index:index + used]
+                continue
+            index += 1
+        if rest[:1] == ["--"]:
+            rest = rest[1:]
+        final = self.strip_wrappers(list(rest))
+        layers = {Path(word).name for word in rest[:len(rest) - len(final) + (1 if final else 0)]}
+        refused = sorted(layers & rules.operator_only)
+        if not refused and final and Path(final[0]).name in rules.package_managers and final[1:2] and final[1] in rules.publish_verbs:
+            refused = [Path(final[0]).name]
+        if refused:
+            self.facts.append(Fact("cli.refused", {
+                "cli": label, "why": f"it runs {', '.join(refused)} outside the sandbox with the operator's secrets; deploy, "
+                                     "publish, database, git and host-admin commands are operator actions (stop a dev server "
+                                     "with the harness's task tool, not kill)"}))
+        if rest:
+            self.command(shlex.join(rest), run_cwd, depth + 1)
+        return True
 
     def walkers(self, name: str, args: list, cwd, feeders, preceding, stdin_redirected: bool, via_xargs: bool) -> None:
         """The commands that read a whole directory, or take the names of what they read from standard input."""
@@ -1054,10 +1163,24 @@ class _Scan:
                 for option in options:
                     if _dynamic(option):
                         tail = option.rstrip("/").rpartition("/")[2]
-                        if sec.is_token_name(tail) or sec.is_secret_name(tail) or sec.proc_dynamic(option):
+                        lowered = option.rstrip("/").lower()
+                        if (sec.is_token_name(tail) or sec.is_secret_name(tail) or sec.proc_dynamic(option)
+                                or tail.lower() in sec.dynamic_names or lowered.endswith(sec.dynamic_suffixes)):
                             self.facts.append(Fact("secret.dynamic", {"via": via, "arg": arg[:120]}))
                         continue
-                    if sec.reference_hits(option, cwd, directories=directories):
+                    tail_name = option.rstrip("/").rpartition("/")[2]
+                    if directories and via not in sec.file_touching and via not in sec.upload and (
+                            sec.is_secret_name(tail_name) or sec.is_token_name(tail_name)):
+                        # a command the checks do not model, handed a secret file's name: it may open it
+                        self.facts.append(Fact("secret.access", {"via": via, "arg": arg[:120], "why": "by name"}))
+                        return
+                    if cwd is None and not os.path.isabs(os.path.expanduser(option)):
+                        # the directory it is read from is unknown: a name that is a secret by itself is refused
+                        tail = option.rstrip("/").rpartition("/")[2]
+                        if sec.is_token_name(tail) or sec.is_secret_name(tail) or tail.lower() in sec.dynamic_names:
+                            self.facts.append(Fact("secret.dynamic", {"via": via, "arg": arg[:120]}))
+                        continue
+                    if sec.reference_hits(option, cwd, directories=directories, match_glob=whole):
                         self.facts.append(Fact("secret.access", {"via": via, "arg": arg[:120], "why": "by where it points"}))
                         return
 
@@ -1113,11 +1236,91 @@ class _Scan:
         if name in t.writers:
             self.table_writer(name, t.writers[name], args, cwd, replace)
             return
+        if self.archive_writers(name, raw, cwd, replace):
+            return
         if name in OWNERSHIP:
             self.targets_of([a for a in args if not a.startswith("-")], cwd, name, replace, True, create=False)
             return
         if name in WRITE_GROUP:
             self.write_group(name, args, cwd, replace)
+
+    def archive_writers(self, name: str, args: list, cwd, replace) -> bool:
+        """Compressors, archivers, an extraction directory, ``xxd -r``, an editor in batch mode and ``rsync``: the files
+        and directories they create or change when they are given no output option. True when ``name`` is one of them."""
+        found, inplace, extract = [], False, False
+        if name in COMPRESSORS:
+            values, inplace = "SoTBM", True
+            output = option_values(args, "o", ("output",), values) if name.startswith(("zstd", "unzstd")) else []
+            if output:
+                found = output
+            elif not (has_short(args, "ctl", values) or any(has_long(args, o, 3) for o in ("stdout", "to-stdout", "test", "list"))):
+                found = operands_of(args, values)
+        elif name in ("tar", "bsdtar"):
+            mode, archive_file, _, info = parse_tar_args(args, bsd=name == "bsdtar")
+            if mode == "extract":
+                if has_short(args, "P", TAR_VALUE_OPTIONS) or has_long(args, "absolute-names"):
+                    self.writer_program(name, f"{name} -P writes the absolute file names stored in the archive, which this check "
+                                              "cannot see; extract without -P into a directory inside the workspace.")
+                elif not info["stdout"]:
+                    found = [info["directory"] or "."] + option_values(args, "", ("one-top-level",), TAR_VALUE_OPTIONS)
+                    extract = True
+            elif mode in ("create", "append"):
+                found = [archive_file]
+        elif name == "zip":
+            found = parse_zip_args(args)[3][:1]
+        elif name == "unzip":
+            letters, directory, index = "", None, 0
+            while index < len(args):
+                arg = args[index]
+                index += 1
+                if arg == "--":
+                    break
+                if is_short(arg):
+                    for position, char in enumerate(arg[1:], 1):
+                        if char == "d":
+                            directory = arg[position + 1:] or (args[index] if index < len(args) else "")
+                            index += 0 if arg[position + 1:] else 1
+                            break
+                        letters += char
+            found = [] if any(c in letters for c in "lpctvzZ") else [directory or "."]
+            extract = bool(found)
+        elif name in SEVENZIP:
+            words = operands_of(args)
+            if words[:1] in (["a"], ["u"]) and len(words) > 1:
+                found = [words[1]]
+            elif words[:1] in (["x"], ["e"]) and "-so" not in args:
+                found = [a[2:] for a in args if a.startswith("-o") and len(a) > 2] or ["."]
+                extract = True
+        elif name == "cpio":
+            values = "CDEFHIMOR"
+            if has_short(args, "o", values) or has_long(args, "create"):
+                found += option_values(args, "OF", ("file",), values)
+            if has_short(args, "p", values) or has_long(args, "pass-through"):
+                found += operands_of(args, values)[-1:]
+            if has_short(args, "i", values) or has_long(args, "extract"):
+                found += option_values(args, "D", ("directory",), values) or ["."]
+                extract = True
+        elif name == "xxd":  # its options are not getopt's (`-ps` is `-p`), so only the exact ones take a value
+            operands, index = [], 0
+            while index < len(args):
+                arg = args[index]
+                index += 1
+                if arg in XXD_VALUE_OPTIONS:
+                    index += 1
+                elif arg == "-" or not arg.startswith("-"):
+                    operands.append(arg)
+            found = operands[1:2]
+        elif name in EDITORS:
+            values = "cSuUiwWtT"
+            if any(a in ("-e", "-E", "-es", "-Es", "-s", "--headless") for a in args) or has_short(args, "eE", values) or name == "ex":
+                found = [a for a in operands_of(args, values) if not a.startswith("+")]
+        elif name == "rsync":
+            positional = [a for a in args if not a.startswith("-")]
+            found = [positional[-1]] if positional and not REMOTE_SPEC_RE.match(positional[-1]) else []
+        else:
+            return False
+        self.targets_of(found, cwd, name, replace, inplace, create=True, extract=extract)
+        return True
 
     def table_writer(self, name: str, spec: dict, args: list, cwd, replace) -> None:
         letters = spec.get("value_letters", "")
@@ -1162,8 +1365,12 @@ class _Scan:
                 paths.append(arg)
         install_dirs = name == "install" and any(o == "--directory" or (is_short(o) and "d" in o[1:]) for o in options)
         if name == "ln":
-            self.link_sources(paths if destination else paths[:-1], destination or (paths[-1] if paths else ""),
-                              cwd, any(o == "--symbolic" or (is_short(o) and "s" in o[1:]) for o in options))
+            symbolic = any(o == "--symbolic" or (is_short(o) and "s" in o[1:]) for o in options)
+            self.link_sources(paths if destination else paths[:-1], destination or (paths[-1] if paths else ""), cwd, symbolic)
+            if symbolic and len(paths) >= 2 and not destination:
+                self.alias(paths[0], paths[-1], cwd, symbolic=True)
+        if name == "mv" and len(paths) >= 2 and not destination:
+            self.alias(paths[0], paths[-1], cwd)
         if name == "cp":
             paths = [destination] if destination else paths[-1:]
         elif name in ("ln", "install") and len(paths) > 1 and not install_dirs:
@@ -1177,6 +1384,31 @@ class _Scan:
         for position, path in enumerate(paths):
             create = name not in ("rm", "rmdir") and (name != "mv" or position == len(paths) - 1)
             self.write(path, cwd, name, create=create, recursive=recursive, removal=name == "rm")
+
+    def alias(self, source: str, destination: str, cwd, symbolic: bool = False) -> None:
+        """``ln -s SOURCE DESTINATION`` or ``mv SOURCE DESTINATION``: later in the same command line DESTINATION stands for
+        SOURCE, which is read though it does not exist under that name yet."""
+        if cwd is None or _dynamic(source) or _dynamic(destination) or len(self.aliases) > 200:
+            return
+        try:
+            target = Path(os.path.expanduser(destination))
+            target = (target if target.is_absolute() else Path(cwd) / target).resolve()
+            origin = Path(os.path.expanduser(source))
+            base = target.parent if symbolic else Path(cwd)
+            origin = (origin if origin.is_absolute() else base / origin).resolve()
+        except (OSError, ValueError, RuntimeError):
+            return
+        if target.is_dir():
+            target = target / origin.name
+        self.aliases[target] = origin
+
+    def aliased(self, path: Path) -> list:
+        """``path`` and what it stands for through the aliases made so far."""
+        found = [path]
+        for key, origin in self.aliases.items():
+            if path == key or key in path.parents:
+                found.append(origin / path.relative_to(key))
+        return found
 
     def link_sources(self, sources: list, destination: str, cwd, symbolic: bool) -> None:
         """What a link points at counts as written: a link to a place outside the workspace lets a later write
@@ -1208,7 +1440,8 @@ class _Scan:
 
     def find(self, args: list, cwd, depth: int, following=None) -> None:
         exposure, acting = self.walk.find(args, cwd)
-        if following == "|" and not acting:
+        # -printf prints whatever its format says (an escape can spell any name), not the names the find walks
+        if following == "|" and not acting and not any(a in ("-printf", "-fprintf") for a in args):
             self.pending_find = exposure
         i = 0
         while i < len(args) and (args[i] in ("-H", "-L", "-P") or args[i].startswith("-O")):

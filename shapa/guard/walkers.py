@@ -75,6 +75,24 @@ def _dynamic(value) -> bool:
     return "$" in str(value) or "`" in str(value)
 
 
+_ESCAPE_RE = re.compile(r"\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|0?([0-7]{1,3})|(.))", re.S)
+_SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "\\": "\\"}
+
+
+def decode_escapes(text: str) -> str:
+    """``text`` as ``printf`` and ``echo -e`` print it: octal, hex and unicode escapes and the simple ones decoded."""
+    def one(match):
+        hexadecimal, unicode_, octal, other = match.groups()
+        if hexadecimal is not None:
+            return chr(int(hexadecimal, 16))
+        if unicode_ is not None:
+            return chr(int(unicode_, 16))
+        if octal is not None:
+            return chr(int(octal, 8) & 0xFF)
+        return _SIMPLE_ESCAPES.get(other, match.group(0))
+    return _ESCAPE_RE.sub(one, text)
+
+
 class Walkers:
     def __init__(self, scan):
         self.scan = scan
@@ -103,9 +121,10 @@ class Walkers:
     # -- the walk ----------------------------------------------------------------------------------------------
 
     def tree(self, root, *, follow=False, matches=None, token=True, exclude_names=(), exclude_dirs=(),
-             include_names=None, known=True, matches_rel=None):
+             include_names=None, known=True, matches_rel=None, visible=False):
         """(a secret file below root, or None; why the walk could not finish, or None). ``known``: the
-        credential files and directories under the home directory count when root is or holds one."""
+        credential files and directories under the home directory count when root is or holds one. ``visible``: the
+        walk of a tool that skips dot-files and dot-directories (rg and ag in their default mode)."""
         S = self.S
         try:
             real = Path(root).resolve(strict=False)
@@ -145,12 +164,14 @@ class Walkers:
                     dirs[:] = []
                     continue
                 visited.add(resolved)
-            dirs[:] = [d for d in dirs if d not in SKIP_DIRS
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (visible and d.startswith("."))
                        and not any(fnmatch.fnmatchcase(d.lower(), p) for p in exclude_dirs)]
             seen += len(files) + len(dirs)
             if seen > MAX_ENTRIES:
                 return None, f"more than {MAX_ENTRIES} entries"
             for name in files:
+                if visible and name.startswith("."):
+                    continue
                 full = os.path.join(current, name)
                 if secret_name(name, os.path.relpath(full, real) if matches_rel else "") and not excluded(name):
                     return full, None
@@ -160,11 +181,25 @@ class Walkers:
                         return full, None
         return None, None
 
+    def secret_files(self, root, limit: int = 2000) -> list:
+        """Every file below ``root`` whose name is a secret one (at most ``limit``), the way :meth:`tree` walks."""
+        S, found = self.S, []
+        for current, dirs, files in os.walk(root):
+            self.budget.check()
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            for name in files:
+                if S.is_secret_name(name) or S.is_token_name(name):
+                    found.append(os.path.join(current, name))
+                    if len(found) >= limit:
+                        return found
+        return found
+
     # -- archivers and copiers ---------------------------------------------------------------------------------
 
-    def sources(self, via: str, sources, cwd, follow: bool = False) -> None:
+    def sources(self, via: str, sources, cwd, follow: bool = False, hidden: bool = False) -> None:
         """A directory source is read whole; a pattern is expanded and each match is a source. An argument built by
-        shell expansion cannot be checked and is refused."""
+        shell expansion cannot be checked and is refused. ``hidden``: the tool expands wildcards itself (zip, 7z), and
+        its ``*`` matches a leading dot."""
         for source in sources:
             self.budget.check()
             if _dynamic(source):
@@ -175,14 +210,17 @@ class Walkers:
                 continue
             try:
                 target = self.resolve(source, cwd)
-                matches = (sorted(Path(m).resolve() for m in glob.glob(str(target))[:MAX_GLOB])
+                matches = (sorted(Path(m).resolve() for m in glob.glob(str(target), include_hidden=hidden)[:MAX_GLOB])
                            if glob.has_magic(str(target)) else [target])
             except (OSError, ValueError, RuntimeError):
                 continue
             for match in matches:
-                if match.is_dir():
-                    found, unknown = self.tree(match, follow=follow)
-                    self.report(via, match, found, unknown)
+                for variant in self.scan.aliased(match):
+                    if variant.is_dir():
+                        found, unknown = self.tree(variant, follow=follow)
+                        self.report(via, variant, found, unknown)
+                    elif hidden and (self.S.is_secret_name(variant.name) or self.S.is_token_name(variant.name)):
+                        self.report(via, variant, str(variant), None)
 
     def list_file(self, via: str, why: str | None = None) -> None:
         self.scan.facts.append(Fact("secret.names_unknown", {
@@ -198,8 +236,10 @@ class Walkers:
                 self.sources(name, members, cwd, follow=info["deref"])
         elif name == "zip":
             recursive, patterns, follows, operands = parse_zip_args(args)
+            if operands:
+                self.sources("zip", operands[1:] if recursive else [o for o in operands[1:] if glob.has_magic(o)], cwd,
+                             follow=follows, hidden=True)
             if operands and recursive:
-                self.sources("zip", operands[1:], cwd, follow=follows)
                 if patterns and cwd is not None and any(self.could_match(Path(p).name, True, kind)
                                                        for p in operands[1:] for kind in ("env", "token")):
                     found, unknown = self.tree(cwd, follow=follows)
@@ -235,7 +275,7 @@ class Walkers:
             if any(a.startswith(("-i@", "-ir@")) for a in args) or any(w.startswith("@") for w in words[1:]):
                 self.list_file(name)
             if words[:1] in (["a"], ["u"]):
-                self.sources(name, words[2:], cwd, follow="-snl" not in args)
+                self.sources(name, words[2:], cwd, follow="-snl" not in args, hidden=True)
         elif name == "pax":
             values = "bfoxspEGTU"
             if has_short(args, "w", values):
@@ -332,8 +372,11 @@ class Walkers:
         return files, dirs, includes
 
     def grep(self, name: str, args: list, cwd) -> None:
-        if not self.grep_recurses(name, args):
+        recursive = self.grep_recurses(name, args)
+        if not recursive and name not in ("rg", "ag"):
             return
+        # rg and ag read the whole tree below their path by default, except what is hidden or ignored
+        visible = not recursive
         paths = self.scan.file_operands(name, args)
         files, dirs, includes = self.grep_filters(args)
         follow = self.grep_follows(name, args)
@@ -341,7 +384,8 @@ class Walkers:
         if cwd is None and not paths:
             self.dynamic(name, "the working directory")
         for target in targets:
-            found, unknown = self.tree(target, follow=follow, exclude_names=files, exclude_dirs=dirs, include_names=includes)
+            found, unknown = self.tree(target, follow=follow, exclude_names=files, exclude_dirs=dirs, include_names=includes,
+                                       visible=visible)
             self.report(name, target, found, unknown)
 
     # -- find --------------------------------------------------------------------------------------------------
@@ -490,6 +534,16 @@ class Walkers:
         if not fed_by:
             return
         name, args, cwd = fed_by
+        if name == "find" and any(a in ("-printf", "-fprintf") for a in args):
+            self.scan.facts.append(Fact("secret.names_unknown", {
+                "via": "find -printf | xargs", "why": "reads names that the find's format spells, which can name a secret file"}))
+        if name in ("echo", "printf"):
+            # a backslash escape can spell any name (printf '\056env'); each word of the decoded text is a name
+            for arg in args:
+                for word in decode_escapes(arg).split():
+                    if word != arg:
+                        self.scan.secret(word, cwd, f"{name} | xargs")
+                        self.scan.path_secrets(word, cwd, f"{name} | xargs", directories=True)
         if name in ("ls", "dir", "vdir") and (has_short(args, "aA") or has_long(args, "all") or has_long(args, "almost-all")):
             self.scan.facts.append(Fact("secret.names_unknown", {
                 "via": f"{name} | xargs", "why": "reads the hidden files that the listing shows, which can name a secret file"}))

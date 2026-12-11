@@ -52,6 +52,7 @@ class Event:
     protected: tuple[str, ...] = ()  # files no write may touch, resolved
     search: tuple | None = None  # search kind: (the directory it walks, the name patterns that narrow it)
     web: dict | None = None      # web and mcp kinds: the tool's input, as sent
+    texts: tuple[str, ...] = ()  # write kind: the text it writes (a file's content, a replacement, an edit's parts)
 
 
 # Tool name (lower case) -> kind, per harness. Lower case because OpenCode names tools in lower case and the
@@ -203,6 +204,17 @@ def default_roots(cwd: str) -> tuple[str, ...]:
     return (str(root.resolve()),)
 
 
+TEXT_KEYS = ("content", "new_string", "old_string", "new_source", "source", "file_text", "new_str", "old_str", "text")
+
+
+def _written_texts(data: dict) -> tuple[str, ...]:
+    found = [data[key] for key in TEXT_KEYS if isinstance(data.get(key), str)]
+    for edit in data.get("edits") or ():
+        if isinstance(edit, dict):
+            found += [edit[key] for key in ("new_string", "old_string") if isinstance(edit.get(key), str)]
+    return tuple(found)
+
+
 def normalize(harness: str, payload) -> Event:
     """The event a payload describes, with the roots a write may land in and the files no write may touch."""
     event = _normalize(harness, payload)
@@ -232,9 +244,9 @@ def _normalize(harness: str, payload) -> Event:
     if kind == "other" and isinstance(data, dict) and isinstance(data.get("command", data.get("cmd")), (str, list)):
         kind = "shell"  # a tool this table does not know that is handed a command line is read as a shell
     if kind in ("other", "mcp"):
-        found = _mcp_paths(data) if kind == "mcp" and isinstance(data, dict) else ()
+        found = _mcp_paths(data) if isinstance(data, dict) else ()
         return Event(harness, name, kind, cwd, default_roots(cwd), paths=found, session=session,
-                     web=data if kind == "mcp" and isinstance(data, dict) else None)
+                     web=data if isinstance(data, dict) else None)
     if data is None:
         data = {}
     if not isinstance(data, dict):
@@ -253,7 +265,8 @@ def _normalize(harness: str, payload) -> Event:
             raise Malformed("write call without a path")
         if not all(paths):
             raise Malformed("write call with an empty path")
-        return Event(harness, name, "write", cwd, default_roots(cwd), paths=paths, patch=patch, session=session)
+        return Event(harness, name, "write", cwd, default_roots(cwd), paths=paths, patch=patch, session=session,
+                     texts=_written_texts(data))
     glob_tool = name.lower() in GLOB_TOOLS
     keys = READ_PATH_KEYS + READ_GLOB_KEYS + (("pattern",) if glob_tool else ())
     search = None

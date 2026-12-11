@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from types import SimpleNamespace
 
+from shapa.guard.packs import PackError
+
 from shapa.guard.event import Event
 from shapa.guard.facts import Budget, Fact, resolve
 from shapa.guard.scope import is_protected
@@ -70,9 +72,34 @@ def analyze_reads(event: Event, budget: Budget) -> list[Fact]:
     return facts
 
 
+def content_facts(event: Event, budget: Budget) -> list[Fact]:
+    """The text a write puts in a file (or a patch carries) against the ``content_deny`` patterns of the packs: code that
+    would undo a protection the guard keeps (for example redirect shapa's memory directory)."""
+    table = budget.tables.get("content_deny")
+    if table is None:
+        raise PackError("the content_deny table is missing from the policy packs")
+    if "patterns" not in budget.cache:
+        compiled = []
+        for entry in table.get("patterns", []):
+            if not isinstance(entry, dict) or set(entry) != {"regex", "why"}:
+                raise PackError("content_deny: patterns holds {regex, why} tables")
+            try:
+                compiled.append((re.compile(entry["regex"]), str(entry["why"])))
+            except re.error as error:
+                raise PackError(f"content_deny: {entry['regex']!r} does not compile ({error})") from None
+        budget.cache["patterns"] = compiled
+    found, path = [], (event.paths[0] if event.paths else "")
+    for text in (*event.texts, *([event.patch] if event.patch else [])):
+        budget.check()
+        for pattern, why in budget.cache["patterns"]:
+            if pattern.search(text):
+                found.append(Fact("file.content", {"path": path, "why": why}))
+    return found
+
+
 def analyze(event: Event, budget: Budget) -> list[Fact]:
     secrets = Secrets(budget.tables)
-    facts = []
+    facts = content_facts(event, budget)
     for raw in event.paths:
         budget.check()
         facts.append(_write(event, raw))

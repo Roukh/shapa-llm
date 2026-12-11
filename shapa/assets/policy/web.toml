@@ -40,7 +40,7 @@ secret_pages = [
   'dashboard\.clerk\.com/[^\s]*api-keys',
   'app\.clickup\.com/[^\s]*settings/apps',
   '(www\.)?firecrawl\.dev/[^\s]*api-keys',
-  '([a-z0-9-]+\.)?posthog\.com/project/[^/\s]+/settings',
+  '(?<![a-z0-9-])(?:[a-z0-9-]+\.)?posthog\.com/project/[^/\s]+/settings',
   'console\.twilio\.com',
   'resend\.com/api-keys',
   'console\.neon\.tech/[^\s]*(connect|connection)',
@@ -69,7 +69,7 @@ clerk = ['list_organizations']
 
 [[rule]]
 id = "web.refused"
-kind = ["web", "mcp"]
+kind = ["web", "mcp", "other"]
 fact = "web.refused"
 decision = "deny"
 reason = "{why}"

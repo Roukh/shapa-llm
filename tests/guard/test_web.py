@@ -439,3 +439,18 @@ def test_the_post_hook_command_exits_zero_with_the_body_on_stdout_and_refuses_a_
                          capture_output=True, text=True, env=env, cwd=str(world["root"]))
     assert bad.returncode == 2 and bad.stdout == ""
     assert hook.run_post("claude", b"x" * (hook.MAX_POST_INPUT + 1)).stdout.find(web.WITHHELD_NOTICE) != -1
+
+
+def test_a_long_run_of_letters_and_digits_does_not_stall_the_redaction(world):
+    import time
+    padded = ("a1" * 100_000) + " tail"
+    started = time.monotonic()
+    out = post(world, "mcp__x__read", {}, [{"type": "text", "text": padded}])
+    assert out is None and time.monotonic() - started < 2.0
+
+
+def test_the_tab_store_is_trimmed_to_its_cap_oldest_first(world):
+    tabs = {f"s:{n}": {"known": True, "secret": False, "host_hash": None, "updated_at": 1000 + n} for n in range(web.MAX_TABS + 50)}
+    web.save_tabs({k: {**v, "updated_at": __import__("time").time() - (web.MAX_TABS + 50 - n)} for n, (k, v) in enumerate(tabs.items())})
+    kept = json.loads((world["state"] / "web-tabs.json").read_text())
+    assert len(kept) == web.MAX_TABS and "s:0" not in kept and f"s:{web.MAX_TABS + 49}" in kept

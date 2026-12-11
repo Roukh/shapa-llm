@@ -94,11 +94,17 @@ class Secrets:
         self.dirs: set[Path] = set()
         for entry in locations["home"]:
             (self.dirs if entry.endswith("/") else self.files).add(self._resolved(here / entry.rstrip("/")))
-        config = Path(os.environ["XDG_CONFIG_HOME"]).expanduser() if os.environ.get("XDG_CONFIG_HOME") else here / ".config"
-        data = Path(os.environ["XDG_DATA_HOME"]).expanduser() if os.environ.get("XDG_DATA_HOME") else here / ".local" / "share"
-        for base, key in ((config, "config"), (data, "data")):
-            for entry in locations[key]:
-                self.files.add(self._resolved(base / entry))
+        # the default places and, when set, the ones the XDG variables name: a program that ignores the variable
+        # still finds the file at the default
+        configs = [here / ".config"] + ([Path(os.environ["XDG_CONFIG_HOME"]).expanduser()] if os.environ.get("XDG_CONFIG_HOME") else [])
+        datas = [here / ".local" / "share"] + ([Path(os.environ["XDG_DATA_HOME"]).expanduser()] if os.environ.get("XDG_DATA_HOME") else [])
+        for bases, key in ((configs, "config"), (datas, "data")):
+            for base in bases:
+                for entry in locations[key]:
+                    self.files.add(self._resolved(base / entry))
+        # an argument built by shell expansion that ends like one of these is refused: its directory is unknown
+        self.dynamic_suffixes = tuple(entry.lower() for key in ("config", "data") for entry in locations[key])
+        self.dynamic_names = frozenset(name.lower() for name in locations.get("dynamic_names", []))
         self.token_dirs: set[Path] = set()
         for base in (here / locations["token_dir"], *( [Path(os.environ["SHAPA_REMOTE_DIR"]).expanduser()]
                                                        if os.environ.get("SHAPA_REMOTE_DIR") else [])):
@@ -271,9 +277,10 @@ class Secrets:
             return True
         return (cwd is not None and self.is_secret_name(real.name)) or self.is_secret_path(real)
 
-    def reference_hits(self, value, cwd, *, directories: bool) -> bool:
+    def reference_hits(self, value, cwd, *, directories: bool, match_glob: bool = True) -> bool:
         """Path test for any command's argument: a secret file or, with ``directories``, a secret directory
-        reference. Globs are matched on disk."""
+        reference. Globs are matched on disk; a piece of a larger argument is matched literally (a ``*`` quoted in
+        SQL is no glob)."""
         text = str(value).strip("'\"")
         if not text or "$" in text or "`" in text or len(text) > MAX_TEXT or "\0" in text:
             return False
@@ -284,7 +291,8 @@ class Secrets:
             target = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
             if self.proc_text(str(target)) or self.proc_chain(target):
                 return True
-            matches = [Path(m).resolve() for m in glob.glob(str(target))[:MAX_GLOB]] if glob.has_magic(str(target)) else []
+            matches = [Path(m).resolve() for m in glob.glob(str(target))[:MAX_GLOB]] \
+                if match_glob and glob.has_magic(str(target)) else []
             real = target.resolve(strict=False)
         except (OSError, ValueError, RuntimeError):
             return False

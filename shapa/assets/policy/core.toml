@@ -4,6 +4,19 @@
 name = "core"
 version = 1
 
+# Text a write may not carry: `regex` is searched in the content, replacement strings and patch of a file tool.
+[tables.content_deny]
+patterns = [
+  { regex = 'set_memory_dir\s*\(', why = "redirecting shapa's memory directory (set_memory_dir) is blocked; the global wiki stays where the operator configured it" },
+]
+
+[[rule]]
+id = "core.content-denied"
+kind = ["write", "shell"]
+fact = "file.content"
+decision = "deny"
+reason = "{why}."
+
 [[rule]]
 id = "core.write-outside-roots"
 kind = ["write", "shell"]

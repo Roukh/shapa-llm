@@ -28,13 +28,14 @@ harness_config = [
   "*/.gemini/settings.json", "*/.gemini/hooks/*",
   "*/.cursor/mcp.json", "*/.cursor/hooks.json", "*/.cursor/hooks/*",
   "*/.vscode/mcp.json", "*/.vscode/tasks.json",
-  "*/opencode.json", "*/opencode.jsonc", "*/.opencode/*",
+  "*/opencode.json", "*/opencode.jsonc", "*/.opencode", "*/.opencode/*",
+  "*/.claude/hooks", "*/.codex/hooks", "*/.gemini/hooks", "*/.cursor/hooks", "*/.grok/hooks",
   "*/.grok/settings.json", "*/.grok/hooks/*",
 ]
 git_exec = [
-  "*/.git/config", "*/.git/config.worktree", "*/.git/hooks/*", "*/.git/info/attributes",
+  "*/.git/config", "*/.git/config.worktree", "*/.git/hooks", "*/.git/hooks/*", "*/.git/info/attributes",
   "*/.git/worktrees/*/config.worktree", "*/.git/modules/*/config", "*/.git/modules/*/hooks/*",
-  "*/.husky/*", "*/.githooks/*",
+  "*/.husky", "*/.husky/*", "*/.githooks", "*/.githooks/*",
 ]
 
 [[rule]]

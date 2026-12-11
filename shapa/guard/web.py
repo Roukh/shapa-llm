@@ -105,8 +105,8 @@ class Rules:
                                                 [re.compile(s, re.I) for s in root.get("safe_subpaths", [])]))
             except (re.error, KeyError, TypeError) as error:
                 raise PackError(f"table {key}: a url pattern does not compile ({error})") from None
-            self.denied_tools |= set(table.get("denied_tools", []))
-            self.allowed_tools |= set(table.get("allowed_tools", []))
+            self.denied_tools |= {t.lower() for t in table.get("denied_tools", [])}
+            self.allowed_tools |= {t.lower() for t in table.get("allowed_tools", [])}
             self.keywords += list(table.get("denied_keywords", []))
             self.isolated |= {s.lower() for s in table.get("isolated_servers", [])}
             self.deny_servers |= {s.lower() for s in table.get("deny_servers", [])}
@@ -180,10 +180,21 @@ def split_mcp(harness: str, tool: str):
     return (match.group(1), match.group(2)) if match else (None, tool or "")
 
 
+def mcp_splits(harness: str, tool: str) -> list:
+    """Every ``(server, short name)`` a tool name may be. Claude, Codex and Gemini mark an MCP tool (``mcp__server__tool``),
+    OpenCode names it ``server_tool`` with no marker and an underscore in either part, so each split is a candidate."""
+    server, short = split_mcp(harness, tool)
+    if server is not None:
+        return [(server, short)]
+    if harness == "opencode" and tool and "_" in tool:
+        return [(tool[:i], tool[i + 1:]) for i, char in enumerate(tool) if char == "_" and 0 < i < len(tool) - 1][:8]
+    return []
+
+
 def is_denied_tool(server, short: str, rules: Rules) -> bool:
     if server is None:
         return False
-    canonical = f"mcp__{server}__{short}"
+    canonical = f"mcp__{server}__{short}".lower()
     if canonical in rules.allowed_tools:
         return False
     if canonical in rules.denied_tools:
@@ -299,9 +310,12 @@ def analyze(event, budget: Budget) -> list:
     """Web tools (a fetch) and MCP tools."""
     rules = Rules(budget.tables)
     data = event.web if isinstance(event.web, dict) else {}
-    server, short = split_mcp(event.harness, event.tool)
+    splits = mcp_splits(event.harness, event.tool)
+    server, short = splits[0] if splits else (None, event.tool)
+    if event.harness == "opencode" and splits and split_mcp("opencode", event.tool)[0] is None:
+        short = event.tool  # no marker: the words the checks look for may be in either part of the name
     budget.check()
-    if is_denied_tool(server, short, rules):
+    if any(is_denied_tool(candidate, name, rules) for candidate, name in splits):
         return [_refuse(event.tool, f"Denied MCP tool '{event.tool}': it matches the secret-reader blocklist.")]
     if event.kind == "web":
         for key in ("url", "uri"):
@@ -479,9 +493,23 @@ def is_image_block(node) -> bool:
     return any(isinstance(node.get(k), str) and node[k].startswith("image/") for k in ("mimeType", "media_type", "mime_type"))
 
 
+URL_IN_TEXT_RE = re.compile(r"(?:https?|file)://[^\s\"'<>]{1,2000}", re.I)
+SHORT_TEXT = 4096
+
+
+def text_touches_secret_url(text: str, rules: Rules) -> bool:
+    """A string is a URL or holds one. A long text is read for the URLs it spells with a scheme, plus its first
+    characters whole: a page's text is not matched as one URL (a long run of letters and digits made that take a minute)."""
+    if len(text) <= SHORT_TEXT:
+        return is_secret_url(text, rules)
+    if is_secret_url(text[:SHORT_TEXT], rules):
+        return True
+    return any(is_secret_url(url, rules) for url in URL_IN_TEXT_RE.findall(text)[:500])
+
+
 def touches_secret_url(node, rules: Rules) -> bool:
     if isinstance(node, str):
-        return is_secret_url(node, rules)
+        return text_touches_secret_url(node, rules)
     if isinstance(node, dict):
         return any(touches_secret_url(v, rules) for v in node.values())
     if isinstance(node, list):

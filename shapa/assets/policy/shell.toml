@@ -141,6 +141,20 @@ positionals = 0
 value_options = ["-u", "-C"]
 positionals = 0
 
+# Commands that run another command with the operator's secrets in its environment, outside the sandbox. `commands`:
+# the words that start one (`shapa env run [options] -- COMMAND`); `scripts`: a script name that is one (a private
+# pack names the operator's own); `dir_options`: options that name a directory (checked like a write target, so it
+# stays in scope), `cwd_options` of them also move the wrapped command's working directory; `operator_only`:
+# command names that stay operator actions when run with secrets (they act on live services or the machine);
+# `package_managers` with `publish_verbs` likewise. More runners: a `secret_runners_NAME` table in a private pack.
+[tables.secret_runners]
+commands = [["shapa", "env", "run"]]
+dir_options = ["--dir", "--cwd"]
+cwd_options = ["--cwd"]
+operator_only = ["gh", "vercel", "netlify", "fly", "flyctl", "heroku", "wrangler", "supabase", "terraform", "pulumi", "aws", "gcloud", "az", "doctl", "kubectl", "helm", "psql", "pg_dump", "pg_restore", "dropdb", "createdb", "mysql", "mongosh", "mongo", "redis-cli", "prisma", "drizzle-kit", "knex", "sequelize", "git", "sudo", "su", "doas", "pkexec", "crontab", "systemctl", "shutdown", "reboot", "poweroff", "halt", "kill", "pkill", "killall", "mount", "umount"]
+package_managers = ["npm", "pnpm", "yarn", "bun"]
+publish_verbs = ["publish", "unpublish", "deprecate", "owner", "access", "dist-tag", "token"]
+
 # Container CLIs: a bind mount gives the container the same read and write reach as the agent has on that host path.
 [tables.container_clis]
 names = ["docker", "podman", "docker-compose", "nerdctl"]
