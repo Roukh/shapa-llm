@@ -21,12 +21,6 @@ const clearAttempts = () => sql((s) => {
   s.exec(`DELETE FROM attempts`);
   s.exec(`UPDATE totp SET strikes = 0, strike_ts = 0, locked_until = 0, day_start = 0, day_fails = 0`);
 });
-/** Open or close the enrolment window (the Worker variable SHAPA_TOTP_ENROLL) on the running store. */
-const setEnrol = (value: string | undefined) => runInDurableObject(stub(), (instance) => {
-  const e = (instance as unknown as { env: Record<string, string | undefined> }).env;
-  if (value === undefined) delete e["SHAPA_TOTP_ENROLL"];
-  else e["SHAPA_TOTP_ENROLL"] = value;
-});
 let ipN = 0;
 const ip = () => `198.51.100.${(++ipN % 250) + 1}`;
 const events = async (device?: string) => (await send("GET", `/admin/events?limit=500${device ? `&device=${device}` : ""}`, { token: OWNER })).body.events as { event: string; device: string; ip: string; country: string; asn: string; detail: string; ua: string; ts: string }[];
@@ -111,12 +105,11 @@ describe("TOTP (RFC 6238): the code", () => {
 describe("TOTP: enrolment (the seed is shown once and kept only sealed)", () => {
   it("enrols with the owner key, confirms with the first code, and replaces a seed only with a current code", async () => {
     await sql((s) => s.exec(`DELETE FROM totp`));
-    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: false, pending: false, key_configured: true, enroll_open: false });
+    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: false, pending: false, key_configured: true });
     expect((await send("POST", "/admin/totp/enroll", {})).status).toBe(401);
     expect((await send("POST", "/admin/totp/enroll", { token: "wrong-key" })).status).toBe(401);
 
     const logs = [vi.spyOn(console, "log"), vi.spyOn(console, "warn"), vi.spyOn(console, "error"), vi.spyOn(console, "info")];
-    await setEnrol("open"); // the first enrolment needs the window the Worker's owner opens (SHAPA_TOTP_ENROLL=open)
     const r = await send("POST", "/admin/totp/enroll", { token: OWNER });
     expect(r.status).toBe(200);
     expect(r.headers.get("cache-control")).toBe("no-store");
@@ -124,7 +117,7 @@ describe("TOTP: enrolment (the seed is shown once and kept only sealed)", () => 
     expect(r.body.uri).toBe(otpauthUri(r.body.secret, "shapa.test"));
     const seed = b32decode(r.body.secret);
     expect(seed.length).toBe(20);
-    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: false, pending: true, key_configured: true, enroll_open: true });
+    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: false, pending: true, key_configured: true });
 
     // nothing asks for a code before one is enrolled
     expect((await send("POST", "/admin/devices", { token: OWNER, noTotp: true, headers: { "x-shapa-totp": "123456" }, body: { name: "x", scopes: ["read"] } })).status).toBe(503);
@@ -132,7 +125,7 @@ describe("TOTP: enrolment (the seed is shown once and kept only sealed)", () => 
     expect((await send("POST", "/admin/totp/confirm", { token: OWNER, body: { code: "000000" } })).status).toBe(401);
     const first = await totpCode(seed, stepOf(Date.now()));
     expect((await send("POST", "/admin/totp/confirm", { token: OWNER, body: { code: first } })).status).toBe(200);
-    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: true, pending: false, key_configured: true, enroll_open: true });
+    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: true, pending: false, key_configured: true });
 
     // the stored row holds the seal, never the seed in any form
     const row1 = (await sql((s) => s.exec(`SELECT * FROM totp`).toArray()))[0]!;
@@ -160,7 +153,6 @@ describe("TOTP: enrolment (the seed is shown once and kept only sealed)", () => 
     const seen = JSON.stringify([...logs.flatMap((l) => l.mock.calls), (await send("GET", "/admin/devices", { token: OWNER })).text, JSON.stringify(await events()), (await send("GET", "/admin/totp", { token: OWNER })).text]);
     for (const secret of [r.body.secret, again.body.secret, TOTP_KEY]) expect(seen).not.toContain(secret);
     logs.forEach((l) => l.mockRestore());
-    await setEnrol(undefined);
     await enrolTotp(); // the other tests use the RFC seed
   });
 });
@@ -175,13 +167,9 @@ describe("TOTP: recovery from a lost authenticator", () => {
     const lost = await send("POST", "/admin/devices", { token: OWNER, noTotp: true, headers: { "x-shapa-totp": await codeAt() }, body: { name: "x", scopes: ["read"] } });
     expect(lost.status).toBe(503);
     expect(lost.body.error.message).toMatch(/cannot be read with this SHAPA_TOTP_KEY/);
-    const consent = await send("GET", "/admin/totp", { token: OWNER });
-    expect(consent.body.enrolled).toBe(true);
-    // the owner key alone does not: the Worker's owner opens the window (SHAPA_TOTP_ENROLL=open) for this, and closes it after
-    expect((await send("POST", "/admin/totp/enroll", { token: OWNER })).status).toBe(403);
-    await setEnrol("open");
+    // a seed this Worker cannot open is not an enrolled one, so the CLI asks for no code to replace it
+    expect((await send("GET", "/admin/totp", { token: OWNER })).body.enrolled).toBe(false);
     const again = await send("POST", "/admin/totp/enroll", { token: OWNER });
-    await setEnrol(undefined);
     expect(again.status).toBe(200);
     const seed = b32decode(again.body.secret);
     expect((await send("POST", "/admin/totp/confirm", { token: OWNER, body: { code: await totpCode(seed, stepOf(Date.now())) } })).status).toBe(200);

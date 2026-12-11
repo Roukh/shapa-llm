@@ -14,8 +14,8 @@ Six steps, in order. Each is idempotent, each reports ``done``, ``skipped`` (wit
                harness prompts (``shapa harness install``, which keeps each harness's stored mode).
 3. ``wikis``   ``shapa upgrade`` every trusted registered wiki, a check first, then the mechanical changes.
 4. ``worker``  only with a ``hosted/`` directory, a Wrangler config and Cloudflare credentials: create a missing
-               Worker secret, deploy, and when the server has no second factor, run the enrolment window
-               (deploy open, ``shapa remote totp enroll``, deploy closed - the close always runs).
+               Worker secret, deploy, and when the server has no second factor, run
+               ``shapa remote totp enroll`` at the terminal.
 5. ``sync``    ``shapa remote sync`` for every trusted wiki that already has a sync state.
 6. ``doctor``  ``shapa doctor``.
 
@@ -47,9 +47,7 @@ import json
 import os
 import re
 import secrets as _secrets
-import shlex
 import shutil
-import signal
 import stat as _stat
 import subprocess
 import sys
@@ -74,19 +72,12 @@ CONFIRM_TTL = 300
 _TOKEN = re.compile(r"^[0-9a-f]{32}$")
 OWNER_KEY = "SHAPA_OWNER_KEY"
 TOTP_KEY = "SHAPA_TOTP_KEY"
-ENROLL_NAME = "SHAPA_TOTP_ENROLL"
-ENROLL_VAR = f"{ENROLL_NAME}:open"
 #: Environment names (or prefixes) a child never inherits unless it is named in ``keep``.
 _SECRET_ENV = (OWNER_KEY, "SHAPA_TOTP_", "CLOUDFLARE_", "CF_API_", "SHAPA_MCP_TOKEN", PRIOR_ENV, CONFIRM_ENV)
 #: What Wrangler authenticates with; every other secret stays out of its environment.
 WRANGLER_ENV = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL")
 MIN_SECRET = 32
 CONFIG_TIMEOUT = 900
-CLOSE_ATTEMPTS = 3
-#: A deploy returns before the Durable Object serves the new version, so the enrolment waits for the Worker to say
-#: its window is open: this long in all, asking this often.
-WINDOW_WAIT_S = 90
-WINDOW_POLL_S = 2
 #: Hosts the hooks of these harnesses are wired for by ``install.sh`` (the others only need their prompt).
 HOOK_HARNESSES = (("claude", "claude-code"), ("codex", "codex"), ("opencode", "opencode"))
 _SECRET_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -179,8 +170,6 @@ class Ctx:
     confirm: Callable[[str], bool] = lambda question: _ask(question)
     exec_fn: Callable[[str, list[str], dict], None] = lambda exe, argv, env: os.execve(exe, argv, env)
     cache: dict = field(default_factory=dict)
-    sleep: Callable[[float], None] = time.sleep
-    clock: Callable[[], float] = time.monotonic
 
     def clean(self, text, limit: int = 300) -> str:
         return self.redactor.clean(text, limit)
@@ -581,26 +570,6 @@ def required_secrets(hosted: Path) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def enroll_var_configs(hosted: Path) -> list[str]:
-    """The Wrangler configs in *hosted* that set ``SHAPA_TOTP_ENROLL`` in ``vars`` (top level, or in any
-    ``env.*``). Raises ValueError for a config that does not parse."""
-    found: list[str] = []
-    for fname in ("wrangler.jsonc", "wrangler.deploy.jsonc"):
-        path = hosted / fname
-        if not path.is_file():
-            continue
-        try:
-            conf = jsonc_loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"{fname} is not readable JSON with comments ({type(exc).__name__})") from None
-        envs = conf.get("env") if isinstance(conf, dict) else None
-        scopes = [conf, *(e for e in envs.values() if isinstance(e, dict))] if isinstance(envs, dict) \
-            else ([conf] if isinstance(conf, dict) else [])
-        if any(isinstance(s.get("vars"), dict) and ENROLL_NAME in s["vars"] for s in scopes):
-            found.append(fname)
-    return found
-
-
 def parse_secret_names(out: str) -> set[str] | None:
     """The names in ``wrangler secret list``'s JSON, or None when the output holds no such list."""
     dec = json.JSONDecoder()
@@ -643,8 +612,8 @@ def _put_secret(ctx: Ctx, hosted: Path, cfg: Path, name: str, value: str) -> Pro
     return _wr(ctx, hosted, ["secret", "put", name, "-c", cfg.name], input=value)
 
 
-def _deploy(ctx: Ctx, hosted: Path, cfg: Path, extra: list[str] | None = None) -> Proc:
-    return _wr(ctx, hosted, ["deploy", "-c", cfg.name, *(extra or [])])
+def _deploy(ctx: Ctx, hosted: Path, cfg: Path) -> Proc:
+    return _wr(ctx, hosted, ["deploy", "-c", cfg.name])
 
 
 def step_worker(ctx: Ctx) -> StepResult:
@@ -660,15 +629,6 @@ def step_worker(ctx: Ctx) -> StepResult:
         required = required_secrets(hosted)
     except ValueError as exc:
         return StepResult("worker", "failed", str(exc))
-    try:
-        opened = enroll_var_configs(hosted)
-    except ValueError as exc:
-        return StepResult("worker", "failed", str(exc))
-    if opened:
-        return StepResult("worker", "failed", (
-            f"{', '.join(opened)} set {ENROLL_NAME} in its own vars, so every deploy (the closing one too) "
-            f"would leave the enrolment window open: remove it; the window is opened only by this command's "
-            f"`--var {ENROLL_VAR}` and closed by the next deploy"))
     if o.dry_run:
         return StepResult("worker", "planned", details=[
             f"npm ci in hosted/ when node_modules is missing; Cloudflare credentials must be present "
@@ -676,8 +636,7 @@ def step_worker(ctx: Ctx) -> StepResult:
             f"checked at run time, skipped without them)",
             f"secrets: {', '.join(required)} must exist on the Worker (a missing one is created)",
             f"wrangler deploy -c {cfg.name}",
-            "if the server reports no second factor: deploy with the enrolment window open, "
-            "`shapa remote totp enroll` at the terminal, deploy closed (always)"])
+            "if the server reports no second factor: `shapa remote totp enroll` at the terminal"])
     details: list[str] = []
     if not (hosted / "node_modules" / ".bin" / "wrangler").exists():
         proc = ctx.runner.run(["npm", "ci", "--no-audit", "--no-fund"], cwd=hosted, env=ctx.child_env())
@@ -704,7 +663,7 @@ def step_worker(ctx: Ctx) -> StepResult:
         return StepResult("worker", "failed", f"wrangler deploy exited {deployed.rc}: {ctx.tail(deployed)}", details)
     details.append(f"deployed with {cfg.name}")
     url = o.url or (_WORKERS_DEV.search(deployed.out + deployed.err) or [None])[0] or _creds_url()
-    return _second_factor(ctx, hosted, cfg, url, details)
+    return _second_factor(ctx, url, details)
 
 
 def _creds_url() -> str | None:
@@ -729,7 +688,7 @@ def _create_secret(ctx: Ctx, hosted: Path, cfg: Path, name: str) -> str:
     return ""
 
 
-def _second_factor(ctx: Ctx, hosted: Path, cfg: Path, url: str | None, details: list[str]) -> StepResult:
+def _second_factor(ctx: Ctx, url: str | None, details: list[str]) -> StepResult:
     if not url:
         details.append("second factor not checked: no Worker URL (pass --url, or `shapa remote login URL`)")
         return StepResult("worker", "done", details=details)
@@ -749,122 +708,15 @@ def _second_factor(ctx: Ctx, hosted: Path, cfg: Path, url: str | None, details: 
     if not ctx.interactive:  # main() sets it from stdin AND stdout being terminals
         return StepResult("worker", "failed", "refused: no second factor is enrolled, and enrolment shows its seed "
                           "once, so it needs a terminal: run `shapa update` there", details)
-    if not (ctx.opts.yes or ctx.confirm("No second factor is enrolled. Open the enrolment window, enrol, "
-                                        "and close it again? [y/N] ")):
+    if not (ctx.opts.yes or ctx.confirm("No second factor is enrolled. Enrol one now? [y/N] ")):
         return StepResult("worker", "failed", "no second factor is enrolled and the enrolment was declined", details)
-    return _enrolment_window(ctx, hosted, cfg, url, owner, details)
-
-
-def _enrolment_window(ctx: Ctx, hosted: Path, cfg: Path, url: str, owner: str, details: list[str]) -> StepResult:
-    problems: list[str] = []
-    try:
-        opened = _deploy(ctx, hosted, cfg, ["--var", ENROLL_VAR])
-        if opened.rc != 0:
-            problems.append(f"deploying with the window open exited {opened.rc}: {ctx.tail(opened)}")
-        else:
-            details.append("enrolment window opened")
-            unready = _wait_for_window(ctx, url, owner)
-            if unready:
-                problems.append(unready)
-            else:
-                details.append("enrolment window reported open by the Worker")
-                env = ctx.child_env()
-                env[OWNER_KEY] = owner  # the child's environment, the one secret it needs: never argv
-                enrol = ctx.runner.run(shapa_argv("remote", "totp", "enroll", "--url", url), env=env, capture=False)
-                if enrol.rc != 0:
-                    problems.append(f"`shapa remote totp enroll` exited {enrol.rc}")
-                else:
-                    details.append("second factor enrolled")
-    finally:
-        closed = _close_window(ctx, hosted, cfg)
-        if closed.rc == 0:
-            details.append("enrolment window closed")
-            if _window_reported_open(ctx, url, owner):
-                details.append("the window may take a minute to close: the Worker still reports it open "
-                               "(`GET /admin/totp` shows `enroll_open`)")
-        else:
-            problems.append(f"{WINDOW_OPEN}: the closing deploy failed {CLOSE_ATTEMPTS} times "
-                            f"({ctx.tail(closed)}); run `{_close_command(hosted, cfg)}` now")
-    return StepResult("worker", "failed" if problems else "done", "; ".join(problems), details)
-
-
-def _read_window(ctx: Ctx, url: str, owner: str, timeout: float = 15) -> bool | str:
-    """Whether the Worker reports its enrolment window open, or the cleaned reason it could not say."""
-    try:
-        st = Client(check_url(url), owner, transport=remote.TRANSPORT).request("GET", "/admin/totp", timeout=timeout)
-    except RemoteError as exc:
-        return ctx.clean(exc) or "no answer"
-    return st.get("enroll_open") is True
-
-
-def _wait_for_window(ctx: Ctx, url: str, owner: str) -> str:
-    """"" once the Worker reports the window open; else why it did not. A deploy returns before the Durable Object
-    serves the new version (the enrolment reads the variable there), so enrolling at once can meet the old,
-    closed one. Bounded by the clock, every read has a timeout, and no read is allowed to end the wait early."""
-    deadline = ctx.clock() + WINDOW_WAIT_S
-    seen: bool | str = False
-    while True:
-        seen = _read_window(ctx, url, owner, timeout=max(1.0, min(15.0, deadline - ctx.clock())))
-        if seen is True:
-            return ""
-        if ctx.clock() >= deadline:
-            break
-        ctx.sleep(WINDOW_POLL_S)
-    why = f" (last answer: {seen})" if isinstance(seen, str) else ""
-    return f"the Worker did not report the enrolment window open within {WINDOW_WAIT_S} s{why}; nothing was enrolled"
-
-
-def _window_reported_open(ctx: Ctx, url: str, owner: str) -> bool:
-    try:
-        return _read_window(ctx, url, owner, timeout=10) is True
-    except Exception:  # noqa: BLE001 - an advisory read after the close, which already happened, never fails the run
-        return False
-
-
-WINDOW_OPEN = "THE ENROLMENT WINDOW MAY STILL BE OPEN"
-_HANDLED_SIGNALS = tuple(getattr(signal, n) for n in ("SIGINT", "SIGHUP", "SIGTERM") if hasattr(signal, n))
-
-
-def _close_command(hosted: Path, cfg: Path) -> str:
-    return f"cd {shlex.quote(str(hosted))} && npx wrangler deploy -c {shlex.quote(cfg.name)}"
-
-
-def _close_window(ctx: Ctx, hosted: Path, cfg: Path) -> Proc:
-    """The closing deploy, up to ``CLOSE_ATTEMPTS`` tries, that a second Ctrl-C, a hangup or a kill cannot stop
-    (the signals are ignored, and restored after; the children inherit that). Whatever still interrupts it
-    (a signal that came before the first was ignored, an exception) is announced with the exact command and
-    re-raised once the tries are done."""
-    saved = []
-    for sig in _HANDLED_SIGNALS:
-        try:
-            saved.append((sig, signal.signal(sig, signal.SIG_IGN)))
-        except (ValueError, OSError):  # not the main thread: nothing to ignore
-            pass
-    closed = Proc(1)
-    interrupted: BaseException | None = None
-    try:
-        for _ in range(CLOSE_ATTEMPTS):
-            try:
-                closed = _deploy(ctx, hosted, cfg)
-            except BaseException as exc:  # noqa: BLE001 - the window must not outlive the command
-                print(f"{WINDOW_OPEN}: the closing deploy was interrupted ({type(exc).__name__}); "
-                      f"if it does not finish, run `{_close_command(hosted, cfg)}` now", file=sys.stderr, flush=True)
-                interrupted = interrupted or exc
-                closed = Proc(1)
-                continue
-            if closed.rc == 0:
-                break
-    finally:
-        for sig, previous in saved:
-            try:
-                signal.signal(sig, previous)
-            except (ValueError, OSError):
-                pass
-    if interrupted is not None:
-        if closed.rc == 0:
-            print("the enrolment window is closed", file=sys.stderr, flush=True)
-        raise interrupted
-    return closed
+    env = ctx.child_env()
+    env[OWNER_KEY] = owner  # the child's environment, the one secret it needs: never argv
+    enrol = ctx.runner.run(shapa_argv("remote", "totp", "enroll", "--url", url), env=env, capture=False)
+    if enrol.rc != 0:
+        return StepResult("worker", "failed", f"`shapa remote totp enroll` exited {enrol.rc}", details)
+    details.append("second factor enrolled")
+    return StepResult("worker", "done", details=details)
 
 
 # --- 5. sync -------------------------------------------------------------------------------------------

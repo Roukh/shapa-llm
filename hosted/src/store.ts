@@ -44,8 +44,6 @@ export const STORE_NAME = "main";
 const NO_META: ReqMeta = { ip: "unknown", country: "", asn: "", ua: "" };
 /** The key the second factor's failure run is counted under, across every address (an address is never this). */
 const SEED_KEY = "totp:seed";
-/** What a refused enrolment says: the window is the Worker owner's to open, not the owner key's. */
-export const ENROLL_CLOSED_MESSAGE = "enrolment is closed: the Worker owner opens it with the variable SHAPA_TOTP_ENROLL=open (wrangler.jsonc vars, then deploy), enrols, and removes it again";
 const placeOf = (m: ReqMeta): string => (m.country || m.asn ? `${m.country}|${m.asn}` : "");
 
 /** What the first transaction of a code check counted, so the check can take it back. */
@@ -304,11 +302,15 @@ export class ShapaStore extends DurableObject<Env> {
 
   // --- the second factor --------------------------------------------------------------------
 
-  totpStatus(): Out<{ enrolled: boolean; pending: boolean; key_configured: boolean; enroll_open: boolean }> {
-    return this.tx(() => {
-      const r = this.ctx.storage.sql.exec(`SELECT seed, pending FROM totp WHERE id = 1`).toArray()[0];
-      return { enrolled: Boolean(r?.["seed"]), pending: Boolean(r?.["pending"]), key_configured: totpKeyConfigured(this.env as { SHAPA_TOTP_KEY?: string }), enroll_open: (this.env as { SHAPA_TOTP_ENROLL?: string }).SHAPA_TOTP_ENROLL === "open" };
-    });
+  /** `enrolled` means a seed this Worker can open: one sealed under a since-rotated key grants nothing and needs no code
+   *  to replace, so the CLI must not ask for one. */
+  async totpStatus(): Promise<Out<{ enrolled: boolean; pending: boolean; key_configured: boolean }>> {
+    const key = (this.env as { SHAPA_TOTP_KEY?: string }).SHAPA_TOTP_KEY;
+    const keyed = totpKeyConfigured(this.env as { SHAPA_TOTP_KEY?: string }) && key !== undefined;
+    const r = this.ctx.storage.sql.exec(`SELECT seed, pending FROM totp WHERE id = 1`).toArray()[0];
+    const seed = String(r?.["seed"] ?? "");
+    const enrolled = seed !== "" && (key === undefined || !keyed || (await openSeed(key, seed)) !== null);
+    return this.tx(() => ({ enrolled, pending: Boolean(r?.["pending"]), key_configured: keyed }));
   }
 
   /** Check a one-time code against the active seed or the pending one. The attempt is COUNTED in the first transaction,
@@ -411,16 +413,14 @@ export class ShapaStore extends DurableObject<Env> {
       return { ok: false, code: "unavailable", message: "the second factor is not configured on this server (set the secret SHAPA_TOTP_KEY, 32 or more characters)" };
     }
     // An enrolled seed that this Worker can read is replaced only by someone holding a current code. With none (the first
-    // enrolment, a seed sealed under a key since rotated, or a pending seed left waiting) the owner key alone would do, and
-    // so would anyone who learned it: so then the Worker's owner opens a window with a variable and closes it again.
+    // enrolment, a seed sealed under a key since rotated, or a pending seed left waiting) the owner key, which the route has
+    // already checked, is the only factor there is: no code exists yet to ask for.
     const row = this.ctx.storage.sql.exec(`SELECT seed, pending FROM totp WHERE id = 1`).toArray()[0];
     const held = String(row?.["seed"] ?? "");
     const waiting = String(row?.["pending"] ?? "");
     if (held !== "" && (await openSeed(key, held)) !== null) {
       const chk = await this.checkCode("seed", code, meta);
       if (!chk.ok) return chk;
-    } else if ((this.env as { SHAPA_TOTP_ENROLL?: string }).SHAPA_TOTP_ENROLL !== "open") {
-      return { ok: false, code: "forbidden", message: ENROLL_CLOSED_MESSAGE };
     }
     const seed = newSeed();
     const sealed = await sealSeed(key, seed);

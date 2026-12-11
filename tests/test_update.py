@@ -1,4 +1,4 @@
-"""``shapa update``: the plan, each step, the trust gate, the enrolment window, and that no secret leaks.
+"""``shapa update``: the plan, each step, the trust gate, the enrolment, and that no secret leaks.
 
 Every external command (uv, bash, npx/wrangler, npm, the doctor child) goes through a fake runner and the hosted
 API through a fake transport, so nothing here installs, deploys or reaches a network.
@@ -6,8 +6,6 @@ API through a fake transport, so nothing here installs, deploys or reaches a net
 
 import json
 import os
-import shlex
-import signal
 import sys
 import time
 from pathlib import Path
@@ -111,13 +109,8 @@ def checkout(tmp_path):
 def make_ctx(cwd, runner=None, *, environ=None, interactive=False, found=("uv", "npx", "node", "bash", "jq", "shapa"),
              confirm=True, exec_calls=None):
     env = {"PATH": "/usr/bin", **(environ or {})}
-    now = {"t": 0.0}
-
-    def sleep(seconds):  # the poll never really waits: the fake clock moves instead
-        now["t"] += seconds
-
     ctx = update.Ctx(update.Opts(), Path(cwd), update.Redactor(env), runner=runner or good_runner(),
-                     environ=env, interactive=interactive, sleep=sleep, clock=lambda: now["t"],
+                     environ=env, interactive=interactive,
                      which=lambda n: f"/fake/bin/{n}" if n in found else None,
                      prompt_secret=lambda label: None, confirm=lambda q: confirm,
                      exec_fn=(lambda exe, argv, e: exec_calls.append((exe, argv, e))) if exec_calls is not None
@@ -137,19 +130,13 @@ def report(capsys):
 
 @pytest.fixture
 def fake_transport(monkeypatch):
-    """The hosted API: GET /admin/totp answers from ``state``; every request is kept. ``enroll_open`` is a bool, or
-    a function of the number of status reads so far (a rollout that takes a while); None from it is a 503."""
-    state = {"enrolled": True, "pending": False, "key_configured": True, "enroll_open": True, "seen": []}
+    """The hosted API: GET /admin/totp answers from ``state``; every request is kept."""
+    state = {"enrolled": True, "pending": False, "key_configured": True, "seen": []}
 
     def transport(method, url, headers, body, timeout):
         state["seen"].append((method, url, dict(headers)))
         if method == "GET" and url.endswith("/admin/totp"):
-            state["reads"] = state.get("reads", 0) + 1
-            flag = state["enroll_open"]
             body = {k: state[k] for k in ("enrolled", "pending", "key_configured")}
-            body["enroll_open"] = flag(state["reads"]) if callable(flag) else flag
-            if body["enroll_open"] is None:
-                return 503, {}, b'{"error":{"code":"unavailable","message":"rolling over"}}'
             return 200, {}, json.dumps(body).encode()
         return 404, {}, b"{}"
 
@@ -559,7 +546,7 @@ def test_a_failed_deploy_is_reported_and_nothing_else_is_tried(checkout):
     assert res.status == "failed" and "boom" in res.reason and runner.count("deploy") == 1
 
 
-# --- the enrolment window ---------------------------------------------------------------------------------
+# --- the enrolment ---------------------------------------------------------------------------------------
 
 def enrol_ctx(checkout, runner, **kw):
     ctx = worker_ctx(checkout, runner, interactive=True, environ={update.OWNER_KEY: OWNER}, **kw)
@@ -570,152 +557,61 @@ def deploys(runner):
     return [c["argv"] for c in runner.calls if "deploy" in c["argv"]]
 
 
-def test_an_enrolled_server_gets_one_deploy_and_no_window(checkout, fake_transport):
+def test_an_enrolled_server_gets_one_deploy_and_no_enrolment(checkout, fake_transport):
     runner = good_runner()
     res = update.step_worker(enrol_ctx(checkout, runner))
-    assert res.status == "done" and len(deploys(runner)) == 1
+    assert res.status == "done" and len(deploys(runner)) == 1 and runner.count("enroll") == 0
     method, url, headers = fake_transport["seen"][0]
     assert url == TRANSPORT_URL + "/admin/totp" and "Authorization" in headers
 
 
-def test_enrolment_opens_the_window_runs_the_enrol_at_the_terminal_and_closes_it(checkout, fake_transport):
+def test_enrolment_runs_at_the_terminal_right_after_the_one_deploy(checkout, fake_transport):
     fake_transport.update(enrolled=False)
     runner = good_runner()
     res = update.step_worker(enrol_ctx(checkout, runner))
     assert res.status == "done", res.reason
-    seq = [("--var" in c["argv"] and "deploy") or ("enroll" in c["argv"] and "enroll") or
-           ("deploy" in c["argv"] and "deploy-closed") for c in runner.calls
-           if "deploy" in c["argv"] or "enroll" in c["argv"]]
-    assert seq == ["deploy-closed", "deploy", "enroll", "deploy-closed"]
-    opened = next(c for c in runner.calls if "--var" in c["argv"])
-    assert opened["argv"][-2:] == ["--var", "SHAPA_TOTP_ENROLL:open"]
+    assert len(deploys(runner)) == 1 and all("--var" not in a for a in runner.argvs())
+    assert runner.index("enroll") > runner.index("deploy")  # no second deploy, and nothing waits for a variable
     enrol = next(c for c in runner.calls if "enroll" in c["argv"])
     assert enrol["capture"] is False and enrol["argv"][-2:] == ["--url", TRANSPORT_URL]
     assert OWNER not in " ".join(enrol["argv"]) and enrol["env"][update.OWNER_KEY] == OWNER
-    assert "enrolment window closed" in res.details
+    assert "second factor enrolled" in res.details
 
 
-def test_enrolment_waits_until_the_worker_reports_the_window_open(checkout, fake_transport):
-    # read 1 is the second-factor check; the rollout shows open on the 3rd read after the deploy; read 5 follows the close
-    fake_transport.update(enrolled=False, enroll_open=lambda n: n >= 4)
+def test_a_declined_enrolment_fails_without_running_it(checkout, fake_transport):
+    fake_transport.update(enrolled=False)
     runner = good_runner()
-    ctx = enrol_ctx(checkout, runner)
-    slept: list = []
-    real = ctx.sleep
-    ctx.sleep = lambda s: (slept.append(s), real(s))
+    ctx = enrol_ctx(checkout, runner, confirm=False)
+    ctx.opts.yes = False
     res = update.step_worker(ctx)
-    assert res.status == "done", res.reason
-    assert fake_transport["reads"] == 5 and slept == [update.WINDOW_POLL_S] * 2
-    assert runner.index("enroll") > runner.index("deploy", "--var")
-    assert runner.count("enroll") == 1 and "enrolment window reported open" in " ".join(res.details)
-    assert len(deploys(runner)) == 3 and "--var" not in deploys(runner)[-1]
+    assert res.status == "failed" and "declined" in res.reason and runner.count("enroll") == 0
 
 
-def test_a_window_the_worker_never_reports_open_fails_without_enrolling_and_still_closes(checkout, fake_transport):
-    fake_transport.update(enrolled=False, enroll_open=False)
+def test_a_failed_enrol_command_fails_the_step(checkout, fake_transport):
+    fake_transport.update(enrolled=False)
     runner = good_runner()
+    runner.when("enroll", then=update.Proc(1))
     res = update.step_worker(enrol_ctx(checkout, runner))
-    assert res.status == "failed"
-    assert "did not report the enrolment window open within 90 s" in res.reason
-    assert runner.count("enroll") == 0
-    assert len(deploys(runner)) == 3 and "--var" not in deploys(runner)[-1]  # the close deploy still ran
-    assert "enrolment window closed" in res.details
-    assert fake_transport["reads"] <= 3 + update.WINDOW_WAIT_S // update.WINDOW_POLL_S  # bounded: first, the wait, the last
+    assert res.status == "failed" and "exited 1" in res.reason and len(deploys(runner)) == 1
 
 
-def test_a_failing_status_read_during_the_rollout_is_waited_out_not_fatal(checkout, fake_transport):
-    def flaky(n):
-        if n in (2, 3):
-            return None  # the Worker answers 503 while it rolls over
-        return n >= 4
-
-    fake_transport.update(enrolled=False, enroll_open=flaky)
+def test_the_owner_key_never_reaches_a_url_argv_or_the_reported_reason(checkout, fake_transport):
+    fake_transport.update(enrolled=False)
     runner = good_runner()
-    res = update.step_worker(enrol_ctx(checkout, runner))
-    assert res.status == "done", res.reason
-    assert fake_transport["reads"] == 5 and runner.count("enroll") == 1
-
-
-def test_the_owner_key_never_reaches_a_poll_url_argv_or_the_reported_reason(checkout, fake_transport):
-    fake_transport.update(enrolled=False, enroll_open=False)
-    runner = good_runner()
+    runner.when("enroll", then=update.Proc(1))
     res = update.step_worker(enrol_ctx(checkout, runner))
     assert OWNER not in res.reason and OWNER not in " ".join(res.details)
     assert all(OWNER not in " ".join(a) for a in runner.argvs())
     assert all(OWNER not in url for _, url, _ in fake_transport["seen"])
 
 
-def test_a_window_still_reported_open_after_the_close_is_noted_not_failed(checkout, fake_transport):
-    fake_transport.update(enrolled=False, enroll_open=True)  # the old version keeps answering for a while
-    res = update.step_worker(enrol_ctx(checkout, good_runner()))
-    assert res.status == "done", res.reason
-    assert any("may take a minute to close" in d for d in res.details)
-
-
-@pytest.mark.parametrize("failure", ["open-deploy", "enrol-exit", "enrol-raises"])
-def test_the_window_is_always_closed_when_a_step_inside_it_fails(checkout, fake_transport, failure):
-    fake_transport.update(enrolled=False)
-    runner = good_runner()
-    opens = {"n": 0}
-
-    def deploy(argv):
-        if "--var" in argv:
-            opens["n"] += 1
-            if failure == "open-deploy":
-                return update.Proc(1, "", "network down")
-        return update.Proc(0, TRANSPORT_URL)
-
-    runner.when("deploy", then=deploy)
-    if failure == "enrol-exit":
-        runner.when("enroll", then=update.Proc(1))
-    if failure == "enrol-raises":
-        runner.when("enroll", then=RuntimeError("terminal gone"))
-    ctx = enrol_ctx(checkout, runner)
-    if failure == "enrol-raises":
-        with pytest.raises(RuntimeError):
-            update.step_worker(ctx)
-    else:
-        assert update.step_worker(ctx).status == "failed"
-    assert opens["n"] == 1
-    assert len(deploys(runner)) == 3 and "--var" not in deploys(runner)[-1]  # the last deploy is the closed one
-
-
-def test_ctrl_c_during_the_enrolment_still_closes_the_window(checkout, fake_transport):
-    fake_transport.update(enrolled=False)
-    runner = good_runner()
-    runner.when("enroll", then=KeyboardInterrupt())
-    with pytest.raises(KeyboardInterrupt):
-        update.step_worker(enrol_ctx(checkout, runner))
-    assert "--var" not in deploys(runner)[-1] and len(deploys(runner)) == 3
-
-
-def test_a_window_that_cannot_be_closed_is_a_loud_failure_after_three_tries(checkout, fake_transport):
-    fake_transport.update(enrolled=False)
-    runner = good_runner()
-    state = {"closed_tries": 0, "opened": False}
-
-    def deploy(argv):
-        if "--var" in argv:
-            state["opened"] = True
-            return update.Proc(0, TRANSPORT_URL)
-        if state["opened"]:
-            state["closed_tries"] += 1
-            return update.Proc(1, "", "api down")
-        return update.Proc(0, TRANSPORT_URL)
-
-    runner.when("deploy", then=deploy)
-    res = update.step_worker(enrol_ctx(checkout, runner))
-    assert res.status == "failed" and "STILL BE OPEN" in res.reason and "wrangler deploy -c" in res.reason
-    assert state["closed_tries"] == update.CLOSE_ATTEMPTS
-
-
-def test_enrolment_is_refused_without_a_terminal_and_the_window_never_opens(checkout, fake_transport):
+def test_enrolment_is_refused_without_a_terminal(checkout, fake_transport):
     fake_transport.update(enrolled=False)
     runner = good_runner()
     ctx = worker_ctx(checkout, runner, interactive=False, environ={update.OWNER_KEY: OWNER})
     res = update.step_worker(ctx)
     assert res.status == "failed" and "terminal" in res.reason
-    assert all("--var" not in a for a in runner.argvs()) and not runner.count("enroll")
+    assert not runner.count("enroll") and len(deploys(runner)) == 1
 
 
 def test_a_server_without_its_totp_key_after_the_deploy_fails(checkout, fake_transport):
@@ -885,25 +781,6 @@ SECRET_ENV = {update.OWNER_KEY: OWNER, "SHAPA_TOTP_KEY": "k" * 40, "SHAPA_TOTP_C
               "CLOUDFLARE_API_TOKEN": "t" * 40, "CLOUDFLARE_ACCOUNT_ID": "acct", "CLOUDFLARE_OTHER": "x",
               "SAFE_VAR": "1"}
 SECRET_NAMES = [n for n in SECRET_ENV if n != "SAFE_VAR"]
-SIGNALS = [signal.SIGINT, signal.SIGTERM] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
-
-
-def closing_runner(on_close):
-    """A runner whose deploys after the window opened answer through ``on_close(attempt)``."""
-    runner = good_runner()
-    state = {"opened": False, "attempt": 0}
-
-    def deploy(argv):
-        if "--var" in argv:
-            state["opened"] = True
-            return update.Proc(0, TRANSPORT_URL)
-        if state["opened"]:
-            state["attempt"] += 1
-            return on_close(state["attempt"])
-        return update.Proc(0, TRANSPORT_URL)
-
-    runner.when("deploy", then=deploy)
-    return runner
 
 
 # H1: a child shapa never imports a package from the working directory
@@ -978,49 +855,6 @@ def test_a_trusted_wiki_with_a_symlinked_managed_file_fails_the_step_and_writes_
     assert victim.read_text(encoding="utf-8") == "precious\n"
 
 
-# M2: the closing deploy cannot be interrupted
-
-def test_signals_are_ignored_while_the_window_closes_and_restored_afterwards(checkout, fake_transport):
-    fake_transport.update(enrolled=False)
-    seen = {}
-
-    def close(n):
-        seen[n] = [signal.getsignal(s) for s in SIGNALS]
-        for s in SIGNALS:  # a second Ctrl-C, a hangup, a kill: none may stop the retries
-            os.kill(os.getpid(), s)
-        return update.Proc(1, "", "api down") if n < 3 else update.Proc(0, TRANSPORT_URL)
-
-    before = [signal.getsignal(s) for s in SIGNALS]
-    res = update.step_worker(enrol_ctx(checkout, closing_runner(close)))
-    assert res.status == "done" and sorted(seen) == [1, 2, 3]
-    assert all(h == signal.SIG_IGN for hs in seen.values() for h in hs)
-    assert [signal.getsignal(s) for s in SIGNALS] == before
-
-
-def test_an_interrupt_during_the_close_warns_with_the_exact_command_and_the_retries_go_on(checkout, fake_transport,
-                                                                                          capsys):
-    fake_transport.update(enrolled=False)
-    runner = closing_runner(lambda n: KeyboardInterrupt() if n == 1 else update.Proc(0, TRANSPORT_URL))
-    before = [signal.getsignal(s) for s in SIGNALS]
-    with pytest.raises(KeyboardInterrupt):
-        update.step_worker(enrol_ctx(checkout, runner))
-    err = capsys.readouterr().err
-    hosted = checkout.resolve() / "hosted"
-    assert "ENROLMENT WINDOW MAY STILL BE OPEN" in err
-    assert f"cd {shlex.quote(str(hosted))} && npx wrangler deploy -c wrangler.jsonc" in err
-    assert len(deploys(runner)) == 4 and "--var" not in deploys(runner)[-1]  # first, open, close (hit), close
-    assert [signal.getsignal(s) for s in SIGNALS] == before
-
-
-def test_an_interrupt_on_every_closing_attempt_still_makes_all_three_and_warns(checkout, fake_transport, capsys):
-    fake_transport.update(enrolled=False)
-    runner = closing_runner(lambda n: KeyboardInterrupt())
-    with pytest.raises(KeyboardInterrupt):
-        update.step_worker(enrol_ctx(checkout, runner))
-    assert len(deploys(runner)) == 2 + update.CLOSE_ATTEMPTS
-    assert "ENROLMENT WINDOW MAY STILL BE OPEN" in capsys.readouterr().err
-
-
 # L1: the re-exec runs the shapa uv installed
 
 def test_the_reexec_goes_to_the_shapa_in_uvs_bin_dir_never_the_first_on_path(checkout):
@@ -1046,34 +880,6 @@ def test_without_a_resolved_install_the_reexec_is_skipped_with_a_reason(checkout
     assert run_main(make_ctx(checkout, runner, exec_calls=execs), "--yes", "--local", "--json") == 0
     assert execs == []
     assert "previous code" in " ".join(report(capsys)["steps"][0]["details"])
-
-
-# L3: a config that opens the enrolment window by itself
-
-@pytest.mark.parametrize("where", ["deploy-vars", "deploy-env-vars", "tracked-vars"])
-@pytest.mark.parametrize("dry", [False, True])
-def test_a_config_whose_own_vars_open_the_enrolment_window_is_refused(checkout, where, dry):
-    hosted = checkout / "hosted"
-    if where == "deploy-vars":
-        (hosted / "wrangler.deploy.jsonc").write_text('{"vars": {"SHAPA_TOTP_ENROLL": "open"}}', encoding="utf-8")
-    elif where == "deploy-env-vars":
-        (hosted / "wrangler.deploy.jsonc").write_text(
-            '{"env": {"production": {"vars": {"SHAPA_TOTP_ENROLL": "open"}}}}', encoding="utf-8")
-    else:
-        text = (hosted / "wrangler.jsonc").read_text(encoding="utf-8")
-        (hosted / "wrangler.jsonc").write_text(text.replace('"vars": {', '"vars": { "SHAPA_TOTP_ENROLL": "open", '),
-                                               encoding="utf-8")
-    runner = good_runner()
-    ctx = worker_ctx(checkout, runner)
-    ctx.opts.dry_run = dry
-    res = update.step_worker(ctx)
-    assert res.status == "failed" and "SHAPA_TOTP_ENROLL" in res.reason and "--var" in res.reason
-    assert runner.count("deploy") == 0 and runner.count("put") == 0
-
-
-def test_the_readme_documents_only_the_var_flag_for_the_enrolment_window():
-    text = (Path(__file__).resolve().parent.parent / "hosted" / "README.md").read_text(encoding="utf-8")
-    assert '"SHAPA_TOTP_ENROLL": "open"' not in text and "--var SHAPA_TOTP_ENROLL:open" in text
 
 
 # L4: the deploy workflow pins its actions and deploys only from main

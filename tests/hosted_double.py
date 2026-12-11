@@ -73,7 +73,6 @@ class HostedDouble:
         self.redirect_to = None
         self.on_sync = None    # fn(key, request) called before a sync request is processed
         self.totp = {"enrolled": False, "pending": False}
-        self.enroll_open = True  # the Worker variable SHAPA_TOTP_ENROLL=open (a first enrolment needs it)
         self.events = []       # the audit log: dicts as the Worker lists them
         self.reverify_bodies = []  # the places the re-verification requests named ("" when none)
         self.codes_seen = []   # the one-time codes the step-up routes were sent
@@ -145,14 +144,12 @@ class HostedDouble:
             if refused:
                 return refused
         if path == "/admin/totp" and method == "GET":
-            return 200, {**self.totp, "key_configured": True, "enroll_open": self.enroll_open}
+            return 200, {**self.totp, "key_configured": True}
         if path == "/admin/totp/enroll" and method == "POST":
             if self.totp["enrolled"]:
                 refused = self.step_up(headers)
                 if refused:
                     return refused
-            elif not self.enroll_open:
-                return 403, self.err("forbidden", "enrolment is closed: the Worker owner opens it with the variable SHAPA_TOTP_ENROLL=open")
             self.totp["pending"] = True
             return 200, {"secret": TOTP_SEED, "uri": f"otpauth://totp/shapa%3Ahosted.example?secret={TOTP_SEED}&issuer=shapa&algorithm=SHA1&digits=6&period=30"}
         if path == "/admin/totp/confirm" and method == "POST":
