@@ -32,9 +32,9 @@ describe("baseline reach: mistakes", () => {
     const mine = await send("POST", rec(repo), { token: op, body: { type: "issue", summary: `REPO-ISSUE-${k}` } });
     expect(mine.status).toBe(201);
 
+    // a mistake takes no stage, so the session start prints none (M68, J275): the tools below read the live one
     const start = JSON.stringify(mempmIn(await sessionText(base, { wiki: repo })).X);
-    expect(start).toContain(`LIVE-${k}`);
-    for (const gone of ["DISMISSED", "SOFT", "LEARNED", "REPO-ISSUE"]) expect(start, gone).not.toContain(`${gone}-${k}`);
+    expect(start).toBe("[]");
 
     expect((await tool(base, "get", { id: live, wiki: "global" })).text).toContain(`LIVE-${k}`);
     for (const id of [dismissed, soft, learned]) expect((await tool(base, "get", { id, wiki: "global" })).text, id).toBe(`No record ${id}.`);

@@ -1,8 +1,6 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { OWNER, TS, env, get, mintAll, put, rec, row, send, sync, uidOf, wiki } from "./helpers.js";
-import { RULE_READ } from "../src/instructions.js";
-import { LIMITS } from "../src/records.js";
 import { mempmIn, sessionText } from "./mcp-helpers.js";
 
 // "Same speed or faster as the data grows": the read paths an agent uses at session start and while
@@ -141,10 +139,7 @@ describe("scale: reads stay flat as the data grows", () => {
 
     const grows = (name: string) => (name.startsWith("search") ? 10 : 3);
     const limitOf = (name: string, smallMs: number) => Math.max(FLOOR_MS, smallMs * grows(name));
-    // A full session start loads every live rule up to RULE_READ (J275), so it grows with the rules until a wiki holds that many and
-    // then not: its floor is that bound times the rows one rule costs (the record and its index entries), never a scan of the store.
-    const floorOf = (name: string) => (name.startsWith("search") ? FLOOR_ROWS_SEARCH : name === "session start (full)" ? RULE_READ * 6 : FLOOR_ROWS);
-    const rowsLimit = (name: string, rows: number) => Math.max(floorOf(name), Math.ceil(rows * grows(name)));
+    const rowsLimit = (name: string, rows: number) => Math.max(name.startsWith("search") ? FLOOR_ROWS_SEARCH : FLOOR_ROWS, Math.ceil(rows * grows(name)));
     const lines = Object.entries(table).map(([k, v]) =>
       `${k.padEnd(30)} ${v.small.toFixed(1).padStart(6)} ms ${v.large.toFixed(1).padStart(6)} ms (limit ${limitOf(k, v.small).toFixed(0).padStart(3)})   rows read ${String(v.rowsSmall).padStart(5)} -> ${String(v.rowsLarge).padStart(5)} (limit ${rowsLimit(k, v.rowsSmall)})`);
     console.log(`\nWorker scale (median of ${BATCHES} batches of ${CALLS} calls, per call; rows the store read for one call; 1,000 -> 10,000 records)\n${lines.join("\n")}\n`);
@@ -157,7 +152,7 @@ describe("scale: reads stay flat as the data grows", () => {
     const text = await sessionText(token);
     expect(mempmIn(text).P.map((e) => `${e[0]} ${e[2]}`)).toContain("R9000 scale baseline rule");
     expect(text).not.toContain("scale task"); // the tasks are the `tasks` tool's, however many there are
-    expect(text.length).toBeLessThanOrEqual(LIMITS.instructionsBudget.default); // every live rule is loaded now, so the text fills toward the default budget, never past it
+    expect(text.length).toBeLessThan(14_000); // every live rule is loaded now, so the text fills toward the default budget (14,000), never past it
     expect((await get("/v1/projects/scale-7", token)).body.tasks.length).toBeGreaterThan(20);
   }, 600_000);
 });

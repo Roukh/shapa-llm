@@ -15,7 +15,7 @@ import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
 import type { Cred } from "./store.js";
 
 export const SERVER_INSTRUCTIONS =
-  "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, every live rule and principle, mistakes and memories as compact JSON, and how to write back), " +
+  "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, the stage-0 rules and memories as compact JSON, and how to write back), " +
   "then call it again with `reload: true` at the start of every new task and after any compaction or summary of your context, " +
   "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `tasks` for what the operator must do (overall work; a repo's code work is in its ledger, `ledger_list`), `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
 

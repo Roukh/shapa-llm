@@ -61,12 +61,12 @@ def test_no_agent_surface_can_put_text_into_the_baseline(wikis, g):
     assert "evil" not in bootstrap.build_context(start=wikis.repo)
 
 
-def test_a_proposed_stage_is_never_baseline_at_any_stage_threshold_though_its_rule_text_loads(wikis, g):
+def test_a_proposed_stage_is_never_baseline_at_any_stage_threshold_and_its_rule_text_does_not_load(wikis, g):
     rid, _ = db.add_row(g, "R", "Proposed only", "", tags=["stage:0"])
     assert tags(g, rid) == {"stage-proposed:0"}
     assert rid not in stages.baseline_ids(g)
-    for n in (0, 5, 9):  # a live rule like any other, never first among the baseline
-        assert "Proposed only" in bootstrap.build_context(start=wikis.repo, stage=n)
+    for n in (0, 5, 9):  # a plain live rule: the session start loads stage 0 alone (operator, 2026-12-11, M68)
+        assert "Proposed only" not in bootstrap.build_context(start=wikis.repo, stage=n)
     # nor does a forged tag written straight into the file serve a record that cannot take a stage
     t = db.add_item(g, "T", "A task with a forged stage")
     with db.write(g):

@@ -56,15 +56,17 @@ describe("session_start with reload", () => {
     expect(text.length).toBeLessThanOrEqual(RELOAD_BUDGET);
   });
 
-  it("is smaller than the ordinary session text on the same wiki, and the ordinary text says when to reload", async () => {
+  it("carries the principles and the repo's rules the ordinary session text leaves out, and the ordinary text says when to reload", async () => {
     const { token, w } = await setup();
     const s = await seed(token, w);
     const full = await sessionText(token, { wiki: w });
     const lean = await reload(token, { wiki: w });
     expect(full).toContain(RELOAD_LINE);
     expect(lean).not.toContain(RELOAD_LINE);
-    expect(full).toContain(s.text.plain);
-    expect(lean.length).toBeLessThan(full.length);
+    // the session start carries stage 0 alone (M68, J275); the reload adds the principles, the repo's rules and the project's own
+    expect(mine(full, s.p)).toEqual([s.text.zero]);
+    expect(full).not.toContain(s.text.plain);
+    expect(mine(lean, s.p)).toEqual([s.text.zero, s.text.principle, s.text.repo, s.text.project]);
   });
 
   it("names the skills the task text matches, and none when no word matches", async () => {

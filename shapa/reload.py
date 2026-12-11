@@ -126,7 +126,9 @@ def build(start, trigger: str, *, prompt: str = "", fallback_skills: list[str] |
     if not text:
         return None
     refs = refs_of(bootstrap._LOADED["p"][:bootstrap._LOADED["head"]])
-    return Built(text, refs, digest_of(refs), names)
+    # The digest is the stage-0 rules' alone: they are what a session start carried, so a change of one of those is what a
+    # later prompt must tell apart (the principles and the repo's rules are the reload's extra, and load on demand).
+    return Built(text, refs, digest_of(refs[:bootstrap._LOADED["base"]]), names)
 
 
 # ---- state and log -----------------------------------------------------------------------------------------

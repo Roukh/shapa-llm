@@ -142,7 +142,7 @@ describe("reach: what a baseline device reads", () => {
       // the start text carries stage 0 of each, whatever stage it asks for
       const got = mempmIn(await sessionText(c.token, { wiki: s.w, stage: 9 }));
       expect(got.P.map((e) => e[2]), c.name).toContain(`S0-PRINCIPLE-${k}`);
-      expect(got.X.map((e) => e[2]), c.name).toContain(`S0-MISTAKE-${k}`);
+      expect(got.X, c.name).toEqual([]); // a mistake takes no stage: search and get read it, the start text does not (M68, J275)
       expect(got.M.map((e) => e[2]), c.name).toContain(`S0-MEMORY-${k}`);
       expect(JSON.stringify(got), c.name).not.toContain(`S1-`);
       // search finds them, get opens them

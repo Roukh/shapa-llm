@@ -155,8 +155,9 @@ _SERVED: list[tuple[str, str]] = []
 
 #: The P entries the last focused build printed, as ``(wiki, id, text)`` in print order, and how many of the first
 #: ones are the reload set (stage-0 rules, principles, the repo wiki's rules, the global rules tagged for the
-#: project): ``shapa.reload`` logs them with their revs and compares their digest to tell a rule changed.
-_LOADED: dict = {"p": [], "head": 0}
+#: project): ``shapa.reload`` logs them with their revs. ``base`` is how many of the first ones are the stage-0 rules, the
+#: only rules a session start carries: their digest is what ``shapa.reload`` compares to tell a rule changed.
+_LOADED: dict = {"p": [], "head": 0, "base": 0}
 
 
 def _learning_off() -> bool:
@@ -459,22 +460,6 @@ def _staged_rows(conn, letters: str, stage: int) -> list[tuple]:
     return [(s, rid, summary, created, updated, source) for s, _, rid, summary, created, updated, source in sorted(rows)]
 
 
-#: The sources only the engine's own hook and the learning loop can set (``shapa row add`` and ``save`` refuse
-#: them): a repo issue from any other writer is an agent's word, not the operator's, and stays out of X.
-ENGINE_SOURCES = "(source IN ('correction', 'learn') OR source LIKE 'correction:%' OR source LIKE 'learn:%')"
-
-
-def _lesson_issues(conn, limit: int = 40, engine_only: bool = False) -> list[tuple]:
-    """The newest issues that still carry a lesson: ``(id, summary, created, updated)``. Bounded by *limit*,
-    walking the newest rows first, so a wiki of fifty thousand corrections costs forty reads. *engine_only*
-    keeps the issues the engine's own hook filed (:data:`ENGINE_SOURCES`)."""
-    return conn.execute(
-        "SELECT id, summary, created, updated FROM mri WHERE kind = 'I' AND NOT EXISTS "
-        f"(SELECT 1 FROM tags x WHERE x.id = mri.id AND x.tag IN ({','.join('?' * len(NOT_A_LESSON))})) "
-        + (f"AND {ENGINE_SOURCES} " if engine_only else "")
-        + "ORDER BY rowid DESC LIMIT ?", [*NOT_A_LESSON, limit]).fetchall()
-
-
 def _sync_line() -> str:
     """What the sync hook that ran just before this session start moved or failed to move (one masked line, ""
     when it moved nothing, failed at nothing or left no fresh record). The hook's own output goes to a stream the
@@ -506,65 +491,52 @@ def _rule_in_scope(conn, rid: str, limit: int | None) -> bool:
     return conn.execute(f"SELECT 1 FROM mri m WHERE m.id = ? AND {where}", [rid, *params]).fetchone() is not None
 
 
-#: How many rules one read of a wiki brings: twice the list's maximum, so what the stage-0 rules and the principles
-#: already took cannot leave the list short.
+#: How many rules one read of a wiki brings for a reload: twice the list's maximum, so what the stage-0 rules and the
+#: principles already took cannot leave the list short.
 RULE_READ = 2 * MEMPM_MAX["P"]
 
 
-def _global_rules(conn, project: str, limit: int | None) -> tuple[list[tuple], int, int]:
-    """The global wiki's rules a session reads other than stage 0, in the order they are shown, and how many rules
-    that scope holds in all, and how many of the rows lead as the project's own. Every read is bounded and by an
-    index, so the cost does not grow with the wiki: the rules tagged for the project, the staged ones (lowest
-    stage first), then the newest of the rest. Rows are ``(id, summary, created, updated, source)``."""
+def _project_rules(conn, project: str, limit: int | None) -> list[tuple]:
+    """The global rules tagged for the repo's project other than stage 0, newest first, bounded and by the tag index:
+    ``(id, summary, created, updated, source)``. Only a reload reads them."""
+    if not project:
+        return []
     where, params = _rule_filter(limit)
-    total = conn.execute(f"SELECT COUNT(*) FROM mri m WHERE {where}", params).fetchone()[0]
     not_zero = "NOT EXISTS (SELECT 1 FROM tags z WHERE z.id = m.id AND z.tag = 'stage:0')"
-    cols = "m.id, m.summary, m.created, m.updated, m.source"
-    out: list[tuple] = []
-    if project:
-        out += conn.execute(
-            f"SELECT {cols} FROM tags t JOIN mri m ON m.id = t.id WHERE t.tag = ? AND {where} AND {not_zero} "
-            f"ORDER BY m.rowid DESC LIMIT ?", [db.PROJECT_PREFIX + project, *params, RULE_READ]).fetchall()
-    n_project = len(out)
-    staged = [f"{db.STAGE_PREFIX}{n}" for n in range(1, db.STAGE_MAX + 1)]  # by the tag index, never a walk of the rules
-    out += conn.execute(
-        f"SELECT {cols} FROM tags t JOIN mri m ON m.id = t.id WHERE t.tag IN ({','.join('?' * len(staged))}) AND {where} "
-        f"ORDER BY t.tag, m.rowid DESC LIMIT ?", [*staged, *params, RULE_READ]).fetchall()
-    out += conn.execute(
-        f"SELECT {cols} FROM mri m WHERE {where} AND {not_zero} ORDER BY m.rowid DESC LIMIT ?",
-        [*params, RULE_READ]).fetchall()
-    return out, total, n_project
+    return conn.execute(
+        f"SELECT m.id, m.summary, m.created, m.updated, m.source FROM tags t JOIN mri m ON m.id = t.id "
+        f"WHERE t.tag = ? AND {where} AND {not_zero} ORDER BY m.rowid DESC LIMIT ?",
+        [db.PROJECT_PREFIX + project, *params, RULE_READ]).fetchall()
 
 
-def _repo_rules(conn) -> tuple[list[tuple], int]:
-    """The repo wiki's own rules, newest first (bounded), and how many it holds: every one of them is in scope."""
-    rows = conn.execute("SELECT id, summary, created, updated, source FROM mri WHERE kind = 'R' "
+def _repo_rules(conn) -> list[tuple]:
+    """The repo wiki's own rules, newest first (bounded). Only a reload reads them."""
+    return conn.execute("SELECT id, summary, created, updated, source FROM mri WHERE kind = 'R' "
                         "ORDER BY rowid DESC LIMIT ?", (RULE_READ,)).fetchall()
-    return rows, conn.execute("SELECT COUNT(*) FROM mri WHERE kind = 'R'").fetchone()[0]
 
 
-def build_mempm(global_conn, scoped: list[tuple], stage: int, ranked: list[dict],
+def build_mempm(global_conn, stage: int, ranked: list[dict],
                 limit: int | None = None, repo_conn=None, project: str = "",
                 reload: bool = False) -> tuple[dict, list[dict]]:
-    """The rules, principles, mistakes and memories of a session start.
+    """The rules and memories of a session start.
 
-    *reload* builds the lean set a reload brings back (``shapa.reload``): stage-0 rules, the learned principles, the
-    repo wiki's rules and the global rules tagged for the project; no staged or other global rules, no mistakes, no
-    memories.
+    A session start loads the stage-0 rules, ALL of them (operator, 2026-12-11, shapa M68, J275), and the stage-0
+    memories: the 6,000-character baseline budget keeps them small, and what the list's maximum or the hook cap leaves
+    out is counted, so the cut note names it. Every other rule (principles, the repo's, the project's, staged, the
+    rest of the global wiki) and every mistake is left to the on-demand loads: the session text does not carry them.
 
-    *global_conn* is the global wiki's connection (or None), *scoped* the ``(label, conn)`` of every wiki in
-    scope (issues come from each), *ranked* the learned principles best first (``learn.rank_principles``
-    order, then the rest by recency; each carries ``id``, ``text``, ``day``, ``root``), *repo_conn* the repo
-    wiki's connection and *project* its key (the ``project:KEY`` tag of the global rules that are its own).
+    *reload* builds the lean set a reload brings back instead (``shapa.reload``): stage-0 rules, the learned
+    principles, the repo wiki's rules and the global rules tagged for the project; no mistakes, no memories.
+
+    *global_conn* is the global wiki's connection (or None), *ranked* the learned principles best first
+    (``learn.rank_principles`` order, then the rest by recency; each carries ``id``, ``text``, ``day``, ``root``;
+    a reload only), *repo_conn* the repo wiki's connection and *project* its key (the ``project:KEY`` tag of the
+    global rules that are its own; a reload only).
     Returns the mempm (``{"P": [[id, date, text]], "X": ..., "M": ...}``) and the principle dicts it holds, in P order.
 
-    P: every live rule in scope (operator, 2026-12-11), in this order: stage-0 rules, the learned principles, the repo
-    wiki's own rules, the global rules tagged for the project, the staged global rules (lowest stage first), then the
-    newest of the other global rules. What the list's maximum refuses, or a bounded read left unread, is counted, so
-    the cut note names it. X: issues that
-    still carry a lesson, newest first (the global wiki's, and in a repo wiki those the engine's hook filed). M: the
-    global wiki's memories up to *stage*. One masked line of text each, never a body. *limit* is the repo's
-    ``global_access``: global records above it are left out (*stage* is already capped by it)."""
+    M: the global wiki's memories up to *stage* (stage 0 by default). X stays empty at session start. One masked
+    line of text each, never a body. *limit* is the repo's ``global_access``: global records above it are left out
+    (*stage* is already capped by it; stage 0 is never above it)."""
     mem: dict = {k: [] for k in MEMPM_KEYS}
     over = {k: 0 for k in MEMPM_KEYS}  # entries the per-key maximum refused: a cut too, reported as one
     mem["cut"] = over
@@ -594,14 +566,15 @@ def build_mempm(global_conn, scoped: list[tuple], stage: int, ranked: list[dict]
             return
         put("P", (wiki, rid), rid, _day(updated, created), _mask(agent_label(source) + summary, db.SUMMARY_MAX))
 
-    in_scope = 0                       # every rule the session reads, shown or not: what is not shown is counted
-    global_rows: list[tuple] = []
-    n_project = 0
     if global_conn is not None:
-        global_rows, total, n_project = _global_rules(global_conn, project, limit)
-        in_scope += total
         for _s, rid, summary, created, updated, source in _staged_rows(global_conn, "R", 0):  # stage 0 leads
             rule("global", (rid, summary, created, updated, source))
+    mem["base"] = mem["head"] = len(mem["P"])   # the stage-0 rules: all a session start carries, and what a reload compares
+    if not reload:
+        if global_conn is not None:
+            for _s, rid, summary, created, updated, _source in _staged_rows(global_conn, "M", stage):
+                put("M", ("global", rid), rid, _day(updated, created), _mask(summary, db.SUMMARY_MAX))
+        return mem, taken
     for p in ranked:
         from shapa import learn
 
@@ -615,32 +588,12 @@ def build_mempm(global_conn, scoped: list[tuple], stage: int, ranked: list[dict]
         if put("P", (p["wiki"], p["id"]), p["id"], p["day"], learn.flatten(p["text"], db.SUMMARY_MAX)):
             taken.append((len(mem["P"]) - 1, p))
     if repo_conn is not None:
-        rows, total = _repo_rules(repo_conn)
-        in_scope += total
-        for row in rows:
+        for row in _repo_rules(repo_conn):
             rule("repo", row)
-    for row in global_rows[:n_project]:
-        rule("global", row)
-    mem["head"] = len(mem["P"])        # the reload set ends here: stage 0, principles, repo rules, the project's own
-    if reload:
-        return mem, taken
-    for row in global_rows[n_project:]:
-        rule("global", row)
-    # a rule the list's maximum or the bounded read left out is still a rule in scope: counted, never silent
-    over["P"] += max(0, in_scope - len({ident for key, ident in seen if key == "P"}))
-
-    issues = []
-    for n, (label, conn) in enumerate(scoped):
-        if label == "global" and limit is not None and limit < db.STAGE_MAX:
-            continue  # an issue takes no stage: it counts as stage 9
-        for rid, summary, created, updated in _lesson_issues(conn, engine_only=label != "global"):
-            issues.append((_day(updated, created), -n, rid, label, summary))
-    for day, _, rid, label, summary in sorted(issues, key=lambda x: x[:2], reverse=True):
-        put("X", (label, rid), rid, day, _mask(summary, db.SUMMARY_MAX))
-
     if global_conn is not None:
-        for s, rid, summary, created, updated, _source in _staged_rows(global_conn, "M", stage):
-            put("M", ("global", rid), rid, _day(updated, created), _mask(summary, db.SUMMARY_MAX))
+        for row in _project_rules(global_conn, project, limit):
+            rule("global", row)
+    mem["head"] = len(mem["P"])        # the reload set ends here: stage 0, principles, repo rules, the project's own
     return mem, taken
 
 
@@ -651,8 +604,9 @@ LEVEL_NAMES, LEVEL_POINTER = 2, 3
 def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stage: int = 0,
                   reload: str = "", skills: list[str] | None = None) -> str:
     """The default session start: the precedence sentence, each wiki scope's northstar, then its (up to
-    three) fires, one line each, then the mempm block (principles, mistakes and memories as compact JSON:
-    id, date and one masked line, never a body), the line that says which tool fetches the rest, what the
+    three) fires, one line each, then the mempm block (the stage-0 rules, all of them, and the stage-0 memories
+    as compact JSON: id, date and one masked line, never a body; every other rule loads on demand), the line
+    that says which tool fetches the rest, what the
     learning loop has to say, the SKILL GATE and the write-back pointer. Tasks, notes, projects, topics and
     skills are not in it; ``--full`` brings back the old overview.
 
@@ -669,7 +623,7 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
 
     budget = min(budget, HOOK_CAP - 200)
     _SERVED.clear()
-    _LOADED.update(p=[], head=0)
+    _LOADED.update(p=[], head=0, base=0)
     directive = [] if reload else _directive(wiki_roots)
     norths: list[str] = []
     groups: list[tuple[str, list[dict]]] = []  # (wiki label, fires)
@@ -715,9 +669,10 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
                         if L is None:
                             from shapa import learn as L
                         awaiting += L.awaiting_count(conn)
-                        for c in L.principle_candidates(conn, wr.kind, wr.path):
-                            c["day"] = _day(c["updated"], c["created"])
-                            pool.append(c)
+                        if reload:  # only a reload carries principles; a session start carries the stage-0 rules alone
+                            for c in L.principle_candidates(conn, wr.kind, wr.path):
+                                c["day"] = _day(c["updated"], c["created"])
+                                pool.append(c)
                         activation += len(L.awaiting_activation(conn=conn))
                         churn_ids += [f"{wr.kind}/{r[0]}" for r in conn.execute("SELECT id FROM tags WHERE tag = 'churn'")]
                         if wr.kind == "repo":
@@ -783,7 +738,7 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
             rest = sorted((c for c in pool if c not in ranked), key=lambda c: (c["day"], c["id"]), reverse=True)
             ranked += rest
         try:
-            mem, served = build_mempm(global_conn, scoped, max(0, min(db.STAGE_MAX, int(stage))), ranked, limit,
+            mem, served = build_mempm(global_conn, max(0, min(db.STAGE_MAX, int(stage))), ranked, limit,
                                       repo_conn=repo_conn, project=hierarchy.repo_key(repo_wr.path) if repo_wr else "",
                                       reload=bool(reload))
         except Exception:
@@ -839,7 +794,7 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
             if at < kept["P"]:
                 _SERVED.append((p["root"], p["id"]))
         shown = list(zip(mem["src"], (e[2] for e in mem["P"])))[:kept["P"]]
-        _LOADED.update(p=[(w, i, t) for (w, i), t in shown], head=min(mem.get("head", 0), kept["P"]))
+        _LOADED.update(p=[(w, i, t) for (w, i), t in shown], head=min(mem.get("head", 0), kept["P"]), base=min(mem.get("base", 0), kept["P"]))
     # Optional lines, best first: a fire's partition, then the unset-fire hints; the first fire's before the second's.
     for _, fires in groups:
         for e in fires:

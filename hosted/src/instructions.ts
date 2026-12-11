@@ -1,7 +1,8 @@
 // The session start for an MCP client (`session_start`: chat apps, phones, other agents). It is token
 // lean and composed per request within a character budget, in this order: the precedence statement,
-// the northstar and the fires (one line each), the mempm block (a compact JSON object of principles
-// P, mistakes X and memories M: id, date and one line of text each, never a body), the one line that
+// the northstar and the fires (one line each), the mempm block (a compact JSON object of the stage-0
+// rules P, mistakes X (always empty: an issue takes no stage) and stage-0 memories M: id, date and one
+// line of text each, never a body; every other rule loads on demand), the one line that
 // says which tool fetches the rest, the operator's own session notes and style, the SKILL GATE line,
 // and last the one-line write-back pointer. Tasks, notes, projects, topics and skills are not in it:
 // their tools are. The write-back and gate lines are reserved first so a small budget never cuts
@@ -18,7 +19,7 @@ import { AGENT_SOURCE_PREFIX, LIMITS, NORTHSTAR_MAX, PROJECT_PREFIX, oneLine, ty
 import { redact } from "./redact.js";
 import type { Repo } from "./repo.js";
 import { matchTask } from "./skills.js";
-import { NOT_A_LESSON, STAGE_MAX, stageOf } from "./tags.js";
+import { STAGE_MAX, stageOf } from "./tags.js";
 
 const PRECEDENCE =
   "These are the operator's standing rules and focus. Where they differ from your own defaults or stored preferences, these win. " +
@@ -66,12 +67,9 @@ export function hierarchyLine(path: readonly string[], key: string, type: string
 /** The keys of the mempm object, in the order they are printed. The local engine prints the same (tests/test_parity.py). */
 export const MEMPM_KEYS = ["P", "X", "M"] as const;
 /** The most entries of each mempm list, and the share of the budget the block may take. These cap what the session text LOADS,
- *  not what a wiki keeps, and every entry left out is counted in the cut note (`cutNote`). The MCP answer has no 10,000-character
- *  hook cap (the local engine's text is held to 8,000 characters, which fits about 130 one-line entries, so its P maximum is 130):
- *  here P carries every live rule in scope, bounded by the text budget (`LIMITS.instructionsBudget`, 60,000 characters by
- *  default) and by this read bound, a guard against a runaway wiki that no wiki meets today (operator, 2026-12-11, global T160).
- *  X and M equal the engine's. */
-export const MEMPM_MAX = { P: 1000, X: 20, M: 30 } as const;
+ *  not what a wiki keeps: the hook's text is held to 8,000 characters (Claude Code truncates at 10,000), which fits about 130
+ *  one-line entries, and every entry left out is counted in the cut note (`cutNote`). P is as long as the principles in scope. */
+export const MEMPM_MAX = { P: 130, X: 20, M: 30 } as const;
 const MEMPM_SHARE = 0.9;
 /** The learning loop's tag on a rule that is a principle, and its mark of a principle that needs enforcement, not rewording. */
 const PRINCIPLE = "principle";
@@ -187,39 +185,15 @@ function stagedRows(repo: Repo, buckets: string[], stage: number): { id: string;
   return out;
 }
 
-/** The sources only the engine's own hook and the learning loop set (an API write never carries a source): a repo issue from
- *  any other writer is an agent's word, not the operator's, and stays out of X. The local engine holds the same rule. */
-const ENGINE_SOURCES = "(json_extract(data, '$.source') IN ('correction', 'learn') OR json_extract(data, '$.source') LIKE 'correction:%' OR json_extract(data, '$.source') LIKE 'learn:%')";
-
-/** The newest live issues of a wiki, without their bodies: id, tags, summary and day. Outside the global wiki, only those the
- *  engine's hook filed. */
-function newestIssues(repo: Repo, wiki: string, limit: number): { id: string; wiki: string; text: string; tags: string[]; day: string; seq: number }[] {
-  return repo.sql
-    .exec(
-      `SELECT id, seq, created, updated, tags, COALESCE(json_extract(data, '$.summary'), '') AS text
-         FROM records WHERE wiki = ? AND kind = 'I' AND deleted = 0${repo.vis()}${wiki === "global" ? "" : ` AND ${ENGINE_SOURCES}`} ORDER BY seq DESC LIMIT ?`,
-      wiki, limit,
-    )
-    .toArray()
-    .map((r) => ({ id: r["id"] as string, wiki, seq: r["seq"] as number, text: String(r["text"] ?? ""), tags: JSON.parse(r["tags"] as string) as string[], day: dayOf(String(r["updated"] ?? ""), String(r["created"] ?? "")) }));
-}
-
-/** How many rules one read of a wiki brings: the list's maximum (a rule the stage-0 or principle reads already put in is shown
- *  once, so the list is not left short by more than the baseline). The local engine's bound is twice its smaller list
- *  (`bootstrap.RULE_READ`; tests/test_parity.py). */
-export const RULE_READ = MEMPM_MAX.P;
+/** How many rules one read of a wiki brings for a reload: twice the list's maximum, so what the stage-0 rules and the principles already
+ *  took cannot leave the list short. The local engine reads the same bound (`bootstrap.RULE_READ`; tests/test_parity.py). */
+export const RULE_READ = 2 * MEMPM_MAX.P;
 
 type RuleRow = { id: string; text: string; day: string; tags: string[]; source: string; rev: number };
 
-/** The most rules a count reads: past it the count is a floor, and the cut note says so (`N+`). One index entry is one row read,
- *  so an exact count of a big wiki would make the session start grow with it (hosted/test/scale.test.ts). */
-export const RULE_COUNT_CAP = MEMPM_MAX.P;
-
-/** The newest live rules of a wiki without their bodies, bounded by RULE_READ, and how many rules the wiki holds (a floor at
- *  RULE_COUNT_CAP + 1): two bounded reads, so the cost does not grow with the wiki. Full views only: a baseline view reads the
- *  stage-0 rows and no other rule, so it has nothing to scan. */
-function newestRules(repo: Repo, wiki: string): { list: RuleRow[]; total: number } {
-  const list = repo.sql
+/** The newest live rules of a wiki without their bodies, bounded by RULE_READ. Only a reload reads them. */
+function newestRules(repo: Repo, wiki: string): RuleRow[] {
+  return repo.sql
     .exec(
       `SELECT id, rev, created, updated, tags, COALESCE(json_extract(data, '$.summary'), '') AS text, COALESCE(json_extract(data, '$.source'), '') AS source
          FROM records WHERE wiki = ? AND kind = 'R' AND deleted = 0 ORDER BY seq DESC LIMIT ?`,
@@ -227,15 +201,14 @@ function newestRules(repo: Repo, wiki: string): { list: RuleRow[]; total: number
     )
     .toArray()
     .map((r) => ({ id: r["id"] as string, rev: Number(r["rev"]), text: String(r["text"] ?? ""), day: dayOf(String(r["updated"] ?? ""), String(r["created"] ?? "")), tags: JSON.parse(r["tags"] as string) as string[], source: String(r["source"] ?? "") }));
-  const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM records WHERE wiki = ? AND kind = 'R' AND deleted = 0 LIMIT ?)`, wiki, RULE_COUNT_CAP + 1).one()["n"]);
-  return { list, total };
 }
 
-/** How many of the global wiki's rules a repo that reads it only up to `limit` may see (no stage tag counts as 9); a floor at RULE_COUNT_CAP + 1. */
-function globalRuleTotal(repo: Repo, limit: number | null): number {
-  if (limit === null || limit >= STAGE_MAX) return newestRules(repo, "global").total;
-  const tags = Array.from({ length: limit + 1 }, (_, i) => `stage:${i}`);
-  return Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM (SELECT DISTINCT id FROM record_tags WHERE wiki = 'global' AND kind = 'R' AND tag IN (${tags.map(() => "?").join(",")}) LIMIT ?)`, ...tags, RULE_COUNT_CAP + 1).one()["n"]);
+/** The live stage-0 rules the view reads (a baseline view reads them all), and how many there are in all: the list is read to its
+ *  bound, so a rule past it is counted and the cut note names it, never dropped silently. */
+function stageZeroRules(repo: Repo): { rows: ReturnType<typeof stagedRows>; total: number } {
+  const rows = stagedRows(repo, ["R"], 0);
+  const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM record_tags WHERE wiki = 'global' AND tag = 'stage:0' AND kind = 'R'${repo.vis("vis")}`).one()["n"]);
+  return { rows, total };
 }
 
 /** The principles of a wiki (rules tagged `principle`, the churned ones left out, newest change first), by the tag index,
@@ -258,30 +231,27 @@ function principles(repo: Repo, wiki: string): { list: { id: string; text: strin
 /** Whether a global record is within a repo's `global_access`: a record with no stage tag counts as stage 9. */
 const withinAccess = (tags: readonly string[], limit: number | null): boolean => limit === null || (stageOf(tags) ?? STAGE_MAX) <= limit;
 
-/** Rules, principles, mistakes and memories for the wikis in scope. P: every live rule in scope (operator, 2026-12-11), in this
- *  order: stage-0 rules, the principles, the rules of the repo wiki the request names (`from.wiki`), the global rules tagged
- *  `project:<that wiki>`, the staged global rules (lowest stage first), then the newest of the other global rules. What the
- *  list's maximum or the bounded read leaves out is counted, so the cut note names it. X: the newest issues that still carry a
- *  lesson. M: the global wiki's memories up to the stage. A baseline view holds only stage 0 of each, whatever it asks, and no
- *  row it cannot read. The stage-0 rows are the operator's standing text for every authenticated device, so `baselineOn` (the
- *  global wiki exists) prints them even for a device whose wiki list leaves out `global` (`from.global` false); the rest of the
- *  global wiki stays out of such a device's reach. The local engine's `bootstrap.build_mempm` orders and bounds alike. */
+/** The rules and memories for the wikis in scope. A session start carries the stage-0 rules, ALL of them, and the stage-0 memories
+ *  (operator, 2026-12-11, shapa M68, job J275): the 6,000-character baseline budget keeps them small, and one the list's maximum
+ *  or the read bound leaves out is counted, so the cut note names it. Every other rule (principles, the repo's, the project's,
+ *  staged, the rest of the global wiki) and every mistake loads on demand, not here. X stays empty. The `stage` argument widens the
+ *  memories alone. The stage-0 rows are the operator's standing text for every authenticated device, so `baselineOn` (the global
+ *  wiki exists) prints them even for a device whose wiki list leaves out `global` (`from.global` false). A baseline view reads no
+ *  row it cannot read.
+ *
+ *  A reload (`from.reload`) is the lean set a context loss needs back: stage 0, the principles, the rules of the repo wiki the request
+ *  names (`from.wiki`) and the global rules tagged `project:<that wiki>`. The local engine's `bootstrap.build_mempm` is the twin. */
 export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage: number, limit: number | null = null, from: { wiki?: string; global?: boolean; reload?: boolean } = {}): Mempm {
   const over = { P: 0, X: 0, M: 0 };
   const shown = new Set<string>();
   const out: Mempm = { P: [], X: [], M: [], cut: over, shown, loaded: [] };
-  const reload = from.reload === true; // the lean set a reload brings: stage 0, principles, the named repo's rules and the project's own
+  const reload = from.reload === true;
   const seen = new Set<string>();
-  // The wikis whose rules are all read; a principle of any other wiki in scope is read as before and its older ones counted.
-  // A baseline view reads stage 0 only, which the stage rows above hold: it has no other rule to read.
-  const ruleWikis = new Set<string>(repo.baseline ? [] : [...(baselineOn && from.global ? ["global"] : []), ...(from.wiki && from.wiki !== "global" && scope.includes(from.wiki) ? [from.wiki] : [])]);
-  let seenRules = 0; // the rules of those wikis shown or counted by the maximum: what is left of their total is counted below
   const put = (list: Entry[], key: string, id: string, day: string, text: string, max: number, rev = 0) => {
     if (seen.has(key)) return;
     const t = line(text, 160);
     if (!t) return;
     seen.add(key);
-    if (list === out.P && ruleWikis.has(key.slice(0, key.indexOf("/")))) seenRules++;
     if (list.length >= max) {
       over[list === out.P ? "P" : list === out.X ? "X" : "M"]++;
       return;
@@ -292,48 +262,35 @@ export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage:
       out.loaded?.push(`${key}@${rev}`);
     }
   };
-  const stagedCap = limit === null ? STAGE_MAX : Math.min(STAGE_MAX, limit);
-  const rules = baselineOn ? stagedRows(repo, ["R"], from.global ? stagedCap : 0) : [];
   // A rule an agent device wrote carries its label first, so the cut at 160 characters never hides who wrote it.
   const labelled = (r: { text: string; source: string }) => agentLabel(r.source) + r.text;
-  for (const r of rules.filter((x) => x.stage === 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
+  if (baselineOn) {
+    const zero = stageZeroRules(repo);
+    for (const r of zero.rows) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
+    over.P += Math.max(0, zero.total - zero.rows.length); // a stage-0 rule the read bound left out: counted, never silent
+  }
+  if (!reload) {
+    if (baselineOn) for (const r of stagedRows(repo, ["M", "E", "C"], stage)) put(out.M, `global/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.M);
+    return out;
+  }
+
+  // The reload's extra rules. A baseline view reads stage 0 only, which the rows above hold: it has no other rule to read.
+  const ruleWikis = new Set<string>(repo.baseline ? [] : [...(baselineOn && from.global ? ["global"] : []), ...(from.wiki && from.wiki !== "global" && scope.includes(from.wiki) ? [from.wiki] : [])]);
   for (const w of scope) {
     const found = principles(repo, w);
     for (const r of found.list) if (w !== "global" || withinAccess(r.tags, limit)) put(out.P, `${w}/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.P, r.rev);
     if (!ruleWikis.has(w) && (w !== "global" || limit === null)) over.P += found.beyond; // the older principles never read: a cut, so the note says so
   }
-  let inScope = 0; // every rule of the wikis read in full, shown or not (each wiki's count is a floor past RULE_COUNT_CAP)
   if (from.wiki && ruleWikis.has(from.wiki)) {
-    const mine = newestRules(repo, from.wiki);
-    inScope += Math.min(mine.total, RULE_COUNT_CAP);
-    if (mine.total > RULE_COUNT_CAP) out.more = { ...out.more, P: true };
-    for (const r of mine.list) put(out.P, `${from.wiki}/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
+    for (const r of newestRules(repo, from.wiki)) put(out.P, `${from.wiki}/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
   }
-  if (ruleWikis.has("global")) {
-    const everyGlobal = globalRuleTotal(repo, limit);
-    inScope += Math.min(everyGlobal, RULE_COUNT_CAP);
-    if (everyGlobal > RULE_COUNT_CAP) out.more = { ...out.more, P: true };
-    if (from.wiki && from.wiki !== "global") {
-      const ids = repo.sql.exec(`SELECT id FROM record_tags WHERE wiki = 'global' AND tag = ? AND kind = 'R'${repo.vis("vis")} ORDER BY rev DESC LIMIT ?`, `${PROJECT_PREFIX}${from.wiki}`, RULE_READ).toArray();
-      for (const row of ids) {
-        const b = repo.brief("global", row["id"] as string);
-        if (b && withinAccess(b.tags, limit)) put(out.P, `global/${b.id}`, b.id, dayOf(b.updated, b.created), labelled({ text: b.text, source: b.source }), MEMPM_MAX.P, b.rev);
-      }
-    }
-    if (!reload) {
-      for (const r of rules.filter((x) => x.stage > 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
-      for (const r of newestRules(repo, "global").list) if (withinAccess(r.tags, limit)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
+  if (ruleWikis.has("global") && from.wiki && from.wiki !== "global") {
+    const ids = repo.sql.exec(`SELECT id FROM record_tags WHERE wiki = 'global' AND tag = ? AND kind = 'R'${repo.vis("vis")} ORDER BY rev DESC LIMIT ?`, `${PROJECT_PREFIX}${from.wiki}`, RULE_READ).toArray();
+    for (const row of ids) {
+      const b = repo.brief("global", row["id"] as string);
+      if (b && withinAccess(b.tags, limit)) put(out.P, `global/${b.id}`, b.id, dayOf(b.updated, b.created), labelled({ text: b.text, source: b.source }), MEMPM_MAX.P, b.rev);
     }
   }
-  if (reload) return out;
-  over.P += Math.max(0, inScope - seenRules);
-
-  // An issue takes no stage: in the global wiki it counts as stage 9.
-  const issues = scope.filter((w) => w !== "global" || withinAccess([], limit)).flatMap((w) => newestIssues(repo, w, 40)).filter((r) => !r.tags.some((t) => NOT_A_LESSON.includes(t)));
-  issues.sort((a, b) => b.day.localeCompare(a.day) || b.seq - a.seq);
-  for (const r of issues) put(out.X, `${r.wiki}/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.X);
-
-  if (baselineOn) for (const r of stagedRows(repo, ["M", "E", "C"], stage)) put(out.M, `global/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.M);
   return out;
 }
 
@@ -353,23 +310,15 @@ export function mempmBlock(m: Mempm, room: number): string {
   return fitMempm(m, room).block;
 }
 
-/** The JSON of a mempm with no entry: each entry adds its own length, and one comma after the first of its list. */
-const EMPTY_JSON = '{"P":[],"X":[],"M":[]}';
-
 function fitMempm(m: Mempm, room: number): { block: string; kept: Record<MempmKey, number> } {
-  // The entries are measured once and popped by arithmetic: re-encoding the whole list for every pop would be quadratic in P.
-  const lens = Object.fromEntries(MEMPM_KEYS.map((k) => [k, m[k].map((e) => mempmJson({ P: [], X: [], M: [], [k]: [e] }).length - EMPTY_JSON.length)])) as Record<MempmKey, number[]>;
-  const kept: Record<MempmKey, number> = { P: m.P.length, X: m.X.length, M: m.M.length };
-  const sums = Object.fromEntries(MEMPM_KEYS.map((k) => [k, lens[k].reduce((a, b) => a + b, 0)])) as Record<MempmKey, number>;
-  const size = () => MEMPM_HEAD.length + 1 + EMPTY_JSON.length + MEMPM_KEYS.reduce((n, k) => n + sums[k] + Math.max(0, kept[k] - 1), 0);
+  const lists: Mempm = { P: [...m.P], X: [...m.X], M: [...m.M] };
+  const size = () => MEMPM_HEAD.length + 1 + mempmJson(lists).length;
   while (size() > room) {
-    const key = (["M", "X", "P"] as const).find((k) => kept[k]);
+    const key = (["M", "X", "P"] as const).find((k) => lists[k].length);
     if (!key) return { block: "", kept: { P: 0, X: 0, M: 0 } };
-    kept[key]--;
-    sums[key] -= lens[key][kept[key]]!;
+    lists[key].pop();
   }
-  const lists: Mempm = { P: m.P.slice(0, kept.P), X: m.X.slice(0, kept.X), M: m.M.slice(0, kept.M) };
-  return { block: `${MEMPM_HEAD}\n${mempmJson(lists)}`, kept };
+  return { block: `${MEMPM_HEAD}\n${mempmJson(lists)}`, kept: { P: lists.P.length, X: lists.X.length, M: lists.M.length } };
 }
 
 /** The line a cut prints, so a cut is never silent: the counts left out, then the calls that load them. The local engine prints
@@ -381,7 +330,7 @@ const CUT_CALLS = { P: '`search` {types:["rule"]}', X: '`search` {types:["issue"
 export function cutNote(left: Record<MempmKey, number>, more: Partial<Record<MempmKey, boolean>> = {}): string {
   const keys = MEMPM_KEYS.filter((k) => left[k] > 0);
   if (!keys.length) return "";
-  // A `+` after a count says it is a floor: the read stopped at its bound (RULE_COUNT_CAP) and more exist.
+  // A `+` after a count says it is a floor: the read stopped at its bound and more exist.
   const counts = keys.map((k) => `${left[k]}${more[k] ? "+" : ""} ${CUT_WORDS[k]} (${k})`).join(", ");
   return `${MEMPM_CUT}${counts}; not shown above. Load them: ${keys.map((k) => CUT_CALLS[k]).join(", ")}.`;
 }

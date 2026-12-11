@@ -378,8 +378,9 @@ describe("the baseline reaches every authenticated device", () => {
     for (const above of [rule5, mem3, skill4, body4]) expect(text, above).not.toContain(above);
     // the threshold still works for a device that may read the global wiki (a skill is never in the text: the `skills` tool has it)
     const wide = await sessionText(withGlobal, { stage: 9 });
-    for (const above of [rule5, mem3]) expect(wide, `wide ${above}`).toContain(above);
-    for (const never of [skill4, body4]) expect(wide, `wide ${never}`).not.toContain(never);
+    // the threshold widens the memories only: a staged rule never loads at session start (M68, J275)
+    expect(wide, "wide memory").toContain(mem3);
+    for (const never of [rule5, skill4, body4]) expect(wide, `wide ${never}`).not.toContain(never);
   });
 
   it("tells a baseline device nothing of tools it may not use, even when no focus is set", async () => {

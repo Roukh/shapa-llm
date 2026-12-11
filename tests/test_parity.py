@@ -175,28 +175,28 @@ def test_the_mempm_block_has_the_same_heading_keys_order_and_limits():
     assert "[id, date, text]" in bootstrap.MEMPM_HEAD            # the field order of every entry
     assert _list("MEMPM_KEYS") == list(bootstrap.MEMPM_KEYS) == ["P", "X", "M"]
     worker = re.search(r"export const MEMPM_MAX = \{ P: (\d+), X: (\d+), M: (\d+) \}", _ts_files())
-    assert worker
-    got = dict(zip("PXM", map(int, worker.groups())))
-    # J275 (operator, 2026-12-11, global T160): the MCP answer has no hook cap, so the Worker's P carries every live rule in scope
-    # (its limit is the text budget and a read bound); the local hook text is held to 8,000 characters and keeps 130. X and M are alike.
-    assert got["P"] > bootstrap.MEMPM_MAX["P"] == 130
-    assert {k: got[k] for k in "XM"} == {k: bootstrap.MEMPM_MAX[k] for k in "XM"}
+    assert worker and dict(zip("PXM", map(int, worker.groups()))) == bootstrap.MEMPM_MAX
     share = re.search(r"\bconst MEMPM_SHARE\s*=\s*([\d.]+)\s*;", _ts_files())
     assert share and float(share.group(1)) == bootstrap.MEMPM_SHARE
     assert _list("NOT_A_LESSON") == list(bootstrap.NOT_A_LESSON)
     assert consts["PRINCIPLE"] == "principle" and "principle" in db.LEARNING_TAGS
 
 
-def test_the_rules_a_session_start_reads_are_bounded_and_ordered_alike_on_both_sides():
-    """Every live rule in scope loads (operator, 2026-12-11): the bound of one read, and the order the other rules follow
-    the stage-0 rules and the principles in, are the same text on both sides."""
-    assert re.search(r"export const RULE_READ = MEMPM_MAX\.P;", _ts_files())   # the Worker reads as many rules as it lists (J275)
-    assert bootstrap.RULE_READ == 2 * bootstrap.MEMPM_MAX["P"]                 # the hook's list is short, so its read is twice it
+def test_the_session_start_loads_stage_zero_rules_only_and_a_reload_keeps_its_set_alike_on_both_sides():
+    """The session start loads the stage-0 rules and no other rule or mistake (operator, 2026-12-11, shapa M68, J275): the
+    bound of one read and the reload's order (stage 0, principles, the repo's rules, the project's own) are the same text on
+    both sides, and neither side keeps the old every-live-rule reads."""
+    assert re.search(r"export const RULE_READ = 2 \* MEMPM_MAX\.P;", _ts_files())
+    assert bootstrap.RULE_READ == 2 * bootstrap.MEMPM_MAX["P"]
     ts = _ts_files()
     py = (SRC.parent.parent / "shapa" / "bootstrap.py").read_text(encoding="utf-8")
-    order = ["the rules of the repo wiki the request names", "the global rules tagged", "the staged global rules", "the newest of the other global rules"]
-    assert all(x in ts for x in order)
-    assert all(x in py for x in ("repo\n    wiki's own rules", "the global rules tagged for the project", "the staged global rules", "newest of the other global rules"))
+    flat = lambda text: " ".join(text.replace("*", " ").replace("//", " ").split())  # noqa: E731 - comment markers and line breaks do not matter
+    assert "stage 0, the principles, the rules of the repo wiki the request names" in flat(ts)
+    assert "stage-0 rules, the learned principles, the repo wiki's rules and the global rules tagged for the project" in flat(py)
+    for old in ("RULE_COUNT_CAP", "globalRuleTotal", "newestIssues"):
+        assert old not in ts, old
+    for old in ("_global_rules", "_lesson_issues", "ENGINE_SOURCES"):
+        assert old not in py, old
     assert "project:" in ts and bootstrap.db.PROJECT_PREFIX == "project:"
 
 

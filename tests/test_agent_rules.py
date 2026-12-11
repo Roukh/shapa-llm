@@ -119,12 +119,12 @@ def test_the_operator_adopts_an_agents_rule_with_stage_set_and_the_label_goes(wi
     g.close()
     assert "Run the tests before you commit" in _p_texts(wikis)
     # and `stage clear` takes an agent's rule off the baseline altogether: it is a plain live rule, which the session
-    # start still loads, after the baseline
+    # start no longer loads (only stage 0 does: operator, 2026-12-11, M68)
     g = wikis.conn(wikis.global_wiki)
     stages.clear_stage(g, out["id"])
     assert db.stage_of([r[0] for r in g.execute("SELECT tag FROM tags WHERE id = ?", (out["id"],))]) is None
     g.close()
-    assert "Run the tests before you commit" in _p_texts(wikis)
+    assert "Run the tests before you commit" not in _p_texts(wikis)
 
 
 def test_a_rule_the_cli_writes_keeps_its_plain_source_and_no_label(wikis, g):

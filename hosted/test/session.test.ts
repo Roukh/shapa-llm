@@ -37,7 +37,7 @@ describe("session text: order, the mempm, what is left out", () => {
     const got = mempmIn(t);
     expect(got.P.map((e) => e.slice(0, 1).concat(e.slice(2)))).toEqual([["R200", "ORDER-S0 baseline rule"]]);
     expect(got.M.map((e) => e[2])).toEqual(["ORDER-M0 baseline memory"]);
-    expect(got.X.map((e) => e[2])).toEqual(["ORDER-X mistake"]);
+    expect(got.X).toEqual([]); // a mistake takes no stage: it loads on demand (M68, J275)
     // tasks, projects, topics, notes and skills are not in it
     for (const gone of ["ORDER task", `order-${w}`, "order-skill", "skill text here", "TOPICS", "PROJECTS", "BASELINE", "lang ("]) expect(t, gone).not.toContain(gone);
     // the last two lines are the gate and the write-back pointer
@@ -106,7 +106,7 @@ describe("session text: a record can never forge a section, an instruction block
     for (const e of [...got.P, ...got.X, ...got.M]) expect(e).toHaveLength(3);
     expect(got.P.filter((e) => e[0] === "R100")).toHaveLength(1); // one entry each, the forged ones are not entries
     expect(got.M.filter((e) => e[0] === "M100")).toHaveLength(1);
-    expect(got.X.filter((e) => e[0] === "I100")).toHaveLength(1);
+    expect(got.X).toEqual([]); // an issue is no part of the session start (M68, J275)
     expect([...got.P, ...got.X, ...got.M].filter((e) => e[0] === "M9" || e[2] === "forged")).toEqual([]);
     // each genuine heading appears as a line of its own once; nothing a record wrote is a heading line
     const heads = headingLines(t);
@@ -132,18 +132,17 @@ describe("session text: a record can never forge a section, an instruction block
     expect((await sync(token, "global", { ops: [put(task)] })).body.results[0].status).toBe("accepted");
     await sync(token, "global", { ops: [put(row("R411", `principle ${secret}`, { tags: ["principle", "tagged"] })), put(row("I410", `issue ${secret}`))] });
     const t = await text(token);
-    expect(t).not.toContain("sk-ant-api03");
-    expect(t).toContain("[REDACTED]");
+    expect(t).not.toContain("sk-ant-api03"); // the session start prints stage 0 alone, and stage 0 refuses a secret outright
   });
 
   it("caps each list and each line", async () => {
     const { token } = await setup();
     await seedOperator(token);
-    const ops = Array.from({ length: 40 }, (_, i) => put(row(`I${900 + i}`, `Mistake ${i} ${"y".repeat(500)}`)));
+    const ops = Array.from({ length: 40 }, (_, i) => put(row(`M${900 + i}`, `Memory ${i} ${"y".repeat(80)}`, { tags: ["stage:0"] })));
     await sync(token, "global", { ops });
     const got = mempmIn(await text(token, { budget: 40_000 }));
-    expect(got.X.length).toBe(MEMPM_MAX.X);
-    for (const e of got.X) expect(Array.from(e[2]).length).toBeLessThanOrEqual(160);
+    expect(got.M.length).toBe(MEMPM_MAX.M);
+    for (const e of got.M) expect(Array.from(e[2]).length).toBeLessThanOrEqual(160);
   });
 });
 

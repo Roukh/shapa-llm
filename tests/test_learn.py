@@ -10,7 +10,7 @@ from unittest import mock
 import pytest
 
 from shapa import bootstrap, db, focus, ledger, learn, metrics, skills
-from tests.learnkit import at, correct, lexical_only, make_repo, mempm, rows  # noqa: F401
+from tests.learnkit import at, correct, lean, lexical_only, make_repo, mempm, rows  # noqa: F401
 
 PNPM = "No, you used pnpm to install packages in the worktree, use npm install there instead."
 PNPM_AGAIN = "Wrong again, you ran pnpm install in the worktree, I said use npm install."
@@ -267,7 +267,7 @@ def test_a_crafted_principle_is_flattened_masked_and_flagged_not_trusted(wikis):
     assert res["warnings"]
     summary = rows(wikis.global_wiki, "R")[0].summary
     assert "<" not in summary and ">" not in summary and "\n" not in summary
-    text = bootstrap.build_context(start=wikis.repo)
+    text = lean(wikis.repo)
     entry = mempm(text)["P"]
     assert [e[0] for e in entry] == ["R1"] and len(entry[0]) == 3  # one [id, date, text] entry, one line of JSON
     block = next(l for l in text.splitlines() if l.startswith('{"P":'))
@@ -290,7 +290,7 @@ def test_every_principle_prints_as_one_capped_masked_entry(wikis):
                    "", tags=["principle", "evidence:1"], source="learn", privileged=True)
     c.close()
     learn._mark_local(wikis.global_wiki, "R1")      # local or not, the cap and the mask hold
-    text = bootstrap.build_context(start=wikis.repo)
+    text = lean(wikis.repo)
     shown = mempm(text)["P"]
     assert 1 <= len(shown) <= bootstrap.MEMPM_MAX["P"]
     assert all(len(e[2]) <= db.SUMMARY_MAX for e in shown) and "sk-abcdefghijkl" not in text
@@ -411,10 +411,10 @@ def test_a_principle_learned_in_repo_a_is_a_violation_in_repo_b_and_served_there
     assert "violations:1" in tags(wikis.global_wiki, "R1")
     assert {"repeat", "violation", "repeat-of:global:R1"} <= tags(b / ".shapa", "I1")
     # repo B has no rules of its own, and this device did not write the counters on the rule: it is still served
-    text = bootstrap.build_context(start=b)
+    text = lean(b)
     assert [e[0::2] for e in mempm(text)["P"]] == [["R1", PNPM_RULE]]
     c = make_repo(tmp_path, "repo-c")
-    small = bootstrap.build_context(start=c, budget=2450)  # the MEMPM head names the [agent:NAME] label: 27 characters more than it was
+    small = lean(c, budget=2450)  # the MEMPM head names the [agent:NAME] label: 27 characters more than it was
     assert PNPM_RULE in small and len(small) <= 2600
 
 
@@ -473,11 +473,11 @@ def test_principles_are_ranked_by_the_fires_and_more_topics_than_slots_show_the_
     for i, (a, b) in enumerate(topics, start=1):
         correct(wikis.repo, a, now=at(i))
         apply(wikis.repo, f"I{i}", b, now=at(i))
-    text = bootstrap.build_context(start=wikis.repo)
+    text = lean(wikis.repo)
     shown = mempm(text)["P"]
     assert len(shown) == len(topics)                                # every topic has its entry
     assert shown[0][2] == HEADER_RULE                               # the header principle matches the fire, so it leads
-    tiny = bootstrap.build_context(start=wikis.repo, budget=len(text) - 60)
+    tiny = lean(wikis.repo, budget=len(text) - 60)
     assert len(tiny) < len(text) and "fires [" in tiny
 
 
@@ -491,6 +491,12 @@ def test_serving_is_counted_on_this_device_by_the_hook_entry_only(wikis, monkeyp
         bootstrap.main(["--cwd", str(wikis.repo)])
     capsys.readouterr()
     with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"cwd": str(wikis.repo), "session_id": "sid12345"}))):
+        with pytest.raises(SystemExit):
+            bootstrap.main([])
+    capsys.readouterr()
+    assert learn.served_total(wikis.global_wiki) == 0     # a session start carries the stage-0 rules alone (M68): no principle is served
+    # the reload after a compaction carries the principles, and the hook entry counts them
+    with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"cwd": str(wikis.repo), "session_id": "sid12345", "source": "compact"}))):
         with pytest.raises(SystemExit):
             bootstrap.main([])
     capsys.readouterr()
@@ -741,7 +747,8 @@ def test_the_cli_speaks_json_for_pending_apply_and_principles(wikis, capsys, mon
     assert learn.run_learn(["apply", "I1", "--principle", PNPM_RULE, "--scope", "repo", *cwd]) == 0   # already learned
     capsys.readouterr()
     monkeypatch.chdir(wikis.repo)
-    with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"cwd": str(wikis.repo), "session_id": "sid12345"}))):
+    # a principle is served by the reload after a compaction (a plain session start carries the stage-0 rules alone, M68)
+    with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"cwd": str(wikis.repo), "session_id": "sid12345", "source": "compact"}))):
         with pytest.raises(SystemExit):
             bootstrap.main([])
     capsys.readouterr()

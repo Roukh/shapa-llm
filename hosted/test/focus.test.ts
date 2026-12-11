@@ -169,7 +169,7 @@ describe("focus: session start", () => {
     expect(text).not.toContain("names:");
     expect(text).not.toContain(`${b} `);
     expect(text).not.toContain("A job of the third feature");
-    expect(text).toContain("Always run the tests first"); // every live rule of the wiki loads (operator, 2026-12-11)
+    expect(text).not.toContain("Always run the tests first"); // a plain rule loads on demand: the session start carries stage 0 alone (M68, J275)
     expect(text).toContain("`focus` (a fire's jobs and tasks)");
     const full = await sessionText(token, { wiki: w, full: true });
     expect(full).toContain("Always run the tests first");
@@ -184,9 +184,9 @@ describe("focus: session start", () => {
     await putFocus(token, w, { northstar: "North", fires: [{ feature: fs[0] }, { feature: fs[1] }, { feature: fs[2] }] });
     const small = (await sessionText(token, { wiki: w }));
     const big = (await sessionText(token, { wiki: w, full: true, budget: 40000 }));
-    // every live rule loads (operator, 2026-12-11), so the focused text is no longer half the full one: it is smaller, and no job is in it
-    expect(small.length, `bytes: full=${big.length} focused=${small.length}`).toBeLessThan(big.length);
-    expect(small).toContain("Rule 3:");
+    // the session start carries the stage-0 rules alone (M68, J275): the focused text is a fraction of the full one, with no rule and no job in it
+    expect(small.length, `bytes: full=${big.length} focused=${small.length}`).toBeLessThan(big.length / 2);
+    expect(small).not.toContain("Rule 3:");
     expect(small).not.toContain("Job 3:");
   });
 

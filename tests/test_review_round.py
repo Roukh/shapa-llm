@@ -183,7 +183,7 @@ def test_the_default_budget_bounds_the_focused_output(huge):
         assert f"{n}. F" in text
     assert "Job 0 of feature 0" not in text and "Task 0 of job" not in text      # a fire is one line: no tree
     got = mempm(text)
-    assert 0 < len(got["P"]) <= bootstrap.MEMPM_MAX["P"] and 0 < len(got["X"]) <= bootstrap.MEMPM_MAX["X"]
+    assert 0 < len(got["P"]) <= bootstrap.MEMPM_MAX["P"] and got["X"] == []   # mistakes are on demand (operator, 2026-12-11, M68)
     assert 0 < len(got["M"]) <= bootstrap.MEMPM_MAX["M"]
 
 

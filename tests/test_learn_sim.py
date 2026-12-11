@@ -13,7 +13,7 @@ from datetime import timedelta
 import pytest
 
 from shapa import bootstrap, db, focus, learn, metrics
-from tests.learnkit import mempm
+from tests.learnkit import lean, mempm
 from tests.learnkit import at, correct, lexical_only, make_repo, rows  # noqa: F401
 
 TOPICS = {
@@ -79,7 +79,7 @@ def simulate(wikis, topics, learning: bool, leak=None):
             sid = f"w{w}r{ri}".ljust(8, "0")
             start = at(7 * w, hours=ri)
             metrics.record(repo / ".shapa", "session", session=sid, now=start)
-            lines = printed(bootstrap.build_context(start=repo))
+            lines = printed(lean(repo))
             shown_counts.append(len(lines))
             for k, topic in enumerate(topics):
                 if any(topics[topic][0] in l for l in lines) and (w, repo.name, topic) != leak:
@@ -141,7 +141,7 @@ def test_six_topics_all_fit_in_p_so_the_repeats_stop_and_the_rule_count_holds(wi
 def test_the_fire_decides_which_principle_leads_p(wikis):
     topics = {**TOPICS, **MORE}
     simulate(wikis, topics, learning=True)
-    text = bootstrap.build_context(start=wikis.repo)
+    text = lean(wikis.repo)
     lines = printed(text)
     assert len(lines) == len(topics)
     assert TOPICS["header"][0] in lines[0]                                 # the fire is about the mobile header
