@@ -302,6 +302,7 @@ class Policy:
     problems: tuple[str, ...]
     violations: tuple[Violation, ...]
     allow_loosen: tuple[str, ...] = ()
+    configured: bool = False  # some layer file holds policy keys: the operator has opted in
 
     @property
     def preset(self) -> str:
@@ -602,6 +603,7 @@ def load(cwd=None) -> Policy:
     state = _State()
     read_layers: list[Layer] = []
     allow: tuple[str, ...] = ()
+    configured = False
     for layer in layers:
         try:
             raw = hierarchy.read_toml(Path(layer.path))
@@ -610,6 +612,7 @@ def load(cwd=None) -> Policy:
             read_layers.append(layer)
             continue
         read = _read_values(raw, layer, problems)
+        configured = configured or any(k in raw for k in hierarchy.POLICY_KEYS)
         read_layers.append(layer)
         if layer.name == "global":
             allow = read.allow_loosen
@@ -623,4 +626,4 @@ def load(cwd=None) -> Policy:
     return Policy(
         values=MappingProxyType(dict(state.values)), origins=MappingProxyType(dict(state.origins)),
         layers=tuple(read_layers), problems=tuple(problems), violations=tuple(state.violations),
-        allow_loosen=allow)
+        allow_loosen=allow, configured=configured)

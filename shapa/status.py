@@ -288,7 +288,15 @@ def gather(start=None, *, load_model: bool = True) -> dict:
             "repo_wiki_missing_here": repo_wiki_missing_here(start),
             "git_hooks": git_hooks_report(start),
             "harness": harness_report(start),
+            "policy": policy_report(start),
             "prompts": prompts_report(start)}
+
+
+def policy_report(start=None) -> dict:
+    """What the harness settings on this machine get wrong against the policy (``shapa/policydoctor.py``)."""
+    from shapa import policydoctor
+
+    return policydoctor.report(start)
 
 
 def prompts_report(start=None) -> dict:
@@ -336,6 +344,7 @@ def problems(report: dict) -> list[str]:
                     "https://raw.githubusercontent.com/Roukh/shapa-llm/main/bootstrap.sh | sh")
     for kind, cmd in harness.get("broken", []):
         out.append(f"{kind} command does not resolve ({cmd!r}) - re-run the installer")
+    out.extend(f"policy: {f}" for f in (report.get("policy") or {}).get("findings", []))
     for p in (report.get("prompts") or {}).get("harnesses", []):
         for problem in p["problems"]:
             out.append(f"system prompt for {p['harness']}: {problem}")
