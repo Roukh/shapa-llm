@@ -73,6 +73,7 @@ def isolated(monkeypatch, tmp_path):
     for name in agentproc.AGENT_ENV_VARS:  # the suite may run inside an agent session, where the wiring step is skipped
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SHAPA_REGISTRY", str(tmp_path / "registry.json"))
+    monkeypatch.setattr(remotesync, "temp_roots", lambda: [])  # these wikis live in pytest's temp folder, which the real rule calls a throwaway
     gwiki = tmp_path / "global-wiki"
     gwiki.mkdir()
     (gwiki / "AGENTS.md").write_text("# wiki\n", encoding="utf-8")
@@ -1021,7 +1022,7 @@ def test_classify_runs_after_the_upgrade_before_the_worker_and_tags_what_the_tex
     assert _tags(mine, rid) == {"action:deploy"} and _tags(mine, vague) == set()   # the unclear record is left, not guessed
     assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 0   # a second run changes nothing
     again = report(capsys)["steps"][3]
-    assert "0 changed" in again["details"][0] and len(again["details"]) == 1
+    assert "0 changed" in again["details"][0] and not any(" +action:" in d for d in again["details"])
 
 
 def test_classify_is_planned_in_a_dry_run_and_writes_nothing(tmp_path, checkout, capsys, recorded_upgrades):

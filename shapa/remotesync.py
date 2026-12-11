@@ -14,8 +14,10 @@ raised, and at most one line is printed.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -110,6 +112,7 @@ def _registered_primary(here: Path, ident: str) -> Path | None:
     wiki and the same ``host/owner/repo`` origin. A checkout the registry does not hold counts as the newest, so a registered twin
     is its primary. ``None`` when *here* is the first, or no other exists."""
     ranked = []
+    here_is_temp = any(here.is_relative_to(t) for t in temp_roots())
     for path, entry in registry.load().items():
         folder = Path(path).parent
         if not (folder / ".git").is_dir() or not _has_wiki(folder) or _identity(origin_url(folder)) != ident:
@@ -118,6 +121,9 @@ def _registered_primary(here: Path, ident: str) -> Path | None:
             folder = folder.resolve()
         except OSError:
             continue
+        if _folder_reason(folder, temp=not here_is_temp):
+            continue  # a worktree, an agent's copy or (for a checkout that is not itself in a temp folder) a temp checkout is never
+            # anybody's primary, whenever it was registered: an older registration must not turn the real repo into a clone
         added = entry.get("added")
         ranked.append(((added if isinstance(added, str) and added else "~"), len(folder.parts), str(folder), folder))
     mine = next((r[:3] for r in ranked if r[3] == here), ("~~", 0, ""))  # unregistered: the newest of them all
@@ -156,6 +162,56 @@ def clone_of(root, *, named: bool = False) -> Path | None:
                 return parent
         return _registered_primary(real, ident)
     return None
+
+
+_AGENT_DIR = re.compile(r"agent-.+")
+_AGENT_OWN = re.compile(r"agent-[0-9a-f]{6,}")   # the name an agent's worktree gets (agent- plus a hex id)
+
+
+def temp_roots() -> list[Path]:
+    """The scratch folders of this machine, resolved: a checkout there is a throwaway, never a repo of the operator's."""
+    out: list[Path] = []
+    for raw in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm", os.environ.get("TMPDIR")):
+        if not raw:
+            continue
+        try:
+            p = Path(raw).resolve()
+        except OSError:
+            continue
+        if p != Path(p.anchor) and p not in out:   # never the filesystem root itself
+            out.append(p)
+    return out
+
+
+def clone_reason(wiki_root, origin: bool = True) -> str:
+    """Why the checkout *wiki_root* sits in is a worktree or a clone of another checkout, and so no wiki of its own; ``""`` for a
+    primary. A checkout is one when it sits under a ``.worktrees`` folder, or inside an ``agent-*`` folder (or is named like an
+    agent's own, ``agent-`` and a hex id: a repo that merely starts with ``agent-`` is still a repo), or in a temp folder; when its
+    ``.git`` is a FILE (a linked worktree); or when :func:`clone_of` finds a checkout it copies. The folder rules read the real
+    path, so a symlink cannot move a clone out of its folder."""
+    try:
+        real = checkout_dir(wiki_root).resolve()
+    except OSError:
+        return ""
+    reason = _folder_reason(real)
+    if reason or not origin:   # origin=False: the folder rules alone (the operator's tree names the primary, whatever the origins say)
+        return reason
+    primary = clone_of(wiki_root)
+    return f"a clone of {primary}: the same repository" if primary else ""
+
+
+def _folder_reason(real: Path, temp: bool = True) -> str:
+    """The folder rules of :func:`clone_reason` for the resolved checkout *real*: where it sits, and what its ``.git`` is."""
+    if ".worktrees" in real.parts:
+        return "it sits under a .worktrees folder"
+    if any(_AGENT_DIR.fullmatch(p.name) for p in real.parents) or _AGENT_OWN.fullmatch(real.name):
+        return "it sits in an agent-* folder"
+    for t in (temp_roots() if temp else ()):
+        if real.is_relative_to(t):
+            return "it sits in a temp folder"
+    if (real / ".git").is_file():
+        return "its .git is a file: a linked git worktree"
+    return ""
 
 
 def is_named(root, key: str | None = None, rdir: Path | None = None) -> bool:
