@@ -40,6 +40,9 @@ async function seed(): Promise<World> {
   await hide(await create(op, w, { type: "issue", summary: `${HIDDEN}-ISSUE`, tags: ["hidden-only-tag"] }));
   await sync(op, w, { ops: [put(skillDoc("D80", "hidden-skill", 1, "pending", ["stage:1", "hidden-only-tag"], `${HIDDEN}-SKILLBODY`))] });
   hiddenIds.push("D80");
+  await sync(op, w, { ops: [put({ ...row("D81", "hidden-flow"), kind: "D", data: { title: "hidden-flow", body: `- [ ] ${HIDDEN}-WORKFLOW`, alias: null, mime: "text/markdown", source: "" },
+    tags: ["workflow", "workflow:hidden-flow", "v:1", "status:pending", "stage:1", "hidden-only-tag"] })] });
+  hiddenIds.push("D81");
   const stage0 = await sync(op, "global", { ops: [put(row(`R${500 + k}`, "VISIBLE-S0-RULE", { tags: ["stage:0", "shared-tag", `project:${project}`] })), put(skillDoc(`D${800 + k}`, "visible-skill", 1, "active", ["stage:0"], "VISIBLE-SKILLBODY"))] });
   expect(stage0.body.results.map((r: { status: string }) => r.status)).toEqual(["accepted", "accepted"]);
   const idea = await create(op, w, { type: "idea", summary: "VISIBLE-IDEA", tags: ["shared-tag"], project });
@@ -142,7 +145,7 @@ describe("reach: what a baseline device reads", () => {
       // the start text carries stage 0 of each, whatever stage it asks for
       const got = mempmIn(await sessionText(c.token, { wiki: s.w, stage: 9 }));
       expect(got.P.map((e) => e[2]), c.name).toContain(`S0-PRINCIPLE-${k}`);
-      expect(got.X.map((e) => e[2]), c.name).toContain(`S0-MISTAKE-${k}`);
+      expect(got.X, c.name).toEqual([]); // a mistake takes no stage: search and get read it, the start text does not (M68, J275)
       expect(got.M.map((e) => e[2]), c.name).toContain(`S0-MEMORY-${k}`);
       expect(JSON.stringify(got), c.name).not.toContain(`S1-`);
       // search finds them, get opens them
@@ -164,7 +167,7 @@ describe("reach: what a baseline device reads", () => {
       expect((await tool(c.token, "tasks", {})).text, c.name).toContain("VISIBLE-GLOBAL-TASK");
       expect((await tool(c.token, "search", { query: "VISIBLE-NOTE", wiki: s.w })).text, c.name).toContain(s.visible.note);
       expect((await tool(c.token, "get", { id: s.visible.note, wiki: s.w })).text, c.name).toContain("VISIBLE-NOTE");
-      expect(JSON.parse((await tool(c.token, "skills", { wiki: "global" })).text).map((x: { name: string }) => x.name), c.name).toContain("visible-skill");
+      expect(JSON.parse((await tool(c.token, "skills", { wiki: "global" })).text).skills.map((x: { name: string }) => x.name), c.name).toContain("visible-skill");
       expect(JSON.parse((await tool(c.token, "skill", { name: "visible-skill", wiki: "global" })).text).body, c.name).toContain("VISIBLE-SKILLBODY");
       expect((await tool(c.token, "skill", { name: "hidden-skill", wiki: s.w })).isError, c.name).toBe(true);
     }
@@ -250,6 +253,9 @@ describe("reach: what a baseline device reads", () => {
       "/v1/wikis/{wiki}/focus": [`/v1/wikis/${w}/focus`],
       "/v1/wikis/{wiki}/skills": [`/v1/wikis/${w}/skills`, "/v1/wikis/global/skills"],
       "/v1/wikis/{wiki}/skills/{name}": [`/v1/wikis/${w}/skills/hidden-skill?version=1`, `/v1/wikis/${w}/skills/hidden-skill`, "/v1/wikis/global/skills/visible-skill"],
+      "/v1/wikis/{wiki}/scope": [`/v1/wikis/${w}/scope?action=build&folder=hidden&service=hidden`, `/v1/wikis/${w}/scope?action=plan,test,review&page=2`, "/v1/wikis/global/scope?action=build"],
+      "/v1/wikis/{wiki}/workflows": [`/v1/wikis/${w}/workflows`, "/v1/wikis/global/workflows"],
+      "/v1/wikis/{wiki}/workflows/{name}": [`/v1/wikis/${w}/workflows/hidden-flow?version=1`, `/v1/wikis/${w}/workflows/hidden-flow`],
       "/v1/search": [`/v1/search?q=${HIDDEN}`, `/v1/search?q=hidden&k=50`, "/v1/search?tags=hidden-only-tag", "/v1/search?tags=shared-tag&k=50", `/v1/search?q=VISIBLE&types=rule,memory,issue,skill`],
       "/v1/tags": ["/v1/tags?system=1&limit=1000", `/v1/tags?wiki=${w}&system=1`, "/v1/tags?prefix=hidden"],
       "/v1/get": [`/v1/get?id=R1`, `/v1/get?id=M1&wiki=${w}`, "/v1/get?id=D80", `/v1/get?id=${s.visible.rule}`],
@@ -269,6 +275,7 @@ describe("reach: what a baseline device reads", () => {
           expect(r.text, `${c.name} ${url}`).not.toContain(HIDDEN);
           expect(r.text, `${c.name} ${url}`).not.toContain("hidden-only-tag");
           if (r.status === 200) expect(r.text, `${c.name} ${path}`).not.toContain("hidden-skill"); // a 404 may echo the name asked for
+          if (r.status === 200) expect(r.text, `${c.name} ${path}`).not.toContain("hidden-flow");
           expect(r.text).not.toContain("stage:1");
         }
       }
@@ -280,6 +287,9 @@ describe("reach: what a baseline device reads", () => {
         focus: [{ wiki: w }, { wiki: "global" }],
         skills: [{ wiki: w }, { wiki: "global" }],
         skill_match: [{ text: "hidden skill description", wiki: w }, { text: HIDDEN }, { text: "visible skill description" }],
+        scope_load: [{ wiki: w, action: ["build", "plan"], folder: ["hidden"] }, { wiki: "global", action: ["test"] }],
+        workflows: [{ wiki: w }, { wiki: "global" }],
+        workflow: [{ name: "hidden-flow", wiki: w, version: 1 }, { name: "hidden-flow", wiki: w }],
         skill: [{ name: "hidden-skill", wiki: w, version: 1 }, { name: "hidden-skill", wiki: w }, { name: "visible-skill", wiki: "global" }],
         search: [{ query: HIDDEN }, { query: "hidden", k: 50 }, { query: "", tags: ["hidden-only-tag"] }, { query: "", tags: ["shared-tag"], k: 50 }],
         get: [{ id: "R1", wiki: w }, { id: "D80" }, { id: "M1" }],
@@ -299,6 +309,7 @@ describe("reach: what a baseline device reads", () => {
           expect(r.text, `${c.name} ${name} ${JSON.stringify(args)}`).not.toContain(HIDDEN);
           expect(r.text).not.toContain("hidden-only-tag");
           if (!r.isError) expect(r.text).not.toContain("hidden-skill"); // an error may echo the name that was asked for
+          if (!r.isError) expect(r.text).not.toContain("hidden-flow");
           expect(r.text).not.toContain("stage:1");
         }
       }
@@ -530,7 +541,7 @@ describe("reach: what a baseline device writes", () => {
       // a rename onto a taken alias keeps the alias the record had
       const mine = await create(c.token, s.w, { type: "idea", summary: `mine ${freshKey()}`, alias: `mine-${freshKey()}` });
       const renamed = await send("PATCH", rec(s.w, `/${mine.body.id}`), { token: c.token, body: { alias: taken } });
-      expect(renamed.status).toBe(200);
+      expect(renamed.status, renamed.text).toBe(200);
       expect(renamed.body.data.alias).toBe(mine.body.data.alias);
     }
     // a full device is still told which record holds it

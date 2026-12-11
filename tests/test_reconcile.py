@@ -143,8 +143,8 @@ def test_session_start_orders_the_focus_then_the_mempm_then_the_gate(wikis, g):
     spots = [text.index(m) for m in marks]
     assert spots == sorted(spots), dict(zip(marks, spots))
     assert text.count("</shapa-memory>") == 1
-    # the stage-0 rule and the learned principle are in P, the open correction in X; nothing else of the old parts
-    assert [e[0] for e in mempm(text)["P"]] == [rid, "R2"] and mempm(text)["X"][0][0] == "I2"
+    # the stage-0 rule is in P alone (the learned principle and the open correction load on demand: M68, J275); nothing else of the old parts
+    assert [e[0] for e in mempm(text)["P"]] == [rid] and mempm(text)["X"] == []
     for gone in ("SKILL BODY", "writing", "Pay the invoice", "alpha", "TOPICS", "PROJECTS", "BASELINE"):
         assert gone not in text, gone
 
@@ -156,13 +156,13 @@ def test_the_learning_switch_the_stage_and_the_budget_still_work(wikis, g, monke
     db.add_row(g, "R", "Stage one rule", "A body.", tags=["stage:1"], privileged=True)
     learned(wikis)
     with_learning = bootstrap.build_context(start=wikis.repo)
-    assert PNPM_RULE in with_learning and "Stage one rule" in with_learning     # every live rule loads, whatever its stage
-    assert "Stage one rule" in bootstrap.build_context(start=wikis.repo, stage=1)
+    assert PNPM_RULE not in with_learning and "Stage one rule" not in with_learning     # only stage 0 loads (M68, J275)
+    assert "Stage one rule" not in bootstrap.build_context(start=wikis.repo, stage=1)
     assert "shapa session bootstrap" in bootstrap.build_context(start=wikis.repo, full=True)
     monkeypatch.setenv("SHAPA_LEARNING", "0")
     off = bootstrap.build_context(start=wikis.repo)
     assert "PRECEDENCE:" in off and "northstar [global]" in off
-    assert PNPM_RULE in off and "awaits learning" not in off  # a principle is a live rule, only the learning lines are off
+    assert "awaits learning" not in off  # only the learning lines are off
     monkeypatch.delenv("SHAPA_LEARNING")
     small = bootstrap.build_context(start=wikis.repo, budget=700)
     assert "PRECEDENCE:" in small and "northstar [global]" in small     # the fixed lines are never cut

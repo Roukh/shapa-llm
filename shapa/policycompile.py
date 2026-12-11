@@ -31,11 +31,15 @@ from pathlib import Path
 
 from shapa import config
 from shapa import policy as policymod
-from shapa import policypacks
+from shapa import policypacks, scope
 
 MAX_SETTINGS = 1024 * 1024
 BACKUP_SUFFIX = ".shapa-bak"
 HOOK_PREFIX = "shapa hook pretool"
+#: The other shapa hooks a Claude compile owns beside the guard's: (event, matcher, command). The scope hook adds the
+#: records tagged for the action, service or folder a call makes active and decides nothing, so it comes after the
+#: guard in the same event, and it is installed whenever the policy installs hooks at all.
+CONTEXT_HOOKS = (("PreToolUse", scope.HOOK_TOOLS, scope.HOOK_COMMAND), ("UserPromptSubmit", "", scope.HOOK_COMMAND))
 HOOK_TIMEOUT = 30
 
 
@@ -282,8 +286,8 @@ def _excluded(sb: dict, p: "Plan", notes: list) -> None:
         sb.pop("excludedCommands", None)
 
 
-def _hooks(settings: dict, groups: list[dict], event: str = "PreToolUse") -> None:
-    """Replace every hook of ours in ``hooks.<event>`` by *groups* (none: remove ours)."""
+def _hooks(settings: dict, groups: list[dict], event: str = "PreToolUse", prefix: str = HOOK_PREFIX) -> None:
+    """Replace every hook of ours (a command starting with *prefix*) in ``hooks.<event>`` by *groups* (none: remove ours)."""
     hooks = _section(settings, "hooks")
     existing = hooks.get(event, [])
     if not isinstance(existing, list):
@@ -294,7 +298,7 @@ def _hooks(settings: dict, groups: list[dict], event: str = "PreToolUse") -> Non
             raise CompileError(f"a hooks.{event} entry is not a hook group")
         original = group.get("hooks", [])
         rest = [h for h in original
-                if not (isinstance(h, dict) and str(h.get("command", "")).startswith(HOOK_PREFIX))]
+                if not (isinstance(h, dict) and str(h.get("command", "")).startswith(prefix))]
         if len(rest) == len(original):
             kept.append(group)
         elif rest:
@@ -338,6 +342,12 @@ def claude(policy: policymod.Policy, base=None, device: str = "claude",
         group.append({"matcher": "*", "hooks": [entry]})
     if group or "hooks" in settings:
         _hooks(settings, group)
+    for event, matcher, command in CONTEXT_HOOKS:
+        entry = {"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]}
+        if policy.get("hooks.pretool"):
+            _hooks(settings, [entry], event, command)
+        elif "hooks" in settings:
+            _hooks(settings, [], event, command)
 
     permissions: dict = {}
     deny: list[str] = []

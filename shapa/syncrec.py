@@ -322,6 +322,7 @@ def validate_record(raw) -> dict | None:
         # or a plain document: a record that breaks it is refused here, so a server cannot put
         # an ill-formed stage (or a second one beside the baseline's) into the local database.
         db.check_stage_tags(tags, kind, rec_id)
+        db.check_scope_tags(tags, kind)
         db.check_tag_spelling(tags)
     except db.LedgerError:
         return None

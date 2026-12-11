@@ -554,6 +554,11 @@ def tool_skill(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
                 conn.close()
         if action == "show" and not out:
             return {"error": f"no skill {args.get('name')!r} in any wiki in scope"}
+        if action == "list":
+            try:
+                return skills.list_page(out, args.get("page", 1))
+            except ValueError as exc:
+                return {"error": str(exc)}
         return {"skills": out}
     # Activation is the operator's: `shapa skill activate` on the command line, never an MCP
     # tool, so an agent cannot put into use a version it (or a lesson it filed) wrote.
@@ -576,6 +581,80 @@ def tool_skill(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
         return skills.as_dict(v)
     finally:
         conn.close()
+
+
+def tool_workflow(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
+    """Workflows (checklists) as versioned records: list and show read them; add and update write a PENDING version.
+    Activation is the operator's (`shapa workflow activate`), never a tool, as for a skill."""
+    from shapa import db, workflow
+
+    action = str(args.get("action") or ("show" if args.get("name") else "list")).strip()
+    if action in ("list", "show"):
+        out: list[Any] = []
+        taken: set[str] = set()
+        for wr in sorted(config.wiki_roots(args.get("root") or cwd), key=lambda r: r.kind != "global"):
+            if wr.kind not in ("global", "repo") or not db.exists(wr.path):
+                continue
+            conn = db.connect(wr.path)
+            try:
+                if action == "list":
+                    mine = [s for s in workflow.summaries(conn) if wr.kind == "global" or s["name"] not in taken]
+                    out += [{**s, "scope": wr.kind} for s in mine]
+                    if wr.kind == "global":
+                        taken |= {s["name"] for s in mine}
+                else:
+                    name = str(args.get("name") or "")
+                    if wr.kind == "repo" and name in taken:
+                        continue
+                    v = workflow.get(conn, name, int(args["version"]) if args.get("version") else None)
+                    if v is not None:
+                        out.append({**workflow.as_dict(v, body=True), "scope": wr.kind})
+                        if wr.kind == "global":
+                            taken.add(name)
+            except (ValueError, TypeError) as exc:
+                return {"error": str(exc)}
+            finally:
+                conn.close()
+        if action == "show" and not out:
+            return {"error": f"no workflow {args.get('name')!r} in any wiki in scope"}
+        return {"workflows": out}
+    if action not in ("add", "update"):
+        return {"error": f"action must be list, show, add or update (got {action!r}); "
+                         "a version is activated with `shapa workflow activate`, not over MCP"}
+    root, err = _scope_root(args, cwd, required=True)
+    if err:
+        return err
+    conn = db.connect(root) if db.exists(root) else None
+    if conn is None:
+        return {"error": f"{root} has no database - run `shapa upgrade {root}`"}
+    try:
+        try:
+            v = workflow.add_version(conn, str(args.get("name") or ""), str(args.get("body") or ""),
+                                     new=action == "add", active=False, source="mcp")
+        except (db.LedgerError, ValueError, TypeError) as exc:
+            return {"error": str(exc)}
+        return workflow.as_dict(v)
+    finally:
+        conn.close()
+
+
+def tool_scope(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
+    """The records tagged for an action, service or folder, in full, one page at a time (``shapa scope load``): for a harness
+    with no hook, and to fetch the next page of a load. Read-only; a value no tag can carry is ignored."""
+    from shapa import scope
+
+    def many(key: str) -> list[str]:
+        v = args.get(key)
+        return [str(x) for x in v] if isinstance(v, list) else [str(v)] if v not in (None, "") else []
+
+    try:
+        page = int(args.get("page") or 1)
+    except (TypeError, ValueError):
+        return {"error": "page is a number, 1 upward"}
+    scopes = scope.Scopes(many("action"), many("service"), many("folder"), args.get("unscoped") is True)
+    if not scope.valid(scopes):
+        return {"error": f"name at least one scope: action (one of {', '.join(scope.db.ACTIONS)}), service or folder, or unscoped: true"}
+    return scope.load(config.wiki_roots(args.get("root") or cwd), scopes, page)
 
 
 def tool_partition(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
@@ -828,6 +907,8 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], str | None], dict[str, Any]]] = {
     "focus": tool_focus,
     "skill": tool_skill,
     "skill_match": tool_skill_match,
+    "workflow": tool_workflow,
+    "scope_load": tool_scope,
     "serial": tool_serial,
     "reload": tool_reload,
     "partition": tool_partition,
@@ -1072,7 +1153,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "skill",
         "description": (
-            "Skills stored as versioned records, global or per repo. action `list` (default) "
+            "Skills stored as versioned records, global or per repo. action `list` (default, every skill in pages of about 30,000 characters: the answer gives total, page, pages and the call for the next) "
             "and `show` {name, version?} read them; `add` {name, description, body} and "
             "`update` {name, body} write a PENDING version (they need `scope`). Nothing here "
             "activates a version: the operator does, with `shapa skill activate`."
@@ -1084,7 +1165,48 @@ TOOLS: list[dict[str, Any]] = [
                 "scope": {"type": "string", "enum": ["global", "repo"]},
                 "name": {"type": "string"}, "description": {"type": "string"},
                 "body": {"type": "string"}, "version": {"type": "integer"},
+                "page": {"type": "integer", "minimum": 1},
                 "root": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "workflow",
+        "description": (
+            "Workflows: checklists agents follow, stored as versioned records, global or per repo. action `list` "
+            "(default) and `show` {name, version?} read them; `add` {name, body} and `update` {name, body} "
+            "write a PENDING version (they need `scope`; the body is a markdown checklist, `- [ ] step`). "
+            "Nothing here activates a version: the operator does, with `shapa workflow activate`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "show", "add", "update"]},
+                "scope": {"type": "string", "enum": ["global", "repo"]},
+                "name": {"type": "string"}, "body": {"type": "string"}, "version": {"type": "integer"},
+                "root": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "scope_load",
+        "description": (
+            "Rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut (one marked [agent:NAME] was written by an agent): "
+            "`action` (build, review, test, deploy, commit, research, write, plan), `service` (a service folder) and `folder` "
+            "(a repo-relative path; its parent folders are not added, name each) load the records tagged for them from the "
+            "global and this repo's wiki. The result is paged: `pages` says how many, `page` picks one, and a `SCOPE MORE` line "
+            "in the text names the next call. Call it when you start on an action or enter a folder, and for the next page; "
+            "a harness with hooks delivers it by itself. `unscoped: true` lists the records that carry no scope tag, which no "
+            "scope brings."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": ["string", "array"], "items": {"type": "string", "enum": ["build", "review", "test", "deploy", "commit", "research", "write", "plan"]}},
+                "service": {"type": ["string", "array"], "items": {"type": "string"}},
+                "folder": {"type": ["string", "array"], "items": {"type": "string"}},
+                "unscoped": {"type": "boolean"},
+                "page": {"type": "integer"}, "root": {"type": "string"},
             },
         },
     },

@@ -109,6 +109,13 @@ def no_upkeep(monkeypatch):
     monkeypatch.setenv("SHAPA_UPKEEP", "0")
 
 
+@pytest.fixture(autouse=True)
+def no_model_pass(monkeypatch):
+    """`shapa classify` and the classify step of `shapa update` put records the fast pass leaves unclear to a headless
+    `claude -p` call when the CLI is on PATH: no test makes it (tests/test_classify_model.py passes a fake runner)."""
+    monkeypatch.setenv("SHAPA_CLASSIFY_MODEL", "0")
+
+
 class Wikis:
     """A global wiki and one repo wiki, both format 4, with an isolated pointer."""
 

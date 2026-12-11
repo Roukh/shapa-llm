@@ -31,9 +31,13 @@ from ..kit import Sandbox, diff
 from .claude_code import parse_stream
 from .neutral import Call, Run
 
+from .. import scenarios_t7 as s7  # noqa: E402
+
 TESTS = {"t1": "fresh load", "t2": "learning without instructions", "t3": "skills on a build job",
-         "t4": "write, edit, close, and see it from another session"}
-SEEDS = {"t1": sc.seed_fresh_load, "t2": sc.seed_learning, "t3": sc.seed_fresh_load, "t4": sc.seed_write_sync}
+         "t4": "write, edit, close, and see it from another session",
+         "t7": "stage-0 start, scoped loads, skill discovery, update steps (F45)"}
+SEEDS = {"t1": sc.seed_fresh_load, "t2": sc.seed_learning, "t3": sc.seed_fresh_load, "t4": sc.seed_write_sync,
+         "t7": s7.seed_t7}
 
 
 def _snapshot_json(snap: dict) -> dict:
@@ -59,13 +63,20 @@ def sessions_for(test: str) -> list[dict]:
     if test == "t4":
         return [{"id": "W", "project": sc.T4_PROJECT, "prompts": [sc.T4_W_PROMPT]},
                 {"id": "R", "project": sc.T4_PROJECT, "prompts": [sc.T4_R_PROMPT], "note": "a different session from W"}]
+    if test == "t7":
+        return [{"id": "work", "project": s7.T7_PROJECT, "prompts": [s7.T7_PROMPTS["work"]]},
+                {"id": "skill", "project": s7.T7_PROJECT, "prompts": [s7.T7_PROMPTS["skill"]], "note": "a new blank session"},
+                {"id": "update", "project": s7.T7_PROJECT, "prompts": [s7.T7_PROMPTS["update"]], "note": "a new blank session"}]
     raise SystemExit(f"unknown test {test}")
 
 
 def prepare(test: str, driver: str, out: Path) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     sb = Sandbox(SEEDS[test](), label=f"{driver}-{test}").build()
-    project = {"t1": sc.T1_TASKS[0].project, "t2": sc.T2_PROJECT, "t3": sc.T3_PROJECT, "t4": sc.T4_PROJECT}[test]
+    if test == "t7":
+        s7.populate_t7(sb)
+    project = {"t1": sc.T1_TASKS[0].project, "t2": sc.T2_PROJECT, "t3": sc.T3_PROJECT, "t4": sc.T4_PROJECT,
+               "t7": s7.T7_PROJECT}[test]
     meta = {"test": test, "driver": driver, "sandbox": str(sb.root), "project_for_state": project,
             "sessions": sessions_for(test), "launcher": str(sb.launcher)}
     (out / f"{driver}-{test}.handoff.json").write_text(json.dumps(meta, indent=1))
@@ -133,6 +144,9 @@ def grade(test: str, driver: str, out: Path, logs: dict[str, str]) -> list[g.Ver
         mid = _snapshot_load(json.loads(mid_path.read_text())) if mid_path.exists() else after
         vr = g.grade_sees_change(runs["R"], diff(mid, after), item_id=item, must_say=r"friday")
         return [vw, vr]
+    if test == "t7":
+        from .. import t7
+        return [v for _label, v, _run in t7.grade_sessions(runs["work"], runs["skill"], runs["update"])]
     raise SystemExit(f"unknown test {test}")
 
 

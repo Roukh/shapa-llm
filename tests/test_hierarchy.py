@@ -260,7 +260,8 @@ def test_unset_global_access_keeps_session_start_exactly_as_it_is(tree, monkeypa
     before = bootstrap.build_focused(config.wiki_roots(tree.repo), stage=9)
     hierarchy.save_repo(tree.wiki, {"type": None, "global_access": None, "read_stage": 0})
     assert bootstrap.build_focused(config.wiki_roots(tree.repo), stage=9) == before
-    assert "Memory at stage five." in before and "A mistake with a lesson." in before
+    # the session start loads stage-0 rules and the memories up to the stage flag; a mistake never (operator, 2026-12-11, M68)
+    assert "Memory at stage five." in before and "A mistake with a lesson." not in before
 
 
 def test_global_access_leaves_out_global_records_above_it_and_untagged_ones(tree, monkeypatch):
@@ -268,12 +269,12 @@ def test_global_access_leaves_out_global_records_above_it_and_untagged_ones(tree
     monkeypatch.setattr(bootstrap, "_learning_off", lambda: True)
     hierarchy.run_repo(["access", "2"])
     got = served(bootstrap.build_focused(config.wiki_roots(tree.repo), stage=9))
-    assert "Baseline rule zero." in got and "Rule at stage two." in got
+    assert "Baseline rule zero." in got and "Rule at stage two." not in got      # only stage 0 loads
     assert "Memory at stage five." not in got and "An untagged memory." not in got
-    assert "A mistake with a lesson." not in got                    # an issue is untagged: stage 9
+    assert "A mistake with a lesson." not in got
     hierarchy.run_repo(["access", "9"])
     got = served(bootstrap.build_focused(config.wiki_roots(tree.repo), stage=9))
-    assert "Memory at stage five." in got and "A mistake with a lesson." in got
+    assert "Memory at stage five." in got and "A mistake with a lesson." not in got
     assert ids["base"] in got
 
 

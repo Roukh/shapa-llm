@@ -15,7 +15,7 @@ import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
 import type { Cred } from "./store.js";
 
 export const SERVER_INSTRUCTIONS =
-  "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, every live rule and principle, mistakes and memories as compact JSON, and how to write back), " +
+  "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, the stage-0 rules and memories as compact JSON, and how to write back), " +
   "then call it again with `reload: true` at the start of every new task and after any compaction or summary of your context, " +
   "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `tasks` for what the operator must do (overall work; a repo's code work is in its ledger, `ledger_list`), `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
 
@@ -124,14 +124,14 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     "skills",
     {
       title: "List skills",
-      description: "The skills stored in a wiki (default `global`): name, description, the active version and the pending ones.",
-      inputSchema: z.object({ wiki: wikiKey.default("global") }),
+      description: "The skills stored in a wiki (default `global`): name, description, the active version and the pending ones. Every skill is listed, a page of about 30,000 characters at a time: the answer gives `total`, `page`, `pages` and, while more follows, `next` naming the call; ask for `page` 2 and on.",
+      inputSchema: z.object({ wiki: wikiKey.default("global"), page: z.number().int().min(1).default(1).describe("Which page of the list (1 first).") }),
       annotations: READ,
     },
-    ({ wiki }) =>
+    ({ wiki, page }) =>
       guarded(async () => {
-        const list = await unwrap(s.skills(cred, wiki));
-        return list.length ? json(list) : text("No skills.");
+        const list = await unwrap(s.skillsPage(cred, wiki, page));
+        return list.total ? json(list) : text("No skills.");
       }),
   );
 
@@ -144,6 +144,62 @@ export function buildServer(env: Env, cred: Cred): McpServer {
       annotations: READ,
     },
     ({ name, wiki, version }) => guarded(async () => json(await unwrap(s.skill(cred, wiki, name, version)))),
+  );
+
+  server.registerTool(
+    "scope_load",
+    {
+      title: "Load the records of a scope",
+      description:
+        "Rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut (one marked [agent:NAME] was written by an agent): `action` (build, review, test, deploy, commit, research, write, plan), `service` and `folder` (a repo-relative path; name each parent folder you want) load the records tagged for them from the global wiki and `wiki` (name the repo wiki you work in; omitted, a device limited to one repo wiki gets that one, any other gets `global`). Never a stage-0 record (the session start has those). `unscoped: true` lists the records that carry no scope tag, which no scope brings. The answer is paged: `pages` says how many, `page` picks one, and a `SCOPE MORE` line in the text names the next call. Call it when you start a task, after any summary of your context, when you enter a folder, and for the next page.",
+      inputSchema: z.object({
+        wiki: wikiKey.optional(),
+        action: z.array(z.string().max(32)).max(8).default([]),
+        service: z.array(z.string().max(80)).max(8).default([]),
+        folder: z.array(z.string().max(120)).max(8).default([]),
+        unscoped: z.boolean().default(false),
+        page: z.number().int().min(1).max(10_000).default(1),
+      }),
+      annotations: READ,
+    },
+    ({ wiki, action, service, folder, unscoped, page }) => guarded(async () => json(await unwrap(s.scopeLoad(cred, wiki, { actions: action, services: service, folders: folder, unscoped }, page)))),
+  );
+
+  server.registerTool(
+    "workflows",
+    {
+      title: "List workflows",
+      description: "The workflows (checklists) stored in a wiki (default `global`): name, the active version, the pending ones, steps and scopes (action, service, folder).",
+      inputSchema: z.object({ wiki: wikiKey.default("global") }),
+      annotations: READ,
+    },
+    ({ wiki }) =>
+      guarded(async () => {
+        const list = await unwrap(s.workflows(cred, wiki));
+        return list.length ? json(list) : text("No workflows.");
+      }),
+  );
+
+  server.registerTool(
+    "workflow",
+    {
+      title: "Read a workflow",
+      description: "One workflow's checklist: its active version, or `version` N (a pending one included).",
+      inputSchema: z.object({ name: z.string().min(1).max(64), wiki: wikiKey.default("global"), version: z.number().int().min(1).max(999_999).optional() }),
+      annotations: READ,
+    },
+    ({ name, wiki, version }) => guarded(async () => json(await unwrap(s.workflow(cred, wiki, name, version)))),
+  );
+
+  server.registerTool(
+    "workflow_create",
+    {
+      title: "Create a workflow",
+      description: "Create a NEW workflow as a pending version 1: `name` (a slug) and `body` (a markdown checklist, `- [ ] step`). It is never active until the operator runs `shapa workflow activate`; a device that is an agent (an OAuth connection, or baseline reach) cannot create one, and an existing name is a conflict.",
+      inputSchema: z.object({ name: z.string().min(1).max(64), body: z.string().min(1).max(200_000), wiki: wikiKey.default("global") }),
+      annotations: WRITE,
+    },
+    ({ name, body, wiki }) => guarded(async () => json(await unwrap(s.createWorkflow(cred, wiki, { name, body })))),
   );
 
   server.registerTool(
@@ -227,7 +283,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     {
       title: "Save a memory, rule, issue, idea, decision, task, document or note",
       description:
-        "Create a record. memory: something the operator said that matters or a strategy shift. rule: a standing rule (ONE imperative sentence). issue: a mistake the operator corrected. decision: a decision the operator made, with its reason. idea: a thought worth keeping. human_task: something the operator must do. agent_task: something an agent can do. document: longer text (give title and body). note: a file (give path and body). `project` links a task, idea, decision or document to a project. Identical text returns the existing record. Every field is a top-level argument (nothing nested under `data`). A stage:0 tag on a rule from an agent device (an OAuth connection) puts it in the baseline, inside its 6,000-character budget; on any other record or device it is stored as stage-proposed:0. A rule that conflicts with an older one of the same wiki names it in `supersedes` (at most 5, each about the same subject, never a stage-0 rule): the older is deleted and its text kept in the new rule's evidence.",
+        "Create a record. memory: something the operator said that matters or a strategy shift. rule: a standing rule (ONE imperative sentence). issue: a mistake the operator corrected. decision: a decision the operator made, with its reason. idea: a thought worth keeping. human_task: something the operator must do. agent_task: something an agent can do. document: longer text (give title and body). note: a file (give path and body). `project` links a task, idea, decision or document to a project. Identical text returns the existing record. Every field is a top-level argument (nothing nested under `data`). A stage:0 tag on a rule from an agent device (an OAuth connection) puts it in the baseline, inside its 6,000-character budget; on any other record or device it is stored as stage-proposed:0. A rule that conflicts with an older one of the same wiki names it in `supersedes` (at most 5, each about the same subject; a stage-0 rule only from a full agent device, at most 3, and the new rule then carries stage:0 too): the older is deleted and its text kept in the new rule's evidence.",
       inputSchema: z.object({
         wiki: wikiKey,
         type: z.enum(["memory", "idea", "decision", "human_task", "agent_task", "rule", "issue", "document", "note"]),
@@ -239,7 +295,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
         path: z.string().max(200).optional().describe("Note path, e.g. research/topic.md (note only)."),
         project: z.string().max(80).optional().describe("The project key. A document is the project's file (default: the wiki's own project; a project keeps ONE document); a task, idea, decision, rule or memory is linked to the project."),
         merge: z.boolean().optional().describe("document only: append to the project's existing document as a section instead of refusing."),
-        supersedes: z.array(z.string().max(120)).max(20).optional().describe("rule only: the rules of THIS wiki (R<n>) the new one replaces, at most 5, each about the same subject (they share words with it). Never a stage-0 rule. The old rule is deleted (tombstoned); its text stays in the new rule's evidence."),
+        supersedes: z.array(z.string().max(120)).max(20).optional().describe("rule only: the rules of THIS wiki (R<n>) the new one replaces, at most 5, each about the same subject (they share words with it). A stage-0 rule only from a full agent device, at most 3, and then this rule carries the tag stage:0 too. The old rule is deleted (tombstoned); its text stays in the new rule's evidence."),
       }).passthrough(),
       annotations: { ...WRITE, idempotentHint: true },
     },

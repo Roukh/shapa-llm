@@ -38,7 +38,7 @@ def hooks_of(settings, event="PreToolUse"):
 def test_strict_compiles_a_blocking_hook_and_a_required_sandbox(tree):
     g(tree, 'preset = "strict"\n')
     s, notes = compiled(tree)
-    [hook] = hooks_of(s)
+    [hook] = [h for h in hooks_of(s) if h["command"] == HOOK]
     assert hook["command"] == HOOK and hook["onFailure"] == "block" and hook["type"] == "command"
     assert hook["timeout"] <= 60 and s["hooks"]["PreToolUse"][0]["matcher"] == "*"
     sb = s["sandbox"]

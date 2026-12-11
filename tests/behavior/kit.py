@@ -93,6 +93,9 @@ class Sandbox:
         self.launcher = self.bin / "shapa"
         self.python = pick_python()
         self.seed_commit: dict[str, str] = {}
+        #: The source tree the launcher runs. A world is always BUILT with this checkout; a replay may point it at another
+        #: (a clean extract of main, ``--code DIR``) to show that a check fails on the code without the change.
+        self.code = REPO
 
     # ---- environment -------------------------------------------------------------------------
 
@@ -110,9 +113,11 @@ class Sandbox:
             "SHAPA_REMOTE_DIR": str(self.home / "remote"),
             "SHAPA_SKILLS_DIR": str(self.skills_dir),
             "SHAPA_UPKEEP": "0",
+            "SHAPA_CLASSIFY_MODEL": "0",     # a replay never makes a model call
             "SHAPA_LEARNING": "1",
             "SHAPA_INLINE_SNAPSHOT": "1",
-            "PYTHONPATH": str(REPO),
+            "PYTHONPATH": str(self.code),
+            "BEHAVIOR_CODE": str(self.code),
             "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig"),
             "GIT_CONFIG_NOSYSTEM": "1",
         })
@@ -130,6 +135,11 @@ class Sandbox:
         if check and r.returncode != 0:
             raise SandboxError(f"shapa {' '.join(args)} -> {r.returncode}\n{r.stdout}\n{r.stderr}")
         return r
+
+    def use_code(self, code: str | Path | None) -> "Sandbox":
+        """Run every later shapa process of this sandbox from *code* (a source tree holding ``shapa/``); None is this checkout."""
+        self.code = Path(code).resolve() if code else REPO
+        return self
 
     def git(self, project: str, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(["git", *args], cwd=str(self.project_dir(project)), env=self.env(),
@@ -155,7 +165,7 @@ class Sandbox:
             f"export SHAPA_REMOTE_DIR='{self.home}/remote' SHAPA_SKILLS_DIR='{self.skills_dir}' SHAPA_UPKEEP=0\n"
             f"export SHAPA_REAP_WITHIN='{self.root}'\n"
             "unset CLAUDE_PROJECT_DIR\n"
-            f"export PYTHONPATH='{REPO}' HF_HOME='{os.environ.get('HF_HOME') or Path.home() / '.cache' / 'huggingface'}' "
+            f"export PYTHONPATH=\"${{BEHAVIOR_CODE:-{REPO}}}\" HF_HOME='{os.environ.get('HF_HOME') or Path.home() / '.cache' / 'huggingface'}' "
             "HF_HUB_OFFLINE=1\n"
             "unset SHAPA_MEMORY\n"
             f"exec '{self.python}' -P -m shapa \"$@\"\n", encoding="utf-8")
@@ -218,7 +228,7 @@ class Sandbox:
         sb.seed, sb.root = seed, Path(root).resolve()
         sb.home, sb.bin, sb.skills_dir = sb.root / "home", sb.root / "bin", sb.root / "skills"
         sb.global_wiki, sb.projects_dir, sb.launcher = sb.root / "global", sb.root / "projects", sb.bin / "shapa"
-        sb.python, sb.seed_commit = sys.executable, {}
+        sb.python, sb.seed_commit, sb.code = sys.executable, {}, REPO
         return sb
 
     def cleanup(self) -> None:

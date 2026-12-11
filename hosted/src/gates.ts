@@ -8,7 +8,7 @@
 // text ever serves, and an edit of a stored stage:0 record is refused.
 
 import type { Device } from "./devices.js";
-import { Invalid, LIMITS, SERIAL_PREFIX, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
+import { ACTIONS, ACTION_PREFIX, FOLDER_PREFIX, Invalid, LIMITS, MAX_SCOPE_TAGS, SERIAL_PREFIX, SERVICE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
 import type { Repo, Stored } from "./repo.js";
 import { splitSkill } from "./skills.js";
 import {
@@ -27,7 +27,13 @@ const canon = canonTag;
 const STAGE_TAG_RE = /^stage:[0-9]$/;
 /** The local engine's `db._SERIAL_TAG_RE`, exactly (tests/test_parity.py holds the two equal). */
 export const SERIAL_TAG_RE = /^serial:S[1-9][0-9]{0,8}$/;
-const stagedKind = (kind: Kind, tags: readonly string[]) => kind === "R" || kind === "M" || (kind === "D" && tags.includes("skill"));
+const stagedKind = (kind: Kind, tags: readonly string[]) => kind === "R" || kind === "M" || (kind === "D" && (tags.includes("skill") || tags.includes(WORKFLOW_TAG)));
+/** The local engine's `db._FOLDER_RE`, `db._SERVICE_RE` and `db._WORKFLOW_NAME_RE`, exactly (tests/test_parity.py holds them equal). */
+export const SERVICE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const FOLDER_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+export const WORKFLOW_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+/** The longest `folder:PATH` tag, prefix included. */
+export const FOLDER_TAG_MAX = 80;
 
 export interface TagCtx {
   kind: Kind;
@@ -45,7 +51,9 @@ export function tagProblem(c: TagCtx): string | null {
   // system tag to a person and as another tag to the engine.
   const alike = tags.find(isLookalike);
   if (alike !== undefined) return `invalid tag ${JSON.stringify(alike.slice(0, 40))}: it imitates a system tag (write it exactly, or choose another word)`;
-  // Stage tags: exact, one marker per record, only on rules, memories and skill versions.
+  const scoped = scopeProblem(tags, c);
+  if (scoped) return scoped;
+  // Stage tags: exact, one marker per record, only on rules, memories, skill versions and workflows.
   const family = tags.filter((t) => canon(t).startsWith(STAGE_PREFIX) || canon(t).startsWith(PROPOSED_PREFIX));
   if (family.length) {
     for (const t of family) {
@@ -58,11 +66,44 @@ export function tagProblem(c: TagCtx): string | null {
     }
     if (tags.filter((t) => STAGE_TAG_RE.test(t)).length > 1) return "a record carries at most one stage tag";
     if (tags.some((t) => STAGE_TAG_RE.test(t)) && tags.includes(PROPOSED_TAG)) return "a record carries one stage marker: stage:N or stage-proposed:0, not both";
-    if (!stagedKind(c.kind, tags)) return "stage tags apply to rules, memories and skill versions only";
+    if (!stagedKind(c.kind, tags)) return "stage tags apply to rules, memories, skill versions and workflows only";
     // The baseline is the global wiki's: stage 0 (and its proposal) has no meaning in a repo wiki.
     if (c.wikiKind !== "global" && (tags.includes(BASELINE_TAG) || tags.includes(PROPOSED_TAG))) return "stage:0 and stage-proposed:0 exist only in the global wiki (a repo wiki uses stage:1 to stage:9)";
   }
   return projectAndOwnerProblem(tags, c);
+}
+
+/** The scope and workflow-name rules of a tag list (the local engine's `db.check_scope_tags`): `action:NAME` with NAME in ACTIONS,
+ *  `service:NAME` a slug, `folder:PATH` a repo-relative path, up to MAX_SCOPE_TAGS of each family, only on a record that takes a
+ *  stage; `workflow:NAME` a slug on a workflow document, one per record. */
+function scopeProblem(tags: string[], c: TagCtx): string | null {
+  const acts = [...new Set(tags.filter((t) => t.startsWith(ACTION_PREFIX)))];
+  const svcs = [...new Set(tags.filter((t) => t.startsWith(SERVICE_PREFIX)))];
+  const folders = [...new Set(tags.filter((t) => t.startsWith(FOLDER_PREFIX)))];
+  const named = [...new Set(tags.filter((t) => t.startsWith(WORKFLOW_PREFIX)))];
+  for (const t of acts) {
+    if (!ACTIONS.includes(t.slice(ACTION_PREFIX.length))) return `invalid action tag ${JSON.stringify(t.slice(0, 40))}: action:${ACTIONS.join("|")}`;
+  }
+  for (const t of svcs) {
+    if (t.length > FOLDER_TAG_MAX || !SERVICE_RE.test(t.slice(SERVICE_PREFIX.length))) return `invalid service tag ${JSON.stringify(t.slice(0, 40))}: service:NAME, a slug of a-z, 0-9, . _ and -, up to 64`;
+  }
+  for (const t of folders) {
+    const path = t.slice(FOLDER_PREFIX.length);
+    if (t.length > FOLDER_TAG_MAX || !FOLDER_RE.test(path) || path.split("/").some((p) => p === "." || p === "..")) {
+      return `invalid folder tag ${JSON.stringify(t.slice(0, 40))}: a repo-relative path of letters, digits . _ - and / (no .. or . part, no leading or trailing slash), at most ${FOLDER_TAG_MAX} characters`;
+    }
+  }
+  for (const [fam, group] of [["action", acts], ["service", svcs], ["folder", folders]] as const) {
+    if (group.length > MAX_SCOPE_TAGS) return `a record carries at most ${MAX_SCOPE_TAGS} ${fam} tags`;
+  }
+  if ((svcs.length || folders.length) && !stagedKind(c.kind, tags)) return "an action, service or folder scope applies to rules, memories, skill versions and workflows only";
+  if (acts.length && !stagedKind(c.kind, tags) && c.kind !== "J" && c.kind !== "T") return "an action, service or folder scope applies to rules, memories, skill versions and workflows only (and an action to a job or task)";
+  if (named.length && !(c.kind === "D" && tags.includes(WORKFLOW_TAG))) return "a workflow:NAME tag goes on a workflow document only";
+  for (const t of named) {
+    if (!WORKFLOW_NAME_RE.test(t.slice(WORKFLOW_PREFIX.length))) return `invalid workflow tag ${JSON.stringify(t.slice(0, 40))}: workflow:NAME, a slug of a-z, 0-9 and -, up to 64`;
+  }
+  if (named.length > 1) return "a workflow has one name";
+  return null;
 }
 
 /** The project and task-owner rules of a tag list (everything in `tagProblem` after the stage tags). */
@@ -114,6 +155,9 @@ export interface GateIn {
   /** An agent device (baseline reach) writes a rule: its `stage:0` is stored as written (the personal-data gate and the
    *  baseline budget still apply to it, and `budgetProblem` is the caller's). Never true for a sync put. */
   agent?: boolean;
+  /** A full agent device edits a stored stage-0 RULE (`reach.mayEditBaseline`): it keeps the tag `stage:0` and no other change of
+   *  stage is made. Never true for a sync put. */
+  baselineEdit?: boolean;
 }
 export type GateOut = { tags: string[]; notice?: string } | { error: string };
 
@@ -122,7 +166,10 @@ export type GateOut = { tags: string[]; notice?: string } | { error: string };
 export function gateStage(g: GateIn): GateOut {
   if (g.kind === "N") return { tags: [...g.next] };
   if (g.privileged) return { tags: [...g.next] };
-  if (g.stored && hasBaseline(g.stored)) return { error: BASELINE_EDIT_REFUSAL };
+  if (g.stored && hasBaseline(g.stored)) {
+    if (g.baselineEdit && g.kind === "R") return hasBaseline(g.next) ? { tags: [...g.next] } : { error: "an agent device keeps a stage-0 rule at stage 0 (the operator takes a rule out of the baseline with `shapa stage`)" };
+    return { error: BASELINE_EDIT_REFUSAL };
+  }
   if (!hasBaseline(g.next)) return { tags: [...g.next] };
   if (g.agent && g.kind === "R") return { tags: [...g.next] };
   const tags = normTags([...g.next.filter((t) => t !== BASELINE_TAG), PROPOSED_TAG]);
@@ -137,15 +184,17 @@ const chars = (s: unknown): number => Array.from(String(s ?? "")).length;
  *  description (a pending or previous version is never printed, so it costs nothing). */
 export function baselineCost(kind: Kind, tags: readonly string[], data: Record<string, unknown>): number {
   if (kind === "D" && tags.includes("skill")) return tags.includes("status:active") ? chars(splitSkill(String(data["body"] ?? "")).fields["description"]) : 0;
+  if (kind === "D" && tags.includes(WORKFLOW_TAG)) return tags.includes("status:active") ? chars(data["title"]) : 0; // a workflow counts its title
   return chars(data["summary"]);
 }
 
-/** The refusal when putting `n` at stage 0 would take the global wiki's baseline past the budget, else null. */
-export function budgetProblem(repo: Repo, wiki: string, n: Normalized): string | null {
+/** The refusal when putting `n` at stage 0 would take the global wiki's baseline past the budget, else null. `replaced` are the ids
+ *  of the stage-0 rules the write retires (a supersede): they leave the baseline with it, so they do not count against it. */
+export function budgetProblem(repo: Repo, wiki: string, n: Normalized, replaced: readonly string[] = []): string | null {
   if (wiki !== "global" || !hasBaseline(n.tags) || !stagedKind(n.kind, n.tags)) return null;
   let held = 0;
   for (const s of baselineSet(repo.raw, wiki)) {
-    if (s.uid === n.uid || s.id === n.id) continue;
+    if (s.uid === n.uid || s.id === n.id || replaced.includes(s.id)) continue;
     held += baselineCost(s.kind, s.tags, s.data);
   }
   const need = baselineCost(n.kind, n.tags, n.data);

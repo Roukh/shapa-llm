@@ -185,6 +185,16 @@ commands:
                  set ID N (0 = baseline, served in full, capped at 6,000
                  characters; only this CLI sets it), clear, list, pending
                  (records agents proposed for stage 0)
+  workflow ...   checklists agents follow, as versioned records, global or per repo:
+                 list, show NAME, add NAME --scope S --body TEXT, edit NAME
+                 (a new version, the old one kept), activate NAME
+  classify [--dry-run] [--json] [--scope global|repo|all]
+                 give every rule, memory, skill and workflow the action,
+                 service and folder scopes its text shows; an unclear one is
+                 reported and left (`shapa update` runs it on every wiki)
+  scope add|drop|list|load
+                 where a rule, memory, skill or workflow applies: add ID
+                 action|service|folder VALUE, drop, list
   tags [--wiki KEY] [--json]
                  every tag with its record counts; tags relate rules,
                  memories, skills, tasks and projects. `fetch --tag T`
@@ -570,6 +580,16 @@ def main(argv: list[str] | None = None) -> None:
 
         skills.main(rest)
         return
+    if cmd == "classify":
+        from shapa import classify
+
+        classify.main(rest)
+        return
+    if cmd == "workflow":
+        from shapa import workflow
+
+        workflow.main(rest)
+        return
     if cmd == "node":
         from shapa import node
 
@@ -604,10 +624,10 @@ def main(argv: list[str] | None = None) -> None:
         mod = importlib.import_module(f"shapa.{cmd}")
         mod.main(rest)
         return
-    if cmd in ("stage", "tags", "related", "project", "tasks"):
-        from shapa import projectfile, relate, stages, tasks
+    if cmd in ("stage", "scope", "tags", "related", "project", "tasks"):
+        from shapa import projectfile, relate, scope, stages, tasks
 
-        {"stage": stages.main, "tags": relate.main_tags, "related": relate.main_related,
+        {"stage": stages.main, "scope": scope.main, "tags": relate.main_tags, "related": relate.main_related,
          "project": projectfile.main, "tasks": tasks.main}[cmd](rest)
         return
     if cmd in ("map", "partition"):

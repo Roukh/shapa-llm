@@ -2,9 +2,10 @@
 
 Everything the engine does runs for real: the operator's corrections go through :func:`ledger.record_correction`
 (and so :func:`learn.on_correction`), the learner agent works from :func:`learn.pending` and calls
-:func:`learn.apply`, and the agent under test sees only the real :func:`bootstrap.build_context` text of its repo.
-The one modelled thing is the agent's obedience: it repeats a mistake unless the principle for it was printed at
-session start. What these tests measure is the engine: whether a repeat is detected, whether a principle learned in
+:func:`learn.apply`, and the agent under test sees only what the real scoped load (:func:`scope.load`, the text the hook delivers) puts in
+front of it for its repo: a session start carries the stage-0 rules alone, so the learner files each principle under
+the ``build`` action. The one modelled thing is the agent's obedience: it repeats a mistake unless the principle for
+it was in front of it. What these tests measure is the engine: whether a repeat is detected, whether a principle learned in
 repo A reaches repo B, whether the rule count stays bounded however a correction is worded, and how the four display
 slots are spent when there are more principles than slots. They cannot measure whether a real model obeys a line."""
 
@@ -12,8 +13,7 @@ from datetime import timedelta
 
 import pytest
 
-from shapa import bootstrap, db, focus, learn, metrics
-from tests.learnkit import mempm
+from shapa import bootstrap, config, db, focus, learn, metrics, scope
 from tests.learnkit import at, correct, lexical_only, make_repo, rows  # noqa: F401
 
 TOPICS = {
@@ -54,9 +54,10 @@ def topic_of(topics, text):
     return next(k for k in topics if keys[k] in t)
 
 
-def printed(text):
-    """The principles of a session start text: the one line of text of each entry of the mempm block's P list."""
-    return [e[2] for e in mempm(text)["P"]]
+def printed(repo, topics):
+    """The principles the scoped load puts in front of an agent working in `repo`: each line of the load that states one."""
+    text = scope.load(config.wiki_roots(repo), scope.Scopes(actions=["build"]))["text"]
+    return [l for l in text.splitlines() if any(t[0] in l for t in topics.values())]
 
 
 def simulate(wikis, topics, learning: bool, leak=None):
@@ -79,7 +80,7 @@ def simulate(wikis, topics, learning: bool, leak=None):
             sid = f"w{w}r{ri}".ljust(8, "0")
             start = at(7 * w, hours=ri)
             metrics.record(repo / ".shapa", "session", session=sid, now=start)
-            lines = printed(bootstrap.build_context(start=repo))
+            lines = printed(repo, topics)
             shown_counts.append(len(lines))
             for k, topic in enumerate(topics):
                 if any(topics[topic][0] in l for l in lines) and (w, repo.name, topic) != leak:
@@ -97,6 +98,9 @@ def simulate(wikis, topics, learning: bool, leak=None):
                             res = learn.apply(repo, item["id"], topics[topic][0], new=True, wiki=item["wiki"],
                                               now=at(7 * w + 6))
                             learned[topic] = f"global/{res['target']}"
+                            gc = db.connect(wikis.global_wiki)
+                            scope.add_scope(gc, res["target"], "action", "build")   # the learner files where it applies
+                            gc.close()
                     except db.LedgerError as exc:
                         assert "enforcement" in str(exc)      # a churned principle: the operator's to enforce
         row = {"total": 0, "repeats": 0, "violations": 0, "sessions": 0, "shown": max(shown_counts)}
@@ -134,17 +138,8 @@ def test_six_topics_all_fit_in_p_so_the_repeats_stop_and_the_rule_count_holds(wi
     weekly = simulate(wikis, topics, learning=True)
     assert weekly[0]["total"] == 6 and weekly[0]["rules"] == 6
     assert all(w["rules"] == 6 for w in weekly)                            # however often it was worded, six rules
-    assert all(w["shown"] == 6 for w in weekly[1:])                        # every principle has its entry in P
+    assert all(w["shown"] == 6 for w in weekly[1:])                        # every principle is in the scoped load
     assert all(w["repeats"] == 0 and w["total"] == 0 for w in weekly[1:])  # so none is ever said again
-
-
-def test_the_fire_decides_which_principle_leads_p(wikis):
-    topics = {**TOPICS, **MORE}
-    simulate(wikis, topics, learning=True)
-    text = bootstrap.build_context(start=wikis.repo)
-    lines = printed(text)
-    assert len(lines) == len(topics)
-    assert TOPICS["header"][0] in lines[0]                                 # the fire is about the mobile header
 
 
 def test_the_two_runs_side_by_side(tmp_path_factory, monkeypatch):

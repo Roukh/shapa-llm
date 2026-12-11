@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { runInDurableObject } from "cloudflare:test";
 import { OWNER, TS, env, freshKey, mint, mintAll, put, rec, send, setup, sync, uidOf, wiki } from "./helpers.js";
 import { MATCH_MAX, matchSkills, words } from "../src/skillmatch.js";
+import { LIST_PAGE_CHARS, paginate } from "../src/skills.js";
 import { SKILL_ACCESS_KEY, migrate } from "../src/schema.js";
 import { rpc, sessionText, tool } from "./mcp-helpers.js";
 import { oauthLogin } from "./oauth-helpers.js";
@@ -65,7 +66,7 @@ describe("skills: read", () => {
     const { token, w } = await setup();
     await seed(token, w);
     const list = await tool(token, "skills", { wiki: w });
-    expect(JSON.parse(list.text)[0]).toMatchObject({ name: "tdd", active: 2 });
+    expect(JSON.parse(list.text).skills[0]).toMatchObject({ name: "tdd", active: 2 });
     const one = await tool(token, "skill", { name: "tdd", wiki: w, version: 3 });
     expect(JSON.parse(one.text)).toMatchObject({ version: 3, status: "pending" });
     expect((await tool(token, "skill", { name: "ghost", wiki: w })).isError).toBe(true);
@@ -285,7 +286,7 @@ describe("skills: a baseline device reads every active skill, never a pending or
       const viaTool = await tool(c.token, "skill", { name: `${k}-open` });
       expect(JSON.parse(viaTool.text), c.name).toMatchObject({ body: "ACTIVE-BODY" });
       expect((await tool(c.token, "skill", { name: `${k}-open`, version: 3 })).isError, c.name).toBe(true);
-      expect(JSON.parse((await tool(c.token, "skills", {})).text).some((s: { name: string }) => s.name === `${k}-open`), c.name).toBe(true);
+      expect(JSON.parse((await tool(c.token, "skills", {})).text).skills.some((s: { name: string }) => s.name === `${k}-open`), c.name).toBe(true);
       expect((await tool(c.token, "skills", {})).text, c.name).not.toContain("PENDING-BODY");
     }
   });
@@ -452,5 +453,47 @@ describe("skill_match: the matcher", () => {
     expect(r.map((x) => x.name)).toEqual(["tdd"]);
     expect(r[0]!.score).toBe(3.483);
     expect(matchSkills(cands, "build a Durable Objects room with alarms")[0]!.score).toBe(3.9009);
+  });
+});
+
+describe("skills: the MCP list returns every skill, a page at a time", () => {
+  const long = (i: number) => `Skill ${i}. ${"word ".repeat(180)}`;
+
+  it("paginates by size, whole entries only, and a single oversized entry stands alone", () => {
+    expect(paginate([], 10)).toEqual([[]]);
+    expect(paginate(["aaaa", "bbbb", "cccc"], 8).map((p) => p.length)).toEqual([1, 1, 1]);
+    expect(paginate([{ n: 1 }, { n: 2 }, { n: 3 }], 100).map((p) => p.length)).toEqual([3]);
+  });
+
+  it("lists 120 long-described skills over several pages, each exactly once, saying how to page", async () => {
+    const { token, w } = await setup();
+    const ops = [];
+    for (let i = 0; i < 120; i++) ops.push(put(version(`D${100 + i}`, `skill-${String(i).padStart(3, "0")}`, 1, "active", "body", long(i))));
+    for (let i = 0; i < ops.length; i += 40) await sync(token, w, { ops: ops.slice(i, i + 40) });
+    const first = JSON.parse((await tool(token, "skills", { wiki: w })).text);
+    expect(first).toMatchObject({ total: 120, page: 1 });
+    expect(first.pages).toBeGreaterThan(1);
+    expect(first.next).toContain("page 2");
+    expect(JSON.stringify(first).length).toBeLessThan(LIST_PAGE_CHARS + 3000);
+    const names: string[] = first.skills.map((s: { name: string }) => s.name);
+    for (let p = 2; p <= first.pages; p++) {
+      const r = JSON.parse((await tool(token, "skills", { wiki: w, page: p })).text);
+      expect(r.page).toBe(p);
+      expect("next" in r).toBe(p < first.pages);
+      names.push(...r.skills.map((s: { name: string }) => s.name));
+    }
+    expect(names).toEqual([...names].sort());
+    expect(new Set(names).size).toBe(120);
+  });
+
+  it("a page outside the list is an error naming the page count, and a short list is one page", async () => {
+    const { token, w } = await setup();
+    await seed(token, w);
+    const one = JSON.parse((await tool(token, "skills", { wiki: w })).text);
+    expect([one.total, one.page, one.pages, "next" in one]).toEqual([1, 1, 1, false]);
+    const past = await tool(token, "skills", { wiki: w, page: 2 });
+    expect(past.isError).toBe(true);
+    expect(past.text).toContain("from 1 to 1");
+    expect((await tool(token, "skills", { wiki: w, page: 0 })).isError).toBe(true);
   });
 });

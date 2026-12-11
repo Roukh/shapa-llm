@@ -12,7 +12,7 @@
 
 import type { Device } from "./devices.js";
 import { ApiError } from "./errors.js";
-import { LIMITS, NODE_TAG, PROJECT_PREFIX, SERIAL_PREFIX, isNodeAlias, normTags, type Kind } from "./records.js";
+import { ACTION_PREFIX, FOLDER_PREFIX, LIMITS, NODE_TAG, PROJECT_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, isNodeAlias, normTags, type Kind } from "./records.js";
 import type { Stored } from "./repo.js";
 import { BASELINE_TAG, DECISION_TAG, IDEA_TAG, LEARNING_PREFIXES, LEARNING_TAGS, bucketOf, hasBaseline, isResearchNote, isSystemTag } from "./tags.js";
 
@@ -32,6 +32,13 @@ export const isBaseline = (d: Device): boolean => d.reach === "baseline";
  *  (a sync put carries tags the guards would never see), the rule-at-stage-0 label, and deletes that name a survivor under an
  *  hourly cap. A device token the operator minted with a delete scope is the CLI and is none of these. */
 export const isAgent = (d: Device): boolean => d.reach === "baseline" || d.source === "oauth";
+
+/** A FULL agent device (an OAuth grant that passed the owner key and a one-time code, reach full) may supersede and edit a stage-0 RULE
+ *  of the global baseline (operator, 2026-12-11, global T160/T145: the bots' base instruction is merged into stage 0 from the
+ *  hosted store). A baseline-reach device never does, and nothing but a delete-scope device token's sync changes any other
+ *  stage-0 record. The limits that go with it are in ledger.ts: the new rule is itself stage 0, inside the budget, and a count per
+ *  write and per hour. */
+export const mayEditBaseline = (d: Device): boolean => isAgent(d) && !isBaseline(d);
 
 export function denyBaseline(d: Device, what = BASELINE_REFUSAL): void {
   if (isBaseline(d)) throw new ApiError("forbidden", what);
@@ -69,7 +76,7 @@ export function baselineWrites(kind: Kind, tags: readonly string[]): boolean {
   const b = bucketOf(kind, tags);
   if (b === "M" || b === "S") return false; // an idea or a decision is bucket E or C
   const staged = (t: string) => t.startsWith("stage:") || t.startsWith("stage-proposed:");
-  if (tags.some((t) => (staged(t) && !((kind === "N" || kind === "R") && t === BASELINE_TAG)) || t === "skill" || t.startsWith("skill:"))) return false;
+  if (tags.some((t) => (staged(t) && !((kind === "N" || kind === "R") && t === BASELINE_TAG)) || t === "skill" || t.startsWith("skill:") || t === WORKFLOW_TAG || t.startsWith(WORKFLOW_PREFIX))) return false;
   if (kind === "D" && (tags.includes("focus") || tags.includes(NODE_TAG))) return false;
   return true;
 }
@@ -92,7 +99,7 @@ export const ENGINE_RECORD_REFUSAL = "this device does not write the engine's ow
 /** What an agent device never writes whatever its reach: a record that names a skill (its tag would file a lesson into a skill version), the
  *  focus document, a repo node. The dedicated focus tools, and the skill edit that passes the verifier, are the ways in. */
 export function agentWrites(kind: Kind, tags: readonly string[]): boolean {
-  if (tags.some((t) => t === "skill" || t.startsWith("skill:"))) return false;
+  if (tags.some((t) => t === "skill" || t.startsWith("skill:") || t === WORKFLOW_TAG || t.startsWith(WORKFLOW_PREFIX))) return false;
   return !(kind === "D" && (tags.includes("focus") || tags.includes(NODE_TAG)));
 }
 
@@ -115,8 +122,8 @@ const BASELINE_ENGINE_TAGS: ReadonlySet<string> = new Set([IDEA_TAG, DECISION_TA
  *  operator's `serves:` tag on a task is not an add); `held` is the record's tags before the write, [] for a create. */
 export function baselineKeepsEngineTags(d: Device, held: readonly string[], next: readonly string[], kind?: Kind): void {
   if (!isAgent(d)) return;
-  const bad = next.find((t) => !held.includes(t) && isSystemTag(t) && !BASELINE_ENGINE_TAGS.has(t) && !t.startsWith(PROJECT_PREFIX) && !((kind === "N" || kind === "R") && t === BASELINE_TAG));
-  if (bad !== undefined) throw new ApiError("forbidden", `this device does not set engine tags (${JSON.stringify(bad.slice(0, 40))}): only idea, decision, the task owner and one project`);
+  const bad = next.find((t) => !held.includes(t) && isSystemTag(t) && !BASELINE_ENGINE_TAGS.has(t) && !t.startsWith(PROJECT_PREFIX) && !t.startsWith(ACTION_PREFIX) && !t.startsWith(SERVICE_PREFIX) && !t.startsWith(FOLDER_PREFIX) && !((kind === "N" || kind === "R") && t === BASELINE_TAG));
+  if (bad !== undefined) throw new ApiError("forbidden", `this device does not set engine tags (${JSON.stringify(bad.slice(0, 40))}): only idea, decision, the task owner, one project, and action, service and folder scopes`);
   // An issue row is the learning loop's record: its counters and states (`soft`, `learned`, `repeat-of:` ...) are the
   // engine's, so an edit may not drop one either (a dropped `soft` would count a throwaway remark as a correction).
   if (kind === "I") {

@@ -66,22 +66,23 @@ def start(world, source="startup", session=SID, monkeypatch=None):
 
 # --- the reload text --------------------------------------------------------------------------------------
 
-def test_the_reload_holds_the_reload_set_and_nothing_else(world):
+def test_the_reload_holds_the_stage_zero_rules_and_nothing_else(world):
     built = reload.build(str(world.repo), "compact")
     text = built.text
     P = [e[2] for e in mempm(text)["P"]]
-    assert P == [PRINCIPLE, "Every endpoint returns JSON.", "Tag every release."]
+    assert P == [PRINCIPLE]                       # the repo's and the project's rules load by scope, not here
+    assert "Every endpoint returns JSON." not in text and "Tag every release." not in text
     assert text.startswith("<shapa-memory>\nRELOAD (compact):")
     assert "Staged only." not in text and "Some other global rule." not in text
     assert mempm(text)["X"] == [] and mempm(text)["M"] == []
     assert "Fetch on demand" not in text and "<shapa-action>" not in text
-    assert "SKILL GATE:" in text and "WRITE BACK:" in text and text.rstrip().endswith("</shapa-memory>")
+    assert bootstrap.SCOPE_NOTE in text and "SKILL GATE:" in text and "WRITE BACK:" in text and text.rstrip().endswith("</shapa-memory>")
     assert len(text) <= reload.BUDGET
 
 
 def test_each_loaded_rule_is_logged_as_wiki_id_and_rev(world):
     built = reload.build(str(world.repo), "compact")
-    assert [r.split(":")[0] for r in built.refs] == ["global/R1", "repo/R1", "global/R2"]
+    assert [r.split(":")[0] for r in built.refs] == ["global/R1"]
     assert all(re.fullmatch(r"(global|repo)/R\d+:[0-9a-f]{6}", r) for r in built.refs)
     again = reload.build(str(world.repo), "compact")
     assert again.refs == built.refs and again.digest == built.digest
@@ -102,15 +103,15 @@ def test_the_skills_the_task_matches_are_named(world):
 
 
 def test_a_reload_over_its_budget_is_cut_whole_and_says_so(world):
-    r = world.conn()
-    for i in range(80):
-        db.add_row(r, "R", f"Repo rule number {i}: " + "x" * 100, "")
-    r.close()
+    g = world.conn(world.global_wiki)
+    for i in range(40):     # stage-0 rules fill the 6,000-character baseline, more than a reload leaves room for
+        db.add_row(g, "R", f"Stage zero rule number {i:02d}: " + "x" * 100, "", privileged=True, tags=["stage:0"])
+    g.close()
     built = reload.build(str(world.repo), "compact")
     assert len(built.text) <= reload.BUDGET
     assert "MEMPM CUT: left out" in built.text
     json.loads(next(l for l in built.text.split("\n") if l.startswith('{"P":')))     # still valid JSON, never a cut string
-    assert len(built.refs) < 80
+    assert len(built.refs) < 41
 
 
 # --- Claude Code: SessionStart compact, UserPromptSubmit, SubagentStart ------------------------------------------
@@ -123,7 +124,7 @@ def test_a_compaction_is_answered_with_the_lean_reload_and_logged(world):
     rows = log(world)
     assert [(r["trigger"], r["harness"], r["session"]) for r in rows] == [("compact", "claude-code", SID[:8]),
                                                                           ("start", "claude-code", SID[:8])]
-    assert rows[0]["n"] == 3 and rows[0]["chars"] == len(lean)
+    assert rows[0]["n"] == 1 and rows[0]["chars"] == len(lean)
 
 
 def test_a_prompt_after_a_delivery_prints_nothing_while_the_rules_hold(world):
@@ -292,5 +293,5 @@ def test_cursor_hooks_file_names_the_three_events(capsys):
 
 def test_the_local_mcp_tool_returns_the_reload_and_logs_it(world):
     out = reload.tool(str(world.repo), "Add an HTTP API endpoint route", session=SID)
-    assert PRINCIPLE in out["text"] and out["rules"] == 3
+    assert PRINCIPLE in out["text"] and out["rules"] == 1
     assert [r["trigger"] for r in log(world)] == ["tool"]
