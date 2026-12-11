@@ -198,7 +198,7 @@ def cmd_sync(args) -> int:
     else:
         for r in results:
             _print_result(r)
-    return 1 if any(r.status in ("error", "busy", "needs-key") for r in results) else 0
+    return 1 if any(r.status in ("error", "busy", "needs-key", "clone") for r in results) else 0
 
 
 # --- status / devices -----------------------------------------------------------
@@ -247,6 +247,11 @@ def cmd_status(args) -> int:
                    token="readable" if creds else "present, not readable here")
         rdir = syncstate.remote_dir()
         for root in remotesync.wikis_in_scope(args.cwd, args.all):
+            primary = None if remotesync.is_global(root) else remotesync.clone_of(root)
+            if primary is not None:
+                out["wikis"].append({"key": None, "name": remotesync.folder_name(root), "path": str(root),
+                                     "pending": None, "last_sync": None, "clone_of": str(primary)})
+                continue
             key = remotesync.wiki_key(root, rdir=rdir)
             if key is None:
                 out["wikis"].append({"key": None, "name": remotesync.folder_name(root),
@@ -277,6 +282,9 @@ def cmd_status(args) -> int:
     if out["global_store"] == "hosted":
         print("global wiki: a cache of the hosted store (global_store = hosted)")
     for w in out["wikis"]:
+        if w.get("clone_of"):
+            print(f"  {w['name']}: a clone of {clean_text(w['clone_of'], 200)} (its wiki is a copy: sync from there)")
+            continue
         if w.get("needs_key"):
             print(f"  {w['name']}: needs --key (no git origin; run `shapa remote sync --key KEY` once)")
             continue
