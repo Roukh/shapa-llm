@@ -25,6 +25,7 @@ from urllib.parse import unquote, urlparse
 from shapa.guard.args import has_long, has_short, is_short, operands_of, option_values
 from shapa.guard.event import PATCH_START, Event
 from shapa.guard.facts import Budget, Fact, inside
+from shapa.guard.git import Git, check_gh
 from shapa.guard.files import analyze as _analyze_files
 from shapa.guard.packs import PackError
 from shapa.guard.scope import is_protected
@@ -494,6 +495,7 @@ class _Scan:
         self.assigned: dict[str, list[str]] = {}  # every value the command gives a variable, for the secret checks
         self.candidates = 0
         self.walk = Walkers(self)
+        self._git = None
         self.pending_find = None  # the find whose names the next command in a pipeline reads
         self.pending_feed = None  # (name, args, cwd) of the command whose output the next one reads
 
@@ -799,6 +801,10 @@ class _Scan:
         if name in t.containers:
             self.container(args, effective)
             return cwd
+        if name == "git":
+            self.git.check(args, effective)
+        elif name == "gh":
+            check_gh(self.git, args)
         self.writers(name, args, effective, replace)
         return cwd
 
@@ -815,6 +821,12 @@ class _Scan:
             walk.archive_and_copy(name, args, cwd)
         if via_xargs or walk.reads_names_from_stdin(name, args):
             walk.reader_after_find(name, *feeders, preceding, stdin_redirected, via_xargs)
+
+    @property
+    def git(self) -> Git:
+        if self._git is None:
+            self._git = Git(self)
+        return self._git
 
     def container(self, args: list, cwd) -> None:
         """A bind mount (-v SRC:DST, --volume, --mount type=bind,source=SRC) gives the container the same reach
