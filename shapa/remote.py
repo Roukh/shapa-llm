@@ -73,11 +73,19 @@ class NeedInput(UsageError):
     """A secret comes from a variable or a prompt and there is neither: exit 2, one line, no traceback."""
 
 
+def _can_prompt() -> bool:
+    """A hidden prompt needs a terminal on stdin and stderr: without one getpass falls back to reading stdin with the echo on,
+    and prints a library warning first."""
+    return sys.stdin.isatty() and sys.stderr.isatty()
+
+
 def _secret(env_name: str, prompt: str) -> str:
     """A secret from ``$env_name`` or a hidden prompt, never argv. With no terminal to ask on, name the variable to set."""
     value = os.environ.get(env_name)
     if value:
         return value
+    if not _can_prompt():
+        raise NeedInput(f"no terminal to ask on: set ${env_name} and run it again")
     try:
         return getpass.getpass(prompt)
     except EOFError:

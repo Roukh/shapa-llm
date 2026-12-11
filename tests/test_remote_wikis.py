@@ -189,10 +189,24 @@ def test_a_hostile_answer_is_not_trusted(double, logged_in, capsys):
 # --- no terminal: one line, exit 2, no traceback ----------------------------------------------------------------------
 
 def _no_terminal(monkeypatch):
-    def eof(*_a, **_k):
-        raise EOFError
+    monkeypatch.setattr(remote, "_can_prompt", lambda: False)
+    monkeypatch.setattr(remote.getpass, "getpass", lambda *_a, **_k: pytest.fail("getpass is never reached without a terminal"))
 
-    monkeypatch.setattr(remote.getpass, "getpass", eof)
+
+def test_the_real_cli_with_no_terminal_prints_one_line_and_exits_2(tmp_path):
+    """The real code path: no controlling terminal, stdin closed, no variable. getpass is not faked."""
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SHAPA_")}
+    env.update(HOME=str(tmp_path), SHAPA_HOME=str(tmp_path / "home"), SHAPA_REMOTE_DIR=str(tmp_path / "remote"),
+               SHAPA_REGISTRY=str(tmp_path / "wikis.json"))
+    r = subprocess.run([sys.executable, "-m", "shapa", "remote", "wikis", "--delete", "a,b", "--url", "https://hosted.example"], env=env, cwd=tmp_path,
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True, timeout=60)
+    assert r.returncode == 2 and "SHAPA_OWNER_KEY" in r.stderr, r.stderr
+    assert "Traceback" not in r.stderr and "GetPassWarning" not in r.stderr and "echoed" not in r.stderr
+    assert len(r.stderr.strip().splitlines()) == 1
 
 
 def test_no_owner_key_and_no_terminal_names_the_variable_and_exits_2(double, logged_in, capsys, monkeypatch):
