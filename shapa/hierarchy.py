@@ -173,7 +173,7 @@ def _tables(group: dict, path: list[str], out: list[str]) -> None:
 
 #: The top-level keys and sections of the policy (``shapa/policy.py`` reads them from the same files). This
 #: writer owns the file, so it carries them through every rewrite instead of dropping what it did not write.
-POLICY_KEYS = ("preset", "allow_loosen", "guard", "sandbox", "hooks", "mcp", "devices")
+POLICY_KEYS = ("preset", "allow_loosen", "guard", "sandbox", "hooks", "mcp", "gates", "devices")
 
 
 def _text(value: str) -> str:
