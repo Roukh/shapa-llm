@@ -380,12 +380,40 @@ def analyze_mcp(event, budget: Budget) -> list:
     reader by the pack's list."""
     facts = files.analyze_reads(event, budget) + analyze(event, budget)
     short = event.tool.rsplit("__", 1)[-1] if "__" in event.tool else event.tool
-    if event.kind in ("mcp", "other") and event.paths and not is_reader(short, budget.tables):
-        for raw in event.paths:
+    if event.kind in ("mcp", "other") and not is_reader(short, budget.tables):
+        written = [raw for raw in event.paths if "://" not in raw]
+        for text in _strings(event.web):  # a patch or a diff in any argument names the files it writes
+            written += patch_targets(text)
+        for raw in dict.fromkeys(written):
             budget.check()
-            if "://" not in raw:
-                facts.append(files._write(event, raw))
+            facts.append(files._write(event, raw))
     return facts
+
+
+def _strings(node, depth: int = 0):
+    if depth > 6:
+        return
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _strings(value, depth + 1)
+    elif isinstance(node, list):
+        for item in node[:200]:
+            yield from _strings(item, depth + 1)
+
+
+UNIFIED_HEADER_RE = re.compile(r"^\+\+\+ \S", re.M)
+
+
+def patch_targets(text: str) -> list[str]:
+    """The files an ``apply_patch`` envelope or a unified diff in ``text`` writes (both the stripped and the unstripped
+    spelling of a diff name, since the strip count is not known)."""
+    if "*** Begin" + " Patch" in text:
+        return files.patch_paths(text)[0]
+    if "diff --git " in text or (UNIFIED_HEADER_RE.search(text) and "\n@@" in text):
+        return files.diff_paths(text, 1)
+    return []
 
 
 # -- after the call: tab state and redaction -------------------------------------------------------------------------

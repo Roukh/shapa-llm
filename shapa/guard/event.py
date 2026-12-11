@@ -173,12 +173,20 @@ PATHISH_KEYS = ("path", "file", "dir", "uri", "url", "source", "destination", "t
 MAX_MCP_PATHS = 200
 
 
+#: Keys that hold text a tool writes or searches, not a file name: a string under one of them is not read as a path (a
+#: patch or a diff inside one is still read for the files it names).
+CONTENT_KEYS = frozenset({"content", "text", "new_string", "old_string", "new_str", "old_str", "file_text", "new_source", "body",
+                          "message", "description", "title", "prompt", "query", "code", "script", "command", "cmd", "comment",
+                          "summary", "note", "notes", "pattern", "regex", "instructions", "value", "values"})
+
+
 def _mcp_paths(data, key: str = "", depth: int = 0, found=None) -> tuple:
-    """The file names an MCP tool call carries: every text value under a key that names a path, file, directory,
-    uri, source, destination or target, at any depth (a ``file:`` URI as its path). Other fields are content, not
-    something the tool opens, and are left alone."""
+    """The file names an MCP call may carry: every one-line string, at any depth under any key, that looks like a path
+    (holds a slash, or starts with a dot or a tilde, and has no blank in it), and every string under a key that names one
+    (path, file, dir, uri, source, destination, target ...). A ``file:`` URI is read as its path. Strings under the keys that
+    hold content are left out. The tool's name decides whether these are read or written."""
     found = [] if found is None else found
-    if depth > 5 or len(found) >= MAX_MCP_PATHS:
+    if depth > 6 or len(found) >= MAX_MCP_PATHS:
         return tuple(found)
     if isinstance(data, dict):
         for name, value in data.items():
@@ -186,10 +194,13 @@ def _mcp_paths(data, key: str = "", depth: int = 0, found=None) -> tuple:
     elif isinstance(data, list):
         for item in data[:MAX_MCP_PATHS]:
             _mcp_paths(item, key, depth + 1, found)
-    elif isinstance(data, str) and any(piece in key for piece in PATHISH_KEYS) and data and "\n" not in data:
-        if data.lower().startswith("file:"):
-            data = unquote(urlparse(data).path) or data
-        found.append(data[:4096])
+    elif isinstance(data, str) and data and "\n" not in data and key not in CONTENT_KEYS:
+        named = any(piece in key for piece in PATHISH_KEYS)
+        shaped = ("/" in data or data.startswith((".", "~"))) and not any(ch.isspace() for ch in data)
+        if named or shaped:
+            if data.lower().startswith("file:"):
+                data = unquote(urlparse(data).path) or data
+            found.append(data[:4096])
     return tuple(found)
 
 

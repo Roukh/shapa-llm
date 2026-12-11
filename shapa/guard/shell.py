@@ -564,6 +564,7 @@ class _Scan:
         self.aliases: dict = {}   # a path this command line makes (a link, a moved directory) -> what it stands for
         self.pending_find = None  # the find whose names the next command in a pipeline reads
         self.pending_feed = None  # (name, args, cwd) of the command whose output the next one reads
+        self.indirect_defs = False  # a function, alias, eval or source is in the command line: what a later word runs is unknown
         self.stdin_given = False  # the command being read has a redirect, here-document or process substitution on stdin
 
     # -- facts -------------------------------------------------------------------------------------------------
@@ -633,6 +634,12 @@ class _Scan:
         if depth > MAX_DEPTH:
             raise _stop("shell.too_deep", f"nested more than {MAX_DEPTH} levels")
         self.budget.check()
+        bare = QUOTED_OR_ARITHMETIC_RE.sub(" ", text)
+        extglob = EXTGLOB_RE.search(bare)
+        if extglob:  # the tokenizer reads the parentheses as syntax, so an extended glob is looked for here, in each text
+            self.facts.append(Fact("secret.dynamic", {"via": "shell", "arg": bare[max(0, extglob.start() - 20):extglob.end() + 20]}))
+        if INDIRECT_RE.search(text) or FUNCTION_DEF_RE.search(bare):
+            self.indirect_defs = True
         text, inner = extract_substitutions(text)
         for body in inner:
             self.command(body, cwd, depth + 1)
@@ -700,6 +707,8 @@ class _Scan:
                             elif letter == "S":
                                 words[:0] = self.split(value)
                             break
+            elif words[0] == "function" and len(words) > 1:
+                del words[:2]  # ``function NAME { body }``: the body is read as the commands it holds
             elif words[0] in t.keywords:
                 words.pop(0)
             elif name == "parallel":
@@ -922,6 +931,7 @@ class _Scan:
             return cwd
         if shellish:
             self.installers(name, args, effective, replace)  # python -m pip install --user
+            self.python_archive(name, args, effective)
             flag = self.inline_flag(name, args)
             if flag:
                 self.facts.append(Fact("shell.inline_code", {"interpreter": name, "flag": flag}))
@@ -1401,6 +1411,11 @@ class _Scan:
                 found += option_values(args, "D", ("directory",), values) or ["."]
                 extract = True
                 self.extraction(name, None, [], (option_values(args, "D", ("directory",), values) or [None])[0], cwd)
+        elif name == "jar":
+            cluster = (args[0] if args else "").lstrip("-")
+            if "x" in cluster and not any(c in cluster for c in "ctu"):
+                archive = args[1] if "f" in cluster and len(args) > 1 else None
+                self.extraction(name, archive, args[2:] if archive else [], None, cwd)
         elif name == "xxd":  # its options are not getopt's (`-ps` is `-p`), so only the exact ones take a value
             operands, index = [], 0
             while index < len(args):
@@ -1421,7 +1436,10 @@ class _Scan:
             if found and any(a.startswith(("--delete", "--remove-source", "--del")) for a in args):
                 self.write(found[0], cwd, "rsync --delete", create=False, recursive=True, removal=True)
             if found:
-                self.landing_in_directory(name, [p for p in positional[:-1] if not REMOTE_SPEC_RE.match(p)] + positional[-1:], None, cwd)
+                trees = any(a in ("--archive", "--recursive") or (is_short(a) and any(c in a[1:] for c in "ar")) for a in args) or any(
+                    p.endswith("/") for p in positional[:-1])
+                self.landing_in_directory(name, [p for p in positional[:-1] if not REMOTE_SPEC_RE.match(p)] + positional[-1:], None, cwd,
+                                          recursive=trees)
         else:
             return False
         self.targets_of(found, cwd, name, replace, inplace, create=True, extract=extract)
@@ -1477,7 +1495,9 @@ class _Scan:
         if name == "mv" and len(paths) >= 2 and not destination:
             self.alias(paths[0], paths[-1], cwd)
         if name in ("cp", "mv", "ln", "install") and not install_dirs:
-            self.landing_in_directory(name, paths, destination, cwd)
+            copies_trees = any(o in ("--recursive", "--archive", "--no-target-directory") or (is_short(o) and any(c in o[1:] for c in "rRaT"))
+                               for o in options) or any(p.endswith(("/.", "/")) for p in (paths if destination else paths[:-1]))
+            self.landing_in_directory(name, paths, destination, cwd, recursive=copies_trees and name in ("cp", "mv"))
         if name == "cp":
             paths = [destination] if destination else paths[-1:]
         elif name in ("ln", "install") and len(paths) > 1 and not install_dirs:
@@ -1492,12 +1512,28 @@ class _Scan:
             create = name not in ("rm", "rmdir") and (name != "mv" or position == len(paths) - 1)
             self.write(path, cwd, name, create=create, recursive=recursive, removal=name in ("rm", "truncate"))
 
+    def python_archive(self, name: str, args: list, cwd) -> None:
+        """``python -m zipfile -e A DIR`` and ``python -m tarfile -e A DIR`` extract; ``-c A FILES`` writes A."""
+        if not re.fullmatch(r"python[\d.]*", Path(name).name) or args[:1] != ["-m"] or args[1:2] not in (["zipfile"], ["tarfile"]):
+            return
+        rest = args[2:]
+        operands = [a for a in rest if not a.startswith("-")]
+        if any(a in ("-e", "--extract") for a in rest) and operands:
+            self.extraction(f"{name} -m {args[1]}", operands[0], [], operands[1] if len(operands) > 1 else None, cwd)
+        elif any(a in ("-c", "--create") for a in rest) and operands:
+            self.write(operands[0], cwd, f"{name} -m {args[1]}", create=True)
+
     def written_here(self, path: str) -> bool:
         """This command line writes ``path`` (a redirect, a download, a copy): a file that is missing now may exist when a
         later word of the same line reads it."""
         return any(f.kind == "shell.write" and f.attrs.get("path") == path for f in self.facts)
 
-    def landing_in_directory(self, name: str, paths: list, destination, cwd) -> None:
+    #: Names probed under the destination of a recursive copy: the source's content is not read, so any member could be one
+    #: of these files; a protected directory (a harness config dir, git hooks, refs) holds a class for at least one.
+    LANDING_PROBES = ("settings.json", "settings.local.json", "hooks/x", "hooks.json", "config.toml", "config", "mcp.json",
+                      "tasks.json", "pre-commit", "HEAD", "x")
+
+    def landing_in_directory(self, name: str, paths: list, destination, cwd, recursive: bool = False) -> None:
         """``cp a .claude/``, ``mv a .claude``, ``install -t .claude a``: when the destination is a directory (named with
         ``-t``, ending in a slash, or one that exists) each source lands in it under its own name, and that name is
         what a protected-path rule must see."""
@@ -1505,6 +1541,9 @@ class _Scan:
         target = destination or (paths[-1] if len(paths) > 1 else None)
         if not target or not sources or _dynamic(target) or cwd is None:
             return
+        if recursive:
+            for probe in self.LANDING_PROBES:
+                self.write(os.path.join(target, probe), cwd, name, create=True)
         expanded = os.path.expanduser(target)
         absolute = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
         if not (destination or target.endswith("/") or absolute.is_dir()):
@@ -1745,6 +1784,7 @@ class _Scan:
             position += 1
 
 
+INDIRECT_RE = re.compile(r"(?:^|[;&|\n({`])\s*(?:(?:builtin|command|exec)\s+)?(?:alias|unalias|eval|source|function)\b|(?:^|[;&|\n({`])\s*\.\s+\S")
 ALIAS_SENSITIVE_RE = re.compile(r"\b(git|gh|hub|push|merge|rm|curl|wget|sudo|shapa|docker|kubectl|ssh|scp|rsync|npm|pip)\b", re.I)
 REMOVING_COMMANDS = {"rm", "unlink", "shred", "rmdir", "truncate"}
 MAX_FIND_MATCHES = 1000
@@ -1792,10 +1832,6 @@ QUOTED_OR_ARITHMETIC_RE = re.compile(r"\$\(\(.*?\)\)|'[^']*'|\"(?:[^\"\\]|\\.)*\
 def analyze(event: Event, budget: Budget) -> list[Fact]:
     scan = _Scan(event, budget)
     scan.sec.hidden_globs = bool(GLOB_OPTION_RE.search(event.command or ""))
-    bare = QUOTED_OR_ARITHMETIC_RE.sub(" ", event.command or "")
-    extglob = EXTGLOB_RE.search(bare)
-    if extglob:  # the tokenizer reads the parentheses as syntax, so an extended glob is looked for here, in the text
-        scan.facts.append(Fact("secret.dynamic", {"via": "shell", "arg": bare[max(0, extglob.start() - 20):extglob.end() + 20]}))
     try:
         scan.command(event.command or "", event.cwd, 0)
     except _Stop as stop:

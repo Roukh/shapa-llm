@@ -435,6 +435,10 @@ class Git:
         if has_short(flags, "f", "o") or any(f == "--force" or f.startswith(("--force-with-lease", "--force-if-includes"))
                                              or f == "--mirror" for f in flags) or has_long(flags, "force", 3):
             self.op(verb, "force_push", "a forced push rewrites a remote branch")
+        if self.scan.indirect_defs:
+            return self.op(verb, "unknown_ref", "a function, alias, eval or source in this command line could change what the push sends")
+        if any(_dynamic(f) for f in flags):
+            return self.op(verb, "unknown_ref", "an argument of the push is built by shell expansion")
         if any(f.startswith(("--receive-pack", "--exec")) for f in flags):
             self.op(verb, "exec_config", "--receive-pack makes git run a program of the command's choosing")
         checkout = self.checkout_of(cwd, git_dir, work_tree)
@@ -553,6 +557,9 @@ class Git:
         if verb == "apply":
             for directory in option_values(flags, "", ("directory",), ""):
                 scan.write(directory, cwd, "git apply --directory", create=True)
+            self.apply_targets(flags, cwd)
+        if verb == "am" and not any(f in ("--continue", "-r", "--resolved", "--skip", "--abort", "--quit", "--show-current-patch")
+                                    for f in flags):
             self.apply_targets(flags, cwd)
         if verb == "bundle" and flags[:1] == ["create"] and len(flags) > 1:
             scan.write(flags[1], cwd, "git bundle create", create=True)

@@ -280,12 +280,30 @@ class Secrets:
             real = target.resolve(strict=False)
             matches = []
             if glob.has_magic(str(target)):
+                if self.hidden_globs and self.glob_dir_holds_secret(str(target)):
+                    return True
                 matches = [Path(m) for m in globs.expand(target, hidden=self.hidden_globs, limit=MAX_GLOB)]
         except (OSError, ValueError, RuntimeError):
             return False
         if any(self.is_secret_path(m) or self.is_secret_name(Path(m).resolve().name) for m in matches):
             return True
         return (cwd is not None and self.is_secret_name(real.name)) or self.is_secret_path(real)
+
+    def glob_dir_holds_secret(self, pattern: str) -> bool:
+        """With the shell's glob options changed, a glob may match anything: a glob whose fixed directory (the part before
+        the first wildcard) holds an entry with a secret name is refused, whatever the rest of the pattern says."""
+        parts = pattern.split("/")
+        fixed = []
+        for part in parts:
+            if glob.has_magic(part):
+                break
+            fixed.append(part)
+        directory = "/".join(fixed) or "/"
+        try:
+            names = os.listdir(directory if directory else ".")
+        except OSError:
+            return False
+        return any(self.is_secret_name(n) or self.is_token_name(n) for n in names[:5000])
 
     def reference_hits(self, value, cwd, *, directories: bool, match_glob: bool = True) -> bool:
         """Path test for any command's argument: a secret file or, with ``directories``, a secret directory
@@ -300,6 +318,8 @@ class Secrets:
         try:
             target = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
             if self.proc_text(str(target)) or self.proc_chain(target):
+                return True
+            if match_glob and self.hidden_globs and glob.has_magic(str(target)) and self.glob_dir_holds_secret(str(target)):
                 return True
             matches = [Path(m).resolve() for m in globs.expand(target, hidden=self.hidden_globs, limit=MAX_GLOB)] \
                 if match_glob and glob.has_magic(str(target)) else []
@@ -345,8 +365,11 @@ def dynamic(value: str) -> bool:
 EXTGLOB_RE = re.compile(r"(?<![$\\])[?*+@!]\(")
 #: Text that changes how the shell matches globs: with it a ``*`` reaches dot files and a pattern can be an extglob.
 GLOB_OPTION_RE = re.compile(
-    r"\bshopt\b|\bGLOBIGNORE\b|\bset\s+[-+][a-z]*f[a-z]*\b|(?<![\w-])-O\s*\w*(?:glob|extglob|dotglob)\b|"
-    r"\b(?:dotglob|extglob|globstar|noglob|nullglob|failglob|nocaseglob)\b", re.I)
+    r"\bshopt\b|\bGLOBIGNORE\b|\bBASHOPTS\b|\bsetopt\b|\bunsetopt\b|\bemulate\b|\bset\s+[-+][a-z]*[fo]\b|"
+    r"\b(?:bash|sh|zsh|dash|ksh|mksh)\b[^;|&\n]*\s[-+]O\b|"
+    r"\b(?:dot_?glob|globdots|ext_?glob|globstar|no_?glob|null_?glob|fail_?glob|nocaseglob|glob_?subst|rc_?expand_?param|"
+    r"extended_?glob|bare_?glob_?qual|csh_?null_?glob)\b|"
+    r"\*\([A-Za-z^.:/@*#]+\)", re.I)
 
 def target_fact(S: Secrets, raw, cwd, via: str, *, forbid_dynamic: bool = False, directories: bool = False):
     """The fact for one file the call names, or None when it is not a secret. With ``forbid_dynamic`` an
