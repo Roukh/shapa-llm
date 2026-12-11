@@ -5,8 +5,10 @@ commands and the orchestrator, whose sandbox lets a command that starts with ``s
 makes this command the one door from an untrusted file to the operator's tools, so the file is untrusted input and
 the policy is an ALLOWLIST of exact command shapes, not a filter of bad input:
 
-- a line is ``shapa`` followed by arguments, parsed by ``shlex`` and run through ``cli.main`` in this process: no
-  shell, no expansion and no other program;
+- a command is a line, and runs on while a quote is still open (a quoted body may span lines, as in a shell; a
+  backslash before a line break is refused, the command is numbered by its first line, a quote open at the end of
+  the file refuses it, and one command is at most 64 KB); it is ``shapa`` followed by arguments, parsed by ``shlex``
+  and run through ``cli.main`` in this process: no shell, no expansion and no other program;
 - the file must mean the same to a shell as to this parser, so an operator (``; & | < > ( )``), a command
   substitution or variable (``$``, a backtick) outside single quotes, a ``#`` that starts a word, or a control
   character is refused;
@@ -46,6 +48,7 @@ from pathlib import Path
 from shapa import config, db, redact, registry
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_COMMAND_BYTES = 64 * 1024
 COMMAND_SHOWN = 120
 OUTPUT_SHOWN = 2000
 PUNCTUATION = set("();<>|&")
@@ -116,30 +119,42 @@ def read_file(path: str) -> str:
         raise Refused(f"{path} is not UTF-8 text")
 
 
-def _scan(line: str) -> None:
-    """Refuse what a shell would read differently from shlex: it tracks quotes the way shlex's POSIX mode does."""
-    state = None
-    word_start = True
+def _walk(text: str, state: str | None = None, strict: bool = True) -> str | None:
+    """Walk *text* the way a shell tracks quotes (shlex's POSIX mode does the same) from quote *state* (None, ``'`` or
+    ``"``) and return the quote still open at its end. With *strict*, refuse what a shell would read differently from
+    shlex; without it, only follow the quotes, so the file reader and the check can never disagree about where a
+    quoted string ends."""
+    word_start = state is None
     index = 0
-    while index < len(line):
-        char = line[index]
+    while index < len(text):
+        char = text[index]
         if state == "'":
             if char == "'":
                 state = None
         elif state == '"':
-            if char == "\\" and line[index + 1:index + 2] in ('"', "\\"):
+            if char == "\\" and text[index + 1:index + 2] in ('"', "\\"):
                 index += 1
+            elif char == "\\" and strict and text[index + 1:index + 2] == "\n":
+                raise Refused("a backslash before a line break inside double quotes (a shell drops both; write the "
+                              "break itself, or use single quotes)")
             elif char == '"':
                 state = None
-            elif char in "$`":
+            elif char in "$`" and strict:
                 raise Refused("a `$` or backtick outside single quotes (no expansion happens here; quote it with '...')")
         else:
             if char == "\\":
+                if strict and text[index + 1:index + 2] == "\n":
+                    raise Refused("a backslash at the end of a line (a line continuation; a command ends at its line "
+                                  "break unless a quote is open)")
                 index += 2
                 word_start = False
                 continue
             if char in "'\"":
                 state = char
+            elif not strict:
+                pass
+            elif char == "\n":
+                raise Refused("a line break outside quotes (one shapa command per line; only a quoted string may span lines)")
             elif char in "$`":
                 raise Refused("a `$` or backtick outside single quotes (no expansion happens here; quote it with '...')")
             elif char in PUNCTUATION:
@@ -148,8 +163,13 @@ def _scan(line: str) -> None:
                 raise Refused("a `#` that starts a word (a comment line starts with # alone)")
         word_start = state is None and char in " \t"
         index += 1
-    if state is not None:
+    if strict and state is not None:
         raise Refused("an unterminated quote")
+    return state
+
+
+def _scan(line: str) -> None:
+    _walk(line)
 
 
 @dataclass(frozen=True)
@@ -495,7 +515,7 @@ def allowlist_text() -> str:
 
 def parse_line(line: str) -> list[str]:
     """The arguments after ``shapa`` in one line, or Refused."""
-    if any(ord(char) < 32 and char != "\t" or ord(char) == 127 for char in line):
+    if any(ord(char) < 32 and char not in "\t\n" or ord(char) == 127 for char in line):
         raise Refused("a control character")
     _scan(line)
     lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
@@ -514,15 +534,38 @@ def parse_line(line: str) -> list[str]:
 
 
 def shown(text: str) -> str:
-    text = redact.redact(text)
+    text = redact.redact(text).replace("\n", "\\n")  # one report line per command, whatever its quoted body holds
     return text if len(text) <= COMMAND_SHOWN else text[:COMMAND_SHOWN]
 
 
 def parse_file(text: str, report: Report) -> None:
-    for number, raw in enumerate(text.split("\n"), 1):
-        line = raw[:-1] if raw.endswith("\r") else raw
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+    """Split *text* into commands. A command is a line, and runs on while a quote is still open (the shell's own rule
+    for a quoted string); it is numbered by the line it starts on."""
+    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    index = 0
+    while index < len(lines):
+        number = index + 1
+        first = lines[index].lstrip()
+        index += 1
+        if not first.strip() or first.startswith("#"):
+            continue
+        parts, size, state, why = [first], len(first.encode()), _walk(first, None, strict=False), None
+        while state is not None:
+            if index >= len(lines):
+                why = "an unterminated quote (the quote opened here is still open at the end of the file)"
+                break
+            piece = "\n" + lines[index]
+            index += 1
+            size += len(piece.encode())
+            state = _walk(piece, state, strict=False)
+            if size > MAX_COMMAND_BYTES:
+                parts = parts[:1]
+                why = f"a command over {MAX_COMMAND_BYTES // 1024} KB (a quoted string may not run that long)"
+            elif why is None:
+                parts.append(piece)  # past the cap only the quote state is followed, so the next command starts where the file says
+        stripped = "".join(parts).rstrip()
+        if why is not None:
+            report.refused.append((number, shown(stripped), why))
             continue
         try:
             argv = parse_line(stripped)

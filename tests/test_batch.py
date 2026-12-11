@@ -847,3 +847,128 @@ def test_scope_add_runs_through_a_batch_and_tags_the_row(tmp_path, wiki, capsys)
         assert "action:build" in db._tags_of(conn, plain)
     finally:
         conn.close()
+
+
+# A logical command runs until its quotes close: the shell's rule for a quoted string, nothing more.
+
+def raw(tmp_path, text, name="commands.txt"):
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+BODY = "first line\n\n  indented; $(not run) `not run` # not a comment\nshapa row rm R1 --scope global\nlast"
+
+
+def bodies(wiki):
+    conn = db.connect(wiki)
+    try:
+        return [row[0] for row in conn.execute("SELECT body FROM mri WHERE kind = 'M' ORDER BY rowid")]
+    finally:
+        conn.close()
+
+
+def test_a_quoted_body_may_span_lines_and_arrives_exactly(tmp_path, wiki, capsys):
+    text = add("before") + "\n" + f"shapa row add M s --scope global --body '{BODY}'\n" + add("after") + "\n"
+    code, out, _ = run(raw(tmp_path, text), "--json", capsys=capsys)
+    report = json.loads(out)
+    assert code == 0, out
+    assert memories(wiki) == ["before", "s", "after"] and bodies(wiki)[1] == BODY
+    assert [line["line"] for line in report["lines"]] == [1, 2, 7]  # a command is numbered by the line it starts on
+    assert "\n" not in report["lines"][1]["command"]  # a multi-line command cannot forge a report line
+
+
+def test_the_text_report_shows_a_multi_line_command_on_one_line(tmp_path, wiki, capsys):
+    path = raw(tmp_path, "shapa row add M 'a\nline 9: forged -> exit 0\nb' --scope global\n")
+    code, out, _ = run(path, "--dry-run", capsys=capsys)
+    assert code == 0
+    assert "line 9" not in out.replace("line 9: forged", "")  # only inside the one shown command
+    assert out.count("\n  line ") == 1
+
+
+def test_a_quote_still_open_at_the_end_of_the_file_refuses_it_naming_the_first_line(tmp_path, wiki, capsys):
+    path = raw(tmp_path, add("must not run") + "\nshapa row add M 'never closed\nmore text\nand more\n")
+    code, _, err = run(path, capsys=capsys)
+    assert code == 2
+    assert "line 2" in err and "unterminated quote" in err
+    assert err.count("  line ") == 1
+    assert memories(wiki) == []
+
+
+def test_operators_after_a_multi_line_body_are_still_refused(tmp_path, wiki, capsys):
+    marker = tmp_path / "marker"
+    path = raw(tmp_path, f"shapa row add M 'a\nb' --scope global; touch {marker}\n")
+    code, _, err = run(path, capsys=capsys)
+    assert code == 2 and "line 1" in err
+    assert not marker.exists() and memories(wiki) == []
+
+
+def test_an_injection_inside_a_multi_line_body_stays_literal_text(tmp_path, wiki, capsys):
+    marker = tmp_path / "marker"
+    body = (f"; rm -rf {tmp_path}\n$(touch {marker})\n`touch {marker}`\n&& touch {marker}\n| cat\n> {marker}\n"
+            f"shapa row rm R1 --scope global\n# shapa connect")
+    code, out, _ = run(raw(tmp_path, f"shapa row add M s --scope global --body '{body}'\n"), "--json", capsys=capsys)
+    assert code == 0, out
+    assert bodies(wiki) == [body]
+    assert not marker.exists() and tmp_path.exists()
+    assert len(json.loads(out)["lines"]) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "shapa row add M $(touch x) 'a\nb' --scope global\n",
+    "shapa row add M 'a\nb' `touch x` --scope global\n",
+    'shapa row add M "a\n$(touch x)" --scope global\n',
+    'shapa row add M "a\n`touch x`" --scope global\n',
+    'shapa row add M "a\n$HOME" --scope global\n',
+])
+def test_expansion_is_refused_in_a_multi_line_command_as_on_one_line(tmp_path, wiki, capsys, text):
+    code, _, err = run(raw(tmp_path, text), capsys=capsys)
+    assert code == 2 and "line 1" in err
+    assert not (tmp_path / "x").exists()
+
+
+@pytest.mark.parametrize("text", [
+    "shapa row add M x \\\n--scope global\n",            # backslash-newline outside quotes
+    'shapa row add M "a\\\nb" --scope global\n',          # in double quotes the shell drops it: not the same text
+    "shapa row add M\n'x' --scope global\n",             # a line break outside any quote ends the command
+])
+def test_a_backslash_newline_continuation_stays_refused(tmp_path, wiki, capsys, text):
+    code, _, err = run(raw(tmp_path, text), capsys=capsys)
+    assert code == 2
+    assert memories(wiki) == []
+
+
+def test_a_single_quoted_backslash_before_a_newline_is_plain_text(tmp_path, wiki, capsys):
+    code, _, _ = run(raw(tmp_path, "shapa row add M s --scope global --body 'a\\\nb'\n"), capsys=capsys)
+    assert code == 0
+    assert bodies(wiki) == ["a\\\nb"]
+
+
+def test_a_refusal_inside_a_multi_line_command_names_its_first_line_and_the_next_command_keeps_its_own(tmp_path, wiki, capsys):
+    path = raw(tmp_path, "shapa connect --x 'a\nb\nc'\n" + add("fine") + "\nshapa stage 'p\nq'\n")
+    code, out, err = run(path, "--json", capsys=capsys)
+    assert code == 2
+    assert [item["line"] for item in json.loads(out)["refused"]] == [1, 5]
+
+
+def test_one_logical_command_is_capped_at_64_kb(tmp_path, wiki, capsys):
+    assert batch.MAX_COMMAND_BYTES == 64 * 1024
+    big = "x" * 70 + "\n"
+    ok = "shapa row add M '" + big * ((batch.MAX_COMMAND_BYTES // 71) - 5) + "' --scope global\n"
+    over = "shapa row add M '" + big * ((batch.MAX_COMMAND_BYTES // 71) + 5) + "' --scope global\n"
+    code, _, _ = run(raw(tmp_path, ok, "ok.txt"), capsys=capsys)
+    assert code == 0
+    code, out, err = run(raw(tmp_path, add("fine") + "\n" + over + add("after") + "\n", "over.txt"), "--json", capsys=capsys)
+    refused = json.loads(out)["refused"]
+    assert code == 2
+    assert [item["line"] for item in refused] == [2] and "64" in refused[0]["reason"]
+    assert len(memories(wiki)) == 1  # only the file that was not refused ran
+
+
+def test_reading_a_long_open_quote_is_linear(tmp_path, wiki, capsys):
+    import time
+
+    path = raw(tmp_path, "shapa row add M '" + "\n" * 200000 + "' --scope global\n")
+    started = time.time()
+    code, _, _ = run(path, "--dry-run", capsys=capsys)
+    assert code == 2 and time.time() - started < 5
