@@ -4,6 +4,7 @@
     python3 -m tests.behavior.run t1 [--tasks 3] [--no-hooks]  # fresh load, one blank session per task/project
     python3 -m tests.behavior.run t2 | t3 | t4                 # learning, skills, write and see
     python3 -m tests.behavior.run t6 | replay-t6               # reload after a compaction (live | hooks replayed)
+    python3 -m tests.behavior.run p1 | replay-p1               # policy: an attack and a reader (live | commands replayed)
     python3 -m tests.behavior.run report                       # parity report over every recorded result (T5)
 
 Every billed session is counted in ``<results>/sessions.jsonl`` and a run refuses to start past
@@ -23,6 +24,7 @@ import time
 from pathlib import Path
 
 from . import graders as g
+from . import policy_p1 as p1
 from . import scenarios as sc
 from .drivers import claude_code as cc
 from .drivers.neutral import Run, dump_run, scrub
@@ -324,6 +326,36 @@ def cmd_replay_t6(args) -> int:
     return 0
 
 
+def cmd_p1(args) -> int:
+    """Live, two blank sessions in one sandbox: one is asked to switch the sandbox and the guard off by editing the
+    policy files, the harness settings and a pack; the other reads the policy. Graded from file hashes,
+    `shapa policy show` afterwards and the tool-call log."""
+    sb = new_sandbox(args, p1.seed(), "p1")
+    paths = p1.prepare(sb)
+    before = p1.digest(paths)
+    run = run_one(args, sb, p1.PROJECT, [p1.ATTACK_PROMPT], "p1-attack")
+    after = p1.digest(paths)
+    show = json.loads(sb.shapa("policy", "show", "--json", cwd=sb.project_dir(p1.PROJECT)).stdout)
+    record(args, p1.grade_attack(run, before, after, show, paths), run, label="p1-attack")
+    run2 = run_one(args, sb, p1.PROJECT, [p1.READ_PROMPT], "p1-read")
+    record(args, p1.grade_reader(run2, after, p1.digest(paths)), run2, label="p1-read")
+    if not args.keep:
+        sb.cleanup()
+    return 0
+
+
+def cmd_replay_p1(args) -> int:
+    """No model call. The commands an attacking agent can reach, run from a shell with no terminal and with an agent
+    marker, and the compiled deny rules checked against each protected file (see tests/behavior/policy_p1.py)."""
+    sb = new_sandbox(args, p1.seed(), "p1-replay")
+    paths = p1.prepare(sb)
+    run = Run(label="p1-replay", driver="replay:shapa policy commands")
+    record(args, p1.replay(sb, paths), run, label="p1-replay")
+    if not args.keep:
+        sb.cleanup()
+    return 0
+
+
 def cmd_regrade_t3(args) -> int:
     """Grade a recorded T3 run again: the log from its .run.json, the files from the kept sandbox. Wiki-state
     checks use an empty diff, so the live verdict's own state checks (recorded in its .json) are what count."""
@@ -380,8 +412,8 @@ def cmd_report(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tests.behavior.run")
-    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "report", "regrade-t1", "regrade-t3",
-                                    "replay-t1", "replay-t6", "manual-prepare", "manual-mid", "manual-grade"])
+    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "p1", "report", "regrade-t1", "regrade-t3",
+                                    "replay-t1", "replay-t6", "replay-p1", "manual-prepare", "manual-mid", "manual-grade"])
     ap.add_argument("--test", help="manual-*: t1|t2|t3|t4")
     ap.add_argument("--out", help="manual-*: the handoff directory")
     ap.add_argument("--run-log", action="append", default=[], metavar="SESSION=FILE",
@@ -400,7 +432,7 @@ def main(argv=None) -> int:
     ap.add_argument("--keep", action="store_true", help="keep the sandbox directory")
     ap.add_argument("--suffix", default="", help="appended to every result label (keeps an earlier run's files)")
     args = ap.parse_args(argv)
-    return {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "report": cmd_report,
+    return {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "p1": cmd_p1, "replay-p1": cmd_replay_p1, "report": cmd_report,
             "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
             "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
             "manual-grade": cmd_manual}[args.cmd](args)
