@@ -179,20 +179,23 @@ def test_the_mempm_block_has_the_same_heading_keys_order_and_limits():
     share = re.search(r"\bconst MEMPM_SHARE\s*=\s*([\d.]+)\s*;", _ts_files())
     assert share and float(share.group(1)) == bootstrap.MEMPM_SHARE
     assert _list("NOT_A_LESSON") == list(bootstrap.NOT_A_LESSON)
-    assert consts["PRINCIPLE"] == "principle" and "principle" in db.LEARNING_TAGS
+    assert "principle" in db.LEARNING_TAGS
 
 
-def test_the_rules_a_session_start_reads_are_bounded_and_ordered_alike_on_both_sides():
-    """Every live rule in scope loads (operator, 2026-12-11): the bound of one read, and the order the other rules follow
-    the stage-0 rules and the principles in, are the same text on both sides."""
-    assert re.search(r"export const RULE_READ = 2 \* MEMPM_MAX\.P;", _ts_files())
-    assert bootstrap.RULE_READ == 2 * bootstrap.MEMPM_MAX["P"]
+def test_the_session_start_and_the_reload_load_stage_zero_rules_only_alike_on_both_sides():
+    """The session start and the reload load the stage-0 rules and no other rule or mistake (operator, 2026-12-11, shapa M68,
+    J275, F45): every other record reaches the agent by scope. Neither side keeps the old every-live-rule reads or the
+    reload's extra rules, and the line that says how the rest loads is the same sentence on both sides."""
     ts = _ts_files()
     py = (SRC.parent.parent / "shapa" / "bootstrap.py").read_text(encoding="utf-8")
-    order = ["the rules of the repo wiki the request names", "the global rules tagged", "the staged global rules", "the newest of the other global rules"]
-    assert all(x in ts for x in order)
-    assert all(x in py for x in ("repo\n    wiki's own rules", "the global rules tagged for the project", "the staged global rules", "newest of the other global rules"))
-    assert "project:" in ts and bootstrap.db.PROJECT_PREFIX == "project:"
+    assert _consts()["SCOPE_NOTE"] == bootstrap.SCOPE_NOTE
+    flat = lambda text: " ".join(text.replace("*", " ").replace("//", " ").split())  # noqa: E731 - comment markers and line breaks do not matter
+    assert "the stage-0 rules alone, no memories" in flat(ts)
+    assert "the stage-0 rules alone, no memories" in flat(py)
+    for old in ("RULE_COUNT_CAP", "globalRuleTotal", "newestIssues", "RULE_READ", "newestRules"):
+        assert old not in ts, old
+    for old in ("_global_rules", "_lesson_issues", "ENGINE_SOURCES", "RULE_READ", "_project_rules", "_repo_rules"):
+        assert old not in py, old
 
 
 def test_the_same_subject_test_an_agents_supersede_passes_is_the_same_on_both_sides():
@@ -277,6 +280,52 @@ def test_the_reserved_document_tags_and_the_node_alias_prefix_match():
     consts = _consts()
     assert (consts["NODE_TAG"], consts["NODE_ALIAS_PREFIX"]) == (db.NODE_TAG, db.NODE_ALIAS_PREFIX)
     assert db.NODE_TAG in db.SYSTEM_TAGS and "shapa-node" == db.NODE_TAG
+
+
+def test_the_action_list_scope_prefixes_and_patterns_match():
+    assert _list("ACTIONS") == list(db.ACTIONS)
+    consts = _consts()
+    assert (consts["ACTION_PREFIX"], consts["SERVICE_PREFIX"], consts["FOLDER_PREFIX"], consts["WORKFLOW_PREFIX"], consts["WORKFLOW_TAG"]) \
+        == (db.ACTION_PREFIX, db.SERVICE_PREFIX, db.FOLDER_PREFIX, db.WORKFLOW_PREFIX, db.WORKFLOW_TAG)
+    gates = (SRC / "gates.ts").read_text(encoding="utf-8")
+    for ts_name, py in (("FOLDER_RE", db._FOLDER_RE), ("SERVICE_RE", db._SERVICE_RE), ("WORKFLOW_NAME_RE", db._WORKFLOW_NAME_RE)):
+        # a slash outside a class is escaped in a JavaScript regex literal and not in Python's
+        assert re.search(rf"export const {ts_name} = /(.*)/;", gates).group(1).replace("\\/", "/") == py.pattern, ts_name
+    assert _number("FOLDER_TAG_MAX") == 80
+    assert _number("MAX_SCOPE_TAGS") == db.MAX_SCOPE_TAGS
+
+
+def test_the_workflow_patterns_and_caps_match_the_worker():
+    from shapa import workflow
+
+    ts = (SRC / "workflows.ts").read_text(encoding="utf-8")
+    assert re.search(r"export const WORKFLOW_NAME_RE = /(.*)/;", ts).group(1) == workflow.NAME_RE.pattern
+    assert re.search(r"export const WORKFLOW_ITEM_RE = /(.*)/m;", ts).group(1) == workflow.ITEM_RE.pattern
+    assert _number("WORKFLOW_BODY_MAX") == workflow.BODY_MAX
+    assert _number("WORKFLOW_MAX_PENDING") == workflow.MAX_PENDING
+
+
+def test_the_scope_load_page_and_fixed_texts_match_the_worker():
+    from shapa import scope
+
+    ts = (SRC / "scopeload.ts").read_text(encoding="utf-8")
+    assert _number("SCOPE_PAGE_CHARS") == scope.PAGE_CHARS
+    consts = _consts()
+    for ts_name, py in (("SCOPE_OPEN", scope.OPEN), ("SCOPE_CLOSE", scope.CLOSE), ("SCOPE_HEAD", scope.HEAD), ("SCOPE_MORE", scope.MORE)):
+        assert consts[ts_name] == py, ts_name
+    assert "MAX_RECORDS" in ts
+
+
+def test_the_scope_load_renders_the_shared_cases_like_the_worker():
+    """``hosted/test/scope-cases.json`` holds records and the text the local renderer makes of them; the Worker's suite
+    (``hosted/test/scope.test.ts``) replays the same file through ``scopeload.ts``."""
+    from shapa import scope
+
+    cases = json.loads((Path(__file__).resolve().parents[1] / "hosted" / "test" / "scope-cases.json").read_text(encoding="utf-8"))["cases"]
+    assert len(cases) >= 10
+    for c in cases:
+        s = scope.Scopes(c["scopes"]["actions"], c["scopes"]["services"], c["scopes"]["folders"])
+        assert scope.load_records(c["records"], scope.valid(s), c["page"]) == c["expect"], c["name"]
 
 
 def test_the_atomic_rule_word_list_and_the_shared_cases_match_the_worker():
@@ -414,3 +463,24 @@ def test_no_request_field_can_set_a_device_verification():
     for p in sorted(SRC.glob("*.ts")):
         text = p.read_text(encoding="utf-8")
         assert "props.verified" not in text and "props?.verified" not in text and "body.verified" not in text
+
+
+def test_the_skill_list_page_size_matches_the_worker():
+    from shapa import skills
+
+    assert _number("LIST_PAGE_CHARS") == skills.LIST_PAGE_CHARS
+
+
+def test_the_scope_heading_the_unscoped_line_and_the_note_name_one_tool_alike_on_both_sides():
+    from shapa import mcp, scope
+
+    consts = _consts()
+    assert consts["SCOPE_HEADING"] == scope.HEADING
+    assert consts["UNSCOPED_NOTE"] == bootstrap.UNSCOPED_NOTE.replace("{{", "{").replace("}}", "}")
+    assert consts["SCOPE_NOTE"] == bootstrap.SCOPE_NOTE
+    # one name for the tool on both sides, and in every sentence that tells an agent to call it
+    assert "scope_load" in "".join(t["name"] for t in mcp.TOOLS if t["name"] == "scope_load")
+    for text in (bootstrap.SCOPE_NOTE, bootstrap.UNSCOPED_NOTE, consts["RELOAD_LINE"]):
+        assert "scope_load" in text
+    assert "wiki" in bootstrap.SCOPE_NOTE and "wiki" in consts["RELOAD_LINE"] and "summary of your context" in bootstrap.SCOPE_NOTE
+    assert "operator's rules" not in scope.HEADING and "written by an agent" in scope.HEADING

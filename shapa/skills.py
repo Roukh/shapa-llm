@@ -203,13 +203,15 @@ def _set_status(conn, v: SkillVersion, status: str) -> None:
 def _inherited_stage(conn, prev: SkillVersion | None, privileged: bool) -> list[str]:
     """The stage a new version takes from the one before it, so the baseline survives an
     update. ``stage:0`` is carried only by the operator's own CLI; a lesson or an agent's
-    version of a baseline skill is *proposed* for it."""
+    version of a baseline skill is *proposed* for it. Its action, service and folder scopes travel too."""
     if prev is None:
         return []
-    n = db.stage_of(db._tags_of(conn, prev.doc_id))
+    have = db._tags_of(conn, prev.doc_id)
+    out = [t for t in sorted(have) if t.startswith((db.ACTION_PREFIX, db.SERVICE_PREFIX, db.FOLDER_PREFIX))]
+    n = db.stage_of(have)
     if n is None:
-        return []
-    return [f"{db.STAGE_PREFIX}{n}"] if n or privileged else [db.STAGE_PROPOSED]
+        return out
+    return [*out, f"{db.STAGE_PREFIX}{n}"] if n or privileged else [*out, db.STAGE_PROPOSED]
 
 
 def add_version(conn, name: str, description: str, body: str, *, new: bool = False,
@@ -401,6 +403,44 @@ def lesson_from_row(conn, row_id: str) -> list[SkillVersion]:
         if row.body.strip():
             lesson += "\n>\n" + _quote(row.body, LESSON_BODY_MAX)
         out.append(add_version(conn, name, base.description, base.body + lesson, source=f"lesson:{row.id}"))
+    return out
+
+
+# --- listing every skill, a page at a time ----------------------------------------------------
+
+#: Characters of skill summaries one listing page carries. A library of hundreds of skills with descriptions of up to
+#: 1,024 characters is over 100,000 characters, which an agent client refuses whole; a page stays well under that, and
+#: the listing says how many pages there are and how to ask for the next, so none is cut and none is hidden.
+LIST_PAGE_CHARS = 30_000
+
+
+def paginate(items: list[dict], chars: int = LIST_PAGE_CHARS) -> list[list[dict]]:
+    """``items`` in pages of at most ``chars`` serialized characters, whole entries only (an entry larger than a page
+    stands alone). Always at least one page, so an empty list is one empty page. ``skills.ts`` ``paginate`` is the twin."""
+    pages: list[list[dict]] = [[]]
+    used = 0
+    for it in items:
+        size = len(json.dumps(it, ensure_ascii=False)) + 2
+        if pages[-1] and used + size > chars:
+            pages.append([])
+            used = 0
+        pages[-1].append(it)
+        used += size
+    return pages
+
+
+def list_page(items: list[dict], page: object = 1) -> dict:
+    """One page of a listing: ``{skills, total, page, pages}``, and ``next`` naming the call while more follows. A page
+    that is not a whole number from 1 to ``pages`` is a ``ValueError`` that names the page count."""
+    pages = paginate(items)
+    text = str(page).strip()
+    n = int(text) if text.isascii() and text.isdigit() and len(text) <= 9 and not isinstance(page, bool) else 0
+    if not 1 <= n <= len(pages):
+        raise ValueError(f"page must be a whole number from 1 to {len(pages)} ({len(items)} skills in all)")
+    out: dict = {"skills": pages[n - 1], "total": len(items), "page": n, "pages": len(pages)}
+    if n < len(pages):
+        left = sum(len(p) for p in pages[n:])
+        out["next"] = f"{left} more skills: call skill with action list and page {n + 1} (of {len(pages)})"
     return out
 
 

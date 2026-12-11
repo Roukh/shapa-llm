@@ -498,7 +498,19 @@ export const AGENT_SOURCE_PREFIX = "agent:";
  *  Not plain `node`: a wiki's own Node.js topic must not collide. */
 export const NODE_TAG = "shapa-node";
 export const NODE_ALIAS_PREFIX = "node:";
-export const RESERVED_DOC_TAGS: readonly string[] = [FOCUS_TAG, SKILL_TAG, NODE_TAG];
+/** A workflow (`workflow.ts`): a document tagged `workflow` and `workflow:NAME` holding a checklist; reserved like a skill. */
+export const WORKFLOW_TAG = "workflow";
+export const WORKFLOW_PREFIX = "workflow:";
+export const RESERVED_DOC_TAGS: readonly string[] = [FOCUS_TAG, SKILL_TAG, NODE_TAG, WORKFLOW_TAG];
+/** Scopes (F45): where a rule, memory, skill version or workflow applies, as tags a record may carry several of: `action:NAME`
+ *  (what an agent is doing, NAME one of ACTIONS), `service:NAME` (a service folder of a repo) and `folder:PATH` (repo-relative).
+ *  The local engine's `db.ACTIONS` and prefixes are the same (tests/test_parity.py). */
+export const ACTION_PREFIX = "action:";
+export const ACTIONS: readonly string[] = ["build", "review", "test", "deploy", "commit", "research", "write", "plan"];
+export const SERVICE_PREFIX = "service:";
+export const FOLDER_PREFIX = "folder:";
+/** Tags of one scope family on one record (the local `db.MAX_SCOPE_TAGS`). */
+export const MAX_SCOPE_TAGS = 8;
 
 /** Whether an alias names a node document, however it is spelled (case, width, padding). */
 export const isNodeAlias = (alias: unknown): boolean =>
@@ -565,6 +577,23 @@ export const SkillVersionOut = z.object({
   name: z.string(), version: z.number().int(), status: z.enum(["active", "pending", "previous"]),
   description: z.string(), id: z.string(), body: z.string(),
 }).openapi("SkillVersion");
+
+const WorkflowScopes = z.object({ action: z.array(z.string()), service: z.array(z.string()), folder: z.array(z.string()) });
+export const WorkflowSummary = z.object({
+  name: z.string(), active: z.number().int().nullable(), pending: z.array(z.number().int()), versions: z.number().int(),
+  steps: z.number().int(), scopes: WorkflowScopes,
+}).openapi("WorkflowSummary");
+export const WorkflowVersionOut = z.object({
+  name: z.string(), version: z.number().int(), status: z.enum(["active", "pending", "previous"]), id: z.string(), body: z.string(), scopes: WorkflowScopes,
+}).openapi("WorkflowVersion");
+export const WorkflowCreate = z.object({
+  name: z.string().min(1).max(64), body: z.string().min(1).max(200_000),
+}).openapi("WorkflowCreate");
+
+export const ScopeLoadOut = z.object({
+  scopes: z.array(z.string()), count: z.number().int(), parts: z.number().int(), pages: z.number().int(), page: z.number().int(),
+  ids: z.array(z.string()), text: z.string(),
+}).openapi("ScopeLoad");
 
 export const SearchHit = z.object({
   wiki: z.string(), id: z.string(), type: z.string(), summary: z.string(), updated: z.string(),

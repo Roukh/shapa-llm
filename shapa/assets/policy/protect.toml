@@ -1,0 +1,125 @@
+# What one call may destroy or plant. The analyzer is shapa/guard/protect.py; format: shapa/guard/packs.py.
+#
+#   max_delete_files    files one command may remove (rm, git rm, an unfiltered find -delete) before it is refused
+#   exempt_dirs         directory names that are rebuilt on demand: files below them do not count as deleted
+#   walk_limit          entries looked through below a directory (a delete or move of one); a larger one is refused
+#   hook_config_files   harness configuration files that name the programs hooks run (~ is the home directory, the
+#                       others are relative to the launch directory); each file a command there names is a hook source
+#   hook_guard_dirs     directories of the running shapa package that are hook sources once a hook command runs shapa
+#   classes             glob patterns (the whole resolved path, matched without case) of files that make a harness or
+#                       git run a program outside the sandbox
+
+[pack]
+name = "protect"
+version = 1
+
+[tables.protect]
+max_delete_files = 30
+walk_limit = 20000
+exempt_dirs = ["node_modules", "__pycache__", ".venv", "venv", ".tox", ".nox", "dist", "build", "target", ".next", ".nuxt", ".turbo", ".parcel-cache", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", "coverage", ".gradle", ".terraform"]
+hook_config_files = ["~/.claude/settings.json", "~/.codex/hooks.json", "~/.codex/config.toml", "~/.gemini/settings.json", "~/.config/opencode/opencode.json", ".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json", ".codex/config.toml", ".gemini/settings.json", "opencode.json", ".opencode/opencode.json", ".cursor/hooks.json", ".mcp.json"]
+hook_guard_dirs = ["guard", "assets/policy"]
+
+[tables.protect.classes]
+harness_config = [
+  "*/.mcp.json",
+  "*/.claude/settings.json", "*/.claude/settings.local.json", "*/.claude/hooks/*",
+  "*/.codex/config.toml", "*/.codex/hooks.json", "*/.codex/hooks/*",
+  "*/.gemini/settings.json", "*/.gemini/hooks/*",
+  "*/.cursor/mcp.json", "*/.cursor/hooks.json", "*/.cursor/hooks/*",
+  "*/.vscode/mcp.json", "*/.vscode/tasks.json",
+  "*/opencode.json", "*/opencode.jsonc", "*/.opencode", "*/.opencode/*",
+  "*/.claude/hooks", "*/.codex/hooks", "*/.gemini/hooks", "*/.cursor/hooks", "*/.grok/hooks",
+  "*/.grok/settings.json", "*/.grok/hooks/*",
+]
+git_exec = [
+  "*/.git/config", "*/.git/config.worktree", "*/.git/hooks", "*/.git/hooks/*", "*/.git/info/attributes",
+  "*/.git/worktrees/*/config.worktree", "*/.git/modules/*/config", "*/.git/modules/*/hooks/*",
+  "*/.husky", "*/.husky/*", "*/.githooks", "*/.githooks/*",
+  "*/.git/HEAD", "*/.git/packed-refs", "*/.git/refs/*", "*/.git/worktrees/*/HEAD",
+]
+
+[[rule]]
+id = "protect.harness-config"
+kind = ["write", "shell", "mcp", "other"]
+fact = "file.sensitive"
+where = { class = ["harness_config"] }
+decision = "deny"
+reason = "{path} configures what a harness runs outside the sandbox (hooks, MCP servers, plugins); only the operator edits it. Ask the operator to make this change."
+
+[[rule]]
+id = "protect.git-exec"
+kind = ["write", "shell", "mcp", "other"]
+fact = "file.sensitive"
+where = { class = ["git_exec"] }
+decision = "deny"
+reason = "{path} makes git run a program (a hook, a filter, a configured command) the next time the operator runs git; only the operator edits it."
+
+[[rule]]
+id = "protect.hook-source"
+kind = ["write", "shell", "mcp", "other"]
+fact = "file.sensitive"
+where = { class = ["hook_source"] }
+decision = "deny"
+reason = "{path} is code a hook runs outside the sandbox, or the guard's own policy; an agent that rewrites it would disable its own limits. Only the operator edits it."
+
+[[rule]]
+id = "protect.too-large"
+kind = ["write", "shell", "mcp", "other"]
+fact = "file.sensitive"
+where = { class = ["too_large"] }
+decision = "deny"
+reason = "{path} holds too many entries to check for harness or git configuration files; name the smaller directories you mean."
+
+[[rule]]
+id = "protect.mass-delete"
+kind = ["shell"]
+fact = "delete.mass"
+decision = "deny"
+reason = "This removes more than {limit} files in one command (starting at {path}, via {via}). Delete in smaller named steps that can be reviewed, or ask the operator to run a bulk removal."
+
+# Data the policy compilers read (shapa/policycompile.py): which files hold secrets, which home folders hold
+# credentials, where the shapa device token is, and which files are the harnesses' and the policy's own
+# settings. One pack, one loader: the guard engine and the compilers read this file through shapa/policypacks.py.
+
+# Files that hold secrets, as globs relative to a workspace.
+[tables.secret_files]
+globs = [".env", ".env.*", "**/.env", "**/.env.*", ".dev.vars", "**/.dev.vars", ".envrc", "**/*.pem", "**/*.key",
+         "**/id_rsa", "**/id_ed25519"]
+
+# Folders and files of the home directory that hold credentials.
+[tables.credential_dirs]
+home = ["~/.ssh", "~/.aws", "~/.kube", "~/.gnupg", "~/.netrc", "~/.npmrc", "~/.config/gh"]
+
+# shapa's own login: read-denied in a sandbox, never named in a write allow. The sync client reads it outside
+# the sandbox; a sandboxed agent session asks `shapa remote status` instead.
+[tables.device_token]
+home = ["~/.shapa/remote.token*"]
+
+# The policy's and the harnesses' own settings, relative to a workspace or the home directory: an agent never
+# writes them (the operator changes policy with `shapa policy set`). The plugin files are the OpenCode guard
+# itself (`shapa policy compile opencode --out shapa-guard.js`): an agent that can rewrite it has no guard.
+[tables.harness_settings]
+files = ["shapa.toml", ".shapa.toml", ".shapa/shapa.toml", "shapa/shapa.toml", ".shapa/AGENTS.md", "shapa/AGENTS.md",
+         ".claude/settings.json", ".claude/settings.local.json", ".codex/config.toml", ".codex/hooks.json",
+         "opencode.json", ".gemini/settings.json",
+         ".opencode/plugin/shapa-guard.js", ".opencode/plugin/shapa-guard.mjs",
+         ".opencode/plugins/shapa-guard.js", ".opencode/plugins/shapa-guard.mjs"]
+
+# shapa's own files an agent never writes: the pointer to the global wiki (moving it moves the global policy) and the
+# registry of repo wikis (the policy finds a repo's root there).
+[tables.shapa_home]
+files = ["~/.shapa/config.json", "~/.shapa/wikis.json"]
+
+# The harnesses' per-user settings and the OpenCode plugin in the home folder.
+[tables.home_settings]
+files = ["~/.claude/settings.json", "~/.claude/settings.local.json", "~/.codex/config.toml", "~/.codex/hooks.json",
+         "~/.gemini/settings.json", "~/.config/opencode/opencode.json",
+         "~/.config/opencode/plugin/shapa-guard.js", "~/.config/opencode/plugin/shapa-guard.mjs",
+         "~/.config/opencode/plugins/shapa-guard.js", "~/.config/opencode/plugins/shapa-guard.mjs"]
+
+# What a checkout runs on its own: a git hook runs with the operator's rights at the next commit, and the config
+# can name a program (core.hooksPath, core.fsmonitor). Not all of .git: a commit still has to write the index.
+[tables.git_files]
+files = [".git/config"]
+dirs = [".git/hooks"]

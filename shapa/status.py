@@ -35,6 +35,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -139,8 +140,16 @@ def repo_wiki_missing_here(start=None) -> bool:
 # --- agent harnesses: is anything actually wired to shapa? ------------------
 
 def _load_json(path: Path) -> dict:
+    """A JSON object from *path*; ``{}`` when it is absent, unreadable, not an object, over 16 MB or not a regular
+    file (a FIFO left in a repo's ``.claude`` must not hang the doctor)."""
+    limit = 16 * 1024 * 1024
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return {}
+            raw = fh.read(limit + 1)
+        data = json.loads(raw.decode("utf-8")) if len(raw) <= limit else {}
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -173,6 +182,20 @@ def _hook_shapa_commands(settings: dict) -> list[str]:
                 if isinstance(cmd, str) and "shapa" in cmd:
                     out.append(cmd)
     return out
+
+
+# One shapa invocation that prunes: `shapa`, a path ending in `/shapa`, or
+# `python3 -m shapa`, then `maintain`, then `--prune`. install.sh holds the same
+# pattern in jq (PRUNE_RE): change one and tests/test_installer_hooks.py names the other.
+_PRUNE_RE = re.compile(r"""(?:^|[\s"'/])shapa["']?\s+maintain(?:\s.*)?\s--prune(?:\s|$)""")
+_DRY_RUN_RE = re.compile(r"\s--dry-run(?:\s|$)")
+
+
+def is_prune_command(cmd: str) -> bool:
+    """Whether a hook command runs `shapa maintain --prune` (a dry run does not count).
+    Prune deletes rows, so only the operator runs it; no hook may."""
+    return any(_PRUNE_RE.search(seg) and not _DRY_RUN_RE.search(seg)
+               for seg in re.split(r"&&|\|\||[;|\n]", cmd))
 
 
 def _resolves(cmd: str) -> bool:
@@ -259,6 +282,7 @@ def harness_report(start=None) -> dict:
     for p in _claude_settings_paths(start):
         claude_hook_cmds.extend(_hook_shapa_commands(_load_json(p)))
     claude_hooks_wired = bool(claude_hook_cmds)
+    prune_hooks = [c for c in claude_hook_cmds if is_prune_command(c)]
     claude_mcp_wired, claude_mcp_cmd = _claude_mcp_command()
     codex_mcp_wired, codex_mcp_cmd = _codex_mcp_command()
     opencode_mcp_wired, opencode_mcp_cmd = _opencode_mcp_command()
@@ -277,7 +301,7 @@ def harness_report(start=None) -> dict:
         "connected": claude_hooks_wired or claude_mcp_wired or codex_mcp_wired or opencode_mcp_wired,
         "claude_hooks": claude_hooks_wired, "claude_mcp": claude_mcp_wired,
         "codex_mcp": codex_mcp_wired, "opencode_mcp": opencode_mcp_wired,
-        "broken": broken,
+        "broken": broken, "prune_hooks": prune_hooks,
     }
 
 
@@ -288,7 +312,15 @@ def gather(start=None, *, load_model: bool = True) -> dict:
             "repo_wiki_missing_here": repo_wiki_missing_here(start),
             "git_hooks": git_hooks_report(start),
             "harness": harness_report(start),
+            "policy": policy_report(start),
             "prompts": prompts_report(start)}
+
+
+def policy_report(start=None) -> dict:
+    """What the harness settings on this machine get wrong against the policy (``shapa/policydoctor.py``)."""
+    from shapa import policydoctor
+
+    return policydoctor.report(start)
 
 
 def prompts_report(start=None) -> dict:
@@ -334,8 +366,12 @@ def problems(report: dict) -> list[str]:
     if not harness.get("connected"):
         out.append("no agent harness is connected - run: curl -fsSL "
                     "https://raw.githubusercontent.com/Roukh/shapa-llm/main/bootstrap.sh | sh")
+    for cmd in harness.get("prune_hooks", []):
+        out.append(f"prune hook wired ({cmd!r}): prune is operator-run only - "
+                   "re-run install.sh, which removes it")
     for kind, cmd in harness.get("broken", []):
         out.append(f"{kind} command does not resolve ({cmd!r}) - re-run the installer")
+    out.extend(f"policy: {f}" for f in (report.get("policy") or {}).get("findings", []))
     for p in (report.get("prompts") or {}).get("harnesses", []):
         for problem in p["problems"]:
             out.append(f"system prompt for {p['harness']}: {problem}")

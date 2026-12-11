@@ -162,6 +162,10 @@ class _Apply:
             if "status:active" not in rec["tags"]:
                 return True  # a pending or previous version is not served: activation is what counts
             size = stages.description_size(d["body"])
+        elif rec["kind"] == db.DOC_KIND and db.WORKFLOW_TAG in rec["tags"]:
+            if "status:active" not in rec["tags"]:
+                return True
+            size = len(rec["data"]["title"])  # a workflow counts its title
         else:
             return True
         return stages.baseline_size(self.conn, exclude=rec["id"]) + size <= db.BASELINE_BUDGET

@@ -63,7 +63,7 @@ from shapa.remotehttp import Client, RemoteError, check_url, clean_text
 #: The git origins (``host/owner/repo``) whose checkout ``uv tool install`` may build without being told.
 TRUSTED_ORIGINS = ("github.com/Roukh/shapa-llm",)
 EXTRAS = "semantic,mcp"
-STEPS = ("cli", "harness", "wikis", "worker", "sync", "doctor")
+STEPS = ("cli", "harness", "wikis", "classify", "worker", "sync", "doctor")
 STATUSES = ("done", "skipped", "failed", "planned")
 PRIOR_ENV = "SHAPA_UPDATE_PRIOR"
 CONFIRM_ENV = "SHAPA_UPDATE_CONFIRMED"
@@ -523,6 +523,43 @@ def step_wikis(ctx: Ctx) -> StepResult:
     return StepResult("wikis", "planned" if ctx.opts.dry_run else "done", details=details)
 
 
+# --- 3b. the scope tags ---------------------------------------------------------------------------------
+
+#: Lines of changes one wiki shows in the report (the rest is counted; `shapa classify --dry-run` lists them all).
+CLASSIFY_LINES = 200
+
+
+def step_classify(ctx: Ctx) -> StepResult:
+    """``shapa classify`` on every trusted wiki that has a database, after the upgrade: the action, service and folder scopes
+    a rule, memory, skill or workflow lacks, from its text; an unclear one is reported and left. A dry run reads and plans."""
+    from shapa import classify
+
+    details: list[str] = []
+    failed: list[str] = []
+    done = 0
+    for w in wikis(ctx):
+        if not w.trusted or not db.exists(w.path):
+            continue
+        try:
+            rep = classify.classify_wiki(w.path, dry_run=ctx.opts.dry_run, label=Path(w.path).parent.name or Path(w.path).name)
+        except Exception as exc:  # one wiki must not stop the rest, and never silently
+            failed.append(f"{w.path}: {type(exc).__name__}")
+            continue
+        done += 1
+        would = "would " if ctx.opts.dry_run else ""
+        details.append(f"{would}classify {w.path}: {rep.scanned} scanned, {len(rep.changes)} {'to change' if would else 'changed'}, "
+                       f"{len(rep.unclear)} unclear (left as they are; `shapa classify --json` names them), {len(rep.refused)} refused")
+        details += [f"  {would}{c.id} +{' +'.join(c.added)}  ({c.why})  {c.text}" for c in rep.changes[:CLASSIFY_LINES]]
+        details += [f"  refused {r['id']}: {r['reason']}" for r in rep.refused[:20]]
+        if len(rep.changes) > CLASSIFY_LINES:
+            details.append(f"  ... and {len(rep.changes) - CLASSIFY_LINES} more changes")
+    if failed:
+        return StepResult("classify", "failed", "; ".join(failed), details)
+    if not done:
+        return StepResult("classify", "skipped", "no trusted wiki with a database", details)
+    return StepResult("classify", "planned" if ctx.opts.dry_run else "done", details=details)
+
+
 # --- 4. the Worker ---------------------------------------------------------------------------------
 
 def jsonc_loads(text: str):
@@ -645,7 +682,7 @@ def step_worker(ctx: Ctx) -> StepResult:
         details.append("npm ci in hosted/")
     who = _wr(ctx, hosted, ["whoami", "--json"])
     if who.rc != 0:
-        return _skip("worker", "no Cloudflare credentials (`wrangler login`, or CLOUDFLARE_API_TOKEN through envrun)")
+        return _skip("worker", "no Cloudflare credentials (`wrangler login`, or CLOUDFLARE_API_TOKEN through shapa env run)")
     listed = _wr(ctx, hosted, ["secret", "list", "-c", cfg.name, "--format", "json"])
     names = parse_secret_names(listed.out) if listed.rc == 0 else None
     if names is None:
@@ -776,8 +813,8 @@ def step_doctor(ctx: Ctx) -> StepResult:
     return StepResult("doctor", "done", details=lines)
 
 
-STEP_FUNCS = {"cli": step_cli, "harness": step_harness, "wikis": step_wikis, "worker": step_worker,
-              "sync": step_sync, "doctor": step_doctor}
+STEP_FUNCS = {"cli": step_cli, "harness": step_harness, "wikis": step_wikis, "classify": step_classify,
+              "worker": step_worker, "sync": step_sync, "doctor": step_doctor}
 
 
 # --- orchestration ---------------------------------------------------------------------------------------

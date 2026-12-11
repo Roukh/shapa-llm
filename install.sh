@@ -11,19 +11,25 @@
 #   SessionStart     -> shapa bootstrap         (read: northstar, three fires and their tree, once/session)
 #   UserPromptSubmit -> shapa fetch             (read: relevant memory)
 #   Stop             -> shapa capture           (write: distil the session)
-#   Stop             -> shapa maintain --prune   (prune orphans/stale + merge dupes)
 #   SubagentStop     -> shapa capture
 #   UserPromptSubmit -> shapa correction        (write: an operator correction -> issue row)
 #   UserPromptSubmit -> shapa serial --hook     (read: a prompt that is only a serial, S17, starts that task's session)
 #   UserPromptSubmit -> shapa reload --hook     (read: the standing rules again at a task start: none loaded yet, an idle
 #                                                 gap, or a rule changed; prints nothing otherwise)
 #   SubagentStart    -> shapa reload --hook     (read: a subagent has an empty context of its own)
+#   PreToolUse       -> shapa scope --hook      (read: the records tagged for the action, service or folder this tool call
+#                                                 makes active, in full, once per session; adds context, decides nothing)
+#   UserPromptSubmit -> shapa scope --hook      (read: the action of a ledger job this session has claimed)
 #   (a SessionStart whose source is "compact" is answered by `shapa bootstrap` itself: the lean reload, logged)
 #   SessionStart     -> shapa ledger hook-start (close features whose branch merged)
 #   PostToolUse/Bash -> shapa ledger hook-posttool (after `gh pr merge`: close + sweep)
 #   SessionEnd       -> shapa commit --hook     (write: commit the wiki, default branch only)
 #   SessionStart     -> shapa commit --hook     (catch-up: a session that crashed before
 #                                                 SessionEnd fired; --no-auto-commit skips both)
+#
+# Prune is operator-run only, so no hook runs it: a Stop (or any) hook that
+# already runs `shapa maintain --prune` is removed on install and on --uninstall,
+# every other hook kept (`shapa doctor` flags one that is still wired).
 #
 # MCP server registration (--mcp, gated per --harness; skipped for any
 # harness whose binary isn't on PATH - see the mcp_* functions below for the
@@ -131,7 +137,6 @@ INV="$(resolve_shapa)"
 BOOTSTRAP_CMD="SHAPA_SERVE_AUTOSTART=1 $INV bootstrap"
 FETCH_CMD="$INV fetch"
 CAPTURE_CMD="$INV capture"
-MAINTAIN_CMD="$INV maintain --prune"
 
 CORRECTION_CMD="$INV correction"
 LEDGER_START_CMD="$INV ledger hook-start"
@@ -139,12 +144,16 @@ LEDGER_POSTTOOL_CMD="$INV ledger hook-posttool"
 COMMIT_CMD="$INV commit --hook"
 SERIAL_CMD="$INV serial --hook"
 RELOAD_CMD="$INV reload --hook"
+SCOPE_CMD="$INV scope --hook"
+SCOPE_TOOLS="Read|Edit|MultiEdit|Write|NotebookEdit|Bash|Grep|Glob|WebFetch|WebSearch|ExitPlanMode|TodoWrite"
 
-EVENTS=("SessionStart"    "UserPromptSubmit" "Stop"         "Stop"          "SubagentStop"
-        "UserPromptSubmit" "SessionStart"      "PostToolUse" "UserPromptSubmit" "UserPromptSubmit" "SubagentStart")
-CMDS=(  "$BOOTSTRAP_CMD"  "$FETCH_CMD"        "$CAPTURE_CMD" "$MAINTAIN_CMD" "$CAPTURE_CMD"
-        "$CORRECTION_CMD" "$LEDGER_START_CMD" "$LEDGER_POSTTOOL_CMD" "$SERIAL_CMD" "$RELOAD_CMD" "$RELOAD_CMD")
-MATCHERS=("" "" "" "" "" "" "" "Bash" "" "" "")
+EVENTS=("SessionStart"    "UserPromptSubmit" "Stop"         "SubagentStop"
+        "UserPromptSubmit" "SessionStart"      "PostToolUse" "UserPromptSubmit" "UserPromptSubmit" "SubagentStart"
+        "PreToolUse"      "UserPromptSubmit")
+CMDS=(  "$BOOTSTRAP_CMD"  "$FETCH_CMD"        "$CAPTURE_CMD" "$CAPTURE_CMD"
+        "$CORRECTION_CMD" "$LEDGER_START_CMD" "$LEDGER_POSTTOOL_CMD" "$SERIAL_CMD" "$RELOAD_CMD" "$RELOAD_CMD"
+        "$SCOPE_CMD" "$SCOPE_CMD")
+MATCHERS=("" "" "" "" "" "" "Bash" "" "" "" "$SCOPE_TOOLS" "")
 
 # SessionEnd commits the wiki (write: `shapa commit`, default branch only);
 # SessionStart re-runs it as a catch-up for a session that crashed before
@@ -467,6 +476,32 @@ if [ -z "$MCP" ]; then
   fi
 fi
 
+# A hook command that runs `shapa maintain --prune` (`shapa`, a path ending in
+# /shapa, or `python3 -m shapa`; a --dry-run does not count), in any simple
+# command of a compound one. shapa/status.py holds the same pattern in Python.
+PRUNE_SPLIT_RE='&&|\|\||[;|\n]'
+PRUNE_RE='(^|[\s"\x27/])shapa["\x27]?\s+maintain(\s.*)?\s--prune(\s|$)'
+PRUNE_DRY_RE='\s--dry-run(\s|$)'
+PRUNE_JQ='
+  def isprune: type == "string" and ([split($split; null)[] | select(test($re) and (test($dry) | not))] | length > 0);
+  def hooklist: if (.hooks | type) == "object" then [.hooks[] | arrays[] | (.hooks | arrays)[] | select(.command | isprune)] else [] end;'
+prune_jq() {  # $1 = jq program run after the definitions; the settings JSON is on stdin
+  jq --arg split "$PRUNE_SPLIT_RE" --arg re "$PRUNE_RE" --arg dry "$PRUNE_DRY_RE" "$PRUNE_JQ $1"
+}
+# Print the settings JSON ($1) without its prune hooks: only those hook objects go,
+# and a matcher group left with none goes with them; unrelated entries stay as they were.
+strip_prune() {
+  printf '%s' "$1" | prune_jq 'if (.hooks | type) == "object" then
+    .hooks |= with_entries(.value |= (if type == "array" then map(
+      if (.hooks | type) == "array" then
+        (.hooks | map(select((.command | isprune) | not))) as $keep
+        | if ($keep | length) == (.hooks | length) then .
+          elif ($keep | length) == 0 then empty else .hooks = $keep end
+      else . end) else . end))
+    else . end'
+}
+count_prune() { printf '%s' "$1" | prune_jq 'hooklist | length'; }
+
 write_settings() { if [ "$DRY_RUN" -eq 1 ]; then echo "$1"; else
   TMP="$(mktemp)"; echo "$1" > "$TMP" && mv "$TMP" "$SETTINGS"; fi; }
 
@@ -506,6 +541,7 @@ fi
 if [ "$UNINSTALL" -eq 1 ]; then
   if harness_in_scope claude; then
     MERGED="$(cat "$SETTINGS" 2>/dev/null || echo '{}')"
+    MERGED="$(strip_prune "$MERGED")"
     for i in "${!EVENTS[@]}"; do
       MERGED="$(printf '%s' "$MERGED" | jq --arg ev "${EVENTS[$i]}" --arg cmd "${CMDS[$i]}" '
         if .hooks[$ev] then .hooks[$ev] |= map(.hooks |= map(select(.command != $cmd)))
@@ -528,6 +564,12 @@ fi
 
 if harness_in_scope claude; then
   MERGED="$(cat "$SETTINGS")"
+  pruned="$(count_prune "$MERGED")"
+  if [ "$pruned" != "0" ]; then
+    MERGED="$(strip_prune "$MERGED")"
+    if [ "$DRY_RUN" -eq 1 ]; then echo "# would remove $pruned prune hook(s) (shapa maintain --prune) from $SETTINGS"
+    else echo "Removed $pruned prune hook(s) (shapa maintain --prune) from $SETTINGS: prune is operator-run only."; fi
+  fi
   for i in "${!EVENTS[@]}"; do
     ev="${EVENTS[$i]}"; cmd="${CMDS[$i]}"; matcher="${MATCHERS[$i]}"
     present="$(printf '%s' "$MERGED" | jq --arg ev "$ev" --arg cmd "$cmd" \
@@ -551,18 +593,19 @@ if harness_in_scope claude; then
   echo "Installed shapa hooks into $SETTINGS (memory: $MEMORY):"
   echo "  SessionStart     -> $BOOTSTRAP_CMD"
   echo "  UserPromptSubmit -> $INV fetch"
-  echo "  Stop             -> $INV capture ; $INV maintain --prune"
+  echo "  Stop             -> $INV capture"
   echo "  SubagentStop     -> $INV capture"
   echo "  UserPromptSubmit -> $INV correction ; SessionStart -> $INV ledger hook-start"
   echo "  PostToolUse/Bash -> $INV ledger hook-posttool"
   echo "  UserPromptSubmit -> $INV serial --hook (a prompt that is only a serial, S17, starts that task)"
   echo "  UserPromptSubmit, SubagentStart -> $INV reload --hook (the standing rules again; after a compaction SessionStart -> bootstrap)"
+  echo "  PreToolUse, UserPromptSubmit -> $INV scope --hook (the records tagged for the active action, service or folder, in full, once per session)"
   if [ "$NO_AUTO_COMMIT" -eq 0 ]; then
     echo "  SessionEnd       -> $INV commit --hook ; SessionStart -> $INV commit --hook (catch-up)"
   fi
   echo "Git hooks: run '$INV ledger git-hooks' in each repo with a wiki (pre-commit keeps"
   echo "  shapa.db on the default branch; post-commit closes the job a J<n>: subject names)"
-  echo "maintain --prune deletes orphan/stale notes and auto-merges duplicates."
+  echo "Prune is operator-run: no hook runs it."
   echo "Preview anytime:  SHAPA_MEMORY=$MEMORY $INV maintain --dry-run"
 else
   echo "shapa memory wiki connected (memory: $MEMORY); --harness $HARNESS skips Claude Code hooks."

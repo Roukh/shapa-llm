@@ -1,0 +1,25 @@
+{
+  "format": 1,
+  "_comment": "A synthetic example of the shape. The real pack (package names, exact versions, lockfiles) is kept outside this repository; point SHAPA_TOOL_PACK at its directory.",
+  "tools": {
+    "rea": {
+      "package": "example-analyzer",
+      "version": "1.0.0",
+      "lockfile": "rea/package-lock.json",
+      "entry": "node_modules/example-analyzer/bin/analyzer.mjs",
+      "args": ["mcp"],
+      "workspace": "~/analysis"
+    },
+    "browser": {
+      "package": "example-browser",
+      "version": "1.0.0",
+      "lockfile": "browser/package-lock.json",
+      "binaries": {
+        "linux-x64": "node_modules/example-browser/bin/example-browser-linux-x64",
+        "linux-arm64": "node_modules/example-browser/bin/example-browser-linux-arm64",
+        "darwin-x64": "node_modules/example-browser/bin/example-browser-darwin-x64",
+        "darwin-arm64": "node_modules/example-browser/bin/example-browser-darwin-arm64"
+      }
+    }
+  }
+}

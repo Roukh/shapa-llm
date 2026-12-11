@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from shapa import bootstrap, db, mcp, registry
+from shapa import bootstrap, config, db, mcp, registry
 
 
 @pytest.fixture
@@ -119,15 +119,32 @@ def test_the_operator_adopts_an_agents_rule_with_stage_set_and_the_label_goes(wi
     g.close()
     assert "Run the tests before you commit" in _p_texts(wikis)
     # and `stage clear` takes an agent's rule off the baseline altogether: it is a plain live rule, which the session
-    # start still loads, after the baseline
+    # start no longer loads (only stage 0 does: operator, 2026-12-11, M68)
     g = wikis.conn(wikis.global_wiki)
     stages.clear_stage(g, out["id"])
     assert db.stage_of([r[0] for r in g.execute("SELECT tag FROM tags WHERE id = ?", (out["id"],))]) is None
     g.close()
-    assert "Run the tests before you commit" in _p_texts(wikis)
+    assert "Run the tests before you commit" not in _p_texts(wikis)
 
 
 def test_a_rule_the_cli_writes_keeps_its_plain_source_and_no_label(wikis, g):
     rid, _ = db.add_row(g, "R", "Quote the error before you fix it", "x", tags=["stage:0"], privileged=True, source="save")
     assert g.execute("SELECT source FROM mri WHERE id = ?", (rid,)).fetchone()[0] == "save"
     assert bootstrap.agent_label("save") == ""
+
+
+def test_every_record_an_agent_saves_is_labelled_when_a_scope_loads_it_not_only_its_rules(wikis, g):
+    from shapa import scope
+
+    g.close()
+    mem = call("save", {"scope": "global", "type": "memory", "summary": "The deploy script lives in ops", "body": "x", "tags": ["action:deploy"]}, wikis)
+    rule = call("save", {"scope": "global", "type": "rule", "summary": "Run the smoke test after every deploy", "body": "x", "tags": ["action:deploy"]}, wikis)
+    assert "error" not in mem and "error" not in rule, (mem, rule)
+    g = wikis.conn(wikis.global_wiki)
+    own, _ = db.add_row(g, "M", "The staging host is the small one", "x", tags=["action:deploy"], privileged=True, source="save")
+    assert g.execute("SELECT source FROM mri WHERE id = ?", (mem["id"],)).fetchone()[0] == "agent:mcp"
+    g.close()
+    text = scope.load(config.wiki_roots(str(wikis.repo)), scope.Scopes(["deploy"]))["text"]
+    assert f"[{mem['id']} memory global action:deploy] [agent:mcp] The deploy script lives in ops" in text
+    assert f"[{rule['id']} rule global action:deploy] [agent:mcp] Run the smoke test" in text
+    assert f"[{own} memory global action:deploy] The staging host" in text

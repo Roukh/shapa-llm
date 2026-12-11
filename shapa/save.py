@@ -159,8 +159,8 @@ def save_row(root, scope: str, note_type: str, summary: str, body: str, tags, al
                                          agent_stage0=agent)
                 rid, created, superseded = wrote["id"], wrote["created"], wrote["superseded"]
             else:
-                rid, created = db.add_row(conn, kind, summary, body, tags=all_tags,
-                                          alias=alias or None, source="save", privileged=privileged)
+                rid, created = db.add_row(conn, kind, summary, body, tags=all_tags, alias=alias or None,
+                                          source=db.AGENT_SOURCE if agent and kind == "M" else "save", privileged=privileged)
     except db.DocExists as exc:
         return {"error": str(exc), "existing": exc.existing}
     except db.LedgerError as exc:

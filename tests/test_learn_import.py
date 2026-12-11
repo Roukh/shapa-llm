@@ -210,14 +210,14 @@ def test_identical_text_in_the_file_is_written_once(wikis, tmp_path):
     assert res["written"]["principle"] == 1 and res["skipped"] == 1
 
 
-def test_a_mistake_is_an_issue_that_still_carries_a_lesson_and_shows_in_the_mempm_x_with_its_date(wikis, tmp_path):
+def test_a_mistake_is_an_issue_that_still_carries_a_lesson_and_stays_out_of_the_session_start(wikis, tmp_path):
     path = dump(tmp_path, "global", principles=[entry("Never kill an arm without a fresh audit.", cls="mistake",
                                                        date="2026-11-12")])
     run(wikis, path)
     [i] = rows_of(wikis.global_wiki, "I")
     assert not set(i.tags) & set(bootstrap.NOT_A_LESSON) and "correction" not in i.tags
-    x = mempm(bootstrap.build_context(start=wikis.repo))["X"]
-    assert [e[1:] for e in x] == [["2026-11-12", "Never kill an arm without a fresh audit."]]
+    # an issue takes no stage, so the stage-0-only session start (operator, 2026-12-11, M68) leaves it to the on-demand loads
+    assert mempm(bootstrap.build_context(start=wikis.repo))["X"] == []
 
 
 def test_memories_are_dated_rows(wikis, tmp_path):

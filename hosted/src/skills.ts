@@ -99,6 +99,38 @@ export function summaries(repo: Repo, wiki: string): SkillSummary[] {
   });
 }
 
+/** Characters of skill summaries one MCP listing page carries (`LIST_PAGE_CHARS` in skills.py). A library of hundreds of skills
+ *  is over 100,000 characters, which an agent client refuses whole: a page stays under that and the answer names the next. */
+export const LIST_PAGE_CHARS = 30_000;
+
+export interface SkillPage { skills: SkillSummary[]; total: number; page: number; pages: number; next?: string }
+
+/** `items` in pages of at most `chars` serialized characters, whole entries only (one larger than a page stands alone); an
+ *  empty list is one empty page. The twin of `paginate` in skills.py. */
+export function paginate<T>(items: readonly T[], chars: number = LIST_PAGE_CHARS): T[][] {
+  const pages: T[][] = [[]];
+  let used = 0;
+  for (const it of items) {
+    const size = JSON.stringify(it).length + 2;
+    if (pages[pages.length - 1]!.length && used + size > chars) {
+      pages.push([]);
+      used = 0;
+    }
+    pages[pages.length - 1]!.push(it);
+    used += size;
+  }
+  return pages;
+}
+
+/** One page of a listing, 1-based; `next` names the call while more follows. A page outside 1..pages is a 400 naming the count. */
+export function listPage(items: readonly SkillSummary[], page: number = 1): SkillPage {
+  const pages = paginate(items);
+  if (!Number.isInteger(page) || page < 1 || page > pages.length) fail("invalid", `page must be a whole number from 1 to ${pages.length} (${items.length} skills in all)`);
+  const out: SkillPage = { skills: pages[page - 1]!, total: items.length, page, pages: pages.length };
+  if (page < pages.length) out.next = `${pages.slice(page).reduce((n, p) => n + p.length, 0)} more skills: call skills with page ${page + 1} (of ${pages.length})`;
+  return out;
+}
+
 export function listSkills(repo: Repo, d: Device, wiki: string): SkillSummary[] {
   needScope(d, "read");
   needWiki(d, wiki);
@@ -164,11 +196,12 @@ export function matchTask(repo: Repo, d: Device, text: string, wiki?: string): S
  *  not about an active version or the device may, else the put to store instead or the refusal. */
 export function activationGate(d: Device, n: Normalized, target: Stored | null): { put?: Normalized; error?: string } | null {
   if (n.kind !== "D" || n.deleted) return null;
-  const stored = target !== null && !target.deleted && target.tags.includes(SKILL_TAG) && target.tags.includes("status:active");
-  const carries = n.tags.includes(SKILL_TAG) && n.tags.includes("status:active");
+  const version = (tags: readonly string[]) => tags.includes(SKILL_TAG) || tags.includes("workflow");
+  const stored = target !== null && !target.deleted && version(target.tags) && target.tags.includes("status:active");
+  const carries = version(n.tags) && n.tags.includes("status:active");
   if (!stored && !carries) return null;
   if (d.source === "token" && d.scopes.includes("delete")) return null;
-  if (stored) return { error: "an active skill version changes only from a device token with the delete scope (the operator's machine); this device may add pending versions" };
+  if (stored) return { error: "an active skill or workflow version changes only from a device token with the delete scope (the operator's machine); this device may add pending versions" };
   return { put: { ...n, tags: normTags([...n.tags.filter((t) => !t.startsWith("status:")), "status:pending"]) } };
 }
 

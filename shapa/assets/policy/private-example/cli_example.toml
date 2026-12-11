@@ -1,0 +1,76 @@
+# A SYNTHETIC example of a private policy pack. Nothing here is loaded from the install: the shipped packs are the
+# `*.toml` files one directory up. The operator's own packs go in `policy/` inside the global wiki (or the directory
+# $SHAPA_GUARD_PACKS names), one file per concern, mode 0600, and the file name is the pack name (example.toml).
+# A private pack runs only when `guard.packs` in the operator's shapa.toml names it. It can only add rules and
+# tables, never allow what a shipped rule denies, and the guard refuses any agent write to it.
+#
+# A tool is one `[tables.cli_NAME]` table (the table name is how it is told apart; use letters and underscores).
+# The one rule that denies what a table finds, `cli.refused`, ships in cli.toml, so a private pack needs no rules.
+# Every key is described in shapa/guard/cli.py. The tools below are invented: replace them with your own.
+
+[pack]
+name = "example"
+version = 1
+
+# An allowlist tool: any verb not listed is refused, secret-printing verbs are named, one verb is allowed only in one
+# form, and `up` uploads a directory (refused when it holds a secret file).
+[tables.cli_acme_deploy]
+names = ["acme-deploy"]
+value_options = ["-s", "--service", "-e", "--environment", "-p", "--project"]
+allow = ["status", "logs", "link", "whoami", "up", "service", "variable", "variables"]
+unlisted_why = "`acme-deploy {verb}` is not on the checked list of verbs (it may print, inject or ship secrets)"
+operator_verbs = { run = "runs a command with the service's secrets in its environment", shell = "opens a shell with the service's secrets" }
+deny_options = { "--env-file" = "uploads a secret file's values" }
+deny = [
+  { words = ["variable"], next_not_in = ["delete"], why = "prints or sets service variables (secret values in the transcript or argv)" },
+  { words = ["variables"], why = "prints service variables" },
+  { words = ["service"], next_in = ["files", "file"], why = "moves files to or from the service filesystem, where its secrets live" },
+]
+upload_walk = [{ words = ["up"], why = "it would upload a directory that holds a secret file" }]
+
+# A browser that runs outside the sandbox: only the listed variables, no file: URLs, no other browser binary or
+# profile, every path inside the write scope and off secret files, nested `batch` commands checked, and never next to
+# something that redefines what the command runs.
+[tables.cli_acme_browser]
+names = ["acme-browser"]
+strict = true
+exact_command = true
+lock_command = true
+bool_values = true
+value_options = ["--session", "--profile", "--executable-path", "--args", "--proxy", "--download-path", "--init-script", "--state"]
+env_allow = ["ACME_BROWSER_SESSION", "ACME_BROWSER_HEADED"]
+deny_args = [{ regex = "(^|[^a-z0-9+.-])file:", why = "it cannot open file: URLs (it runs outside the sandbox); serve the file over http instead" }]
+deny_options = { "--executable-path" = "runs another binary as the browser", "--args" = "passes raw Chrome flags", "--proxy" = "routes the session's traffic through another server" }
+path_only_options = ["--profile"]
+operator_verbs = { connect = "attaches to another browser", auth = "stores and replays credentials", upgrade = "replaces the pinned CLI" }
+allow = ["open", "click", "fill", "snapshot", "screenshot", "upload", "state", "batch", "close", "set", "eval"]
+unlisted_why = "`acme-browser {verb}` is not on the checked list of verbs"
+nested = ["batch"]
+read_scope = true
+read_options = ["--state", "--init-script"]
+write_options = ["--download-path"]
+paths = [
+  { words = ["upload"], read_after = 1 },
+  { words = ["screenshot"], write_after = 0 },
+  { words = ["state", "save"], write_after = 0 },
+  { words = ["state", "load"], read_after = 0 },
+]
+deny = [{ words = ["set", "credentials"], why = "puts a password in argv" }]
+
+# A coding agent CLI that an agent shell may only ask its version, help and models: matched by name pattern, and by
+# the real file a symlink or a PATH name resolves to.
+[tables.cli_acme_code]
+names_regex = ["acme-code[\\w.-]*(?:@.*)?"]
+resolve = true
+real_path_contains = ["/.acme-code/bin/"]
+strict = true
+forms = [["--version"], ["-v"], ["models"]]
+only_why = "the acme-code command line is an operator action; an agent may run only `--version`, `models` and `--help`"
+
+# A script that routes a task to a tool: some tasks are the operator's only. Matched by the script's name however
+# it is started (directly, through python, through a symlink, as a module).
+[tables.cli_release]
+names = ["release.py", "release"]
+resolve = true
+deny_words = ["prod", "hotfix"]
+why = "run it from your own terminal"

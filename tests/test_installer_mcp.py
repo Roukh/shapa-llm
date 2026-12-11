@@ -230,6 +230,22 @@ class TestReloadHook(InstallShTestCase):
             self.assertFalse([c for c in self.commands(event) if c.endswith("reload --hook")], event)
 
 
+class TestScopeHook(InstallShTestCase):
+    def entries(self, event):
+        return [e for e in (self.settings_hooks() or {}).get(event, []) if any(h["command"].endswith("scope --hook") for h in e["hooks"])]
+
+    def test_the_scope_hook_is_wired_on_tool_calls_and_prompts_once_and_removed_on_uninstall(self):
+        self.add_stub_harness("claude")
+        for _ in range(2):                                    # idempotent
+            self.assertEqual(self.run_install(["--no-embeddings"]).returncode, 0)
+        pre, prompt = self.entries("PreToolUse"), self.entries("UserPromptSubmit")
+        self.assertEqual((len(pre), len(prompt)), (1, 1))
+        self.assertIn("Edit", pre[0]["matcher"])             # the tools that name a path or an action, not every call
+        self.assertNotIn("mcp__", pre[0]["matcher"])
+        self.assertEqual(self.run_install(["--uninstall", "--no-embeddings"]).returncode, 0)
+        self.assertFalse(self.entries("PreToolUse") or self.entries("UserPromptSubmit"))
+
+
 class TestMcpRegistrationAndIdempotency(InstallShTestCase):
     def test_mcp_registers_all_three_harnesses_and_is_idempotent(self):
         self.add_stub_harness("claude", "codex", "opencode")

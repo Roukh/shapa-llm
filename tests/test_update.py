@@ -146,7 +146,7 @@ def fake_transport(monkeypatch):
 
 # --- the plan --------------------------------------------------------------------------------
 
-def test_dry_run_prints_the_six_steps_in_order_and_runs_nothing(checkout, capsys, isolated):
+def test_dry_run_prints_the_seven_steps_in_order_and_runs_nothing(checkout, capsys, isolated):
     runner = good_runner()
     ctx = make_ctx(checkout, runner, environ={"CLOUDFLARE_API_TOKEN": "t" * 40})
     assert run_main(ctx, "--dry-run", "--json") == 0
@@ -423,7 +423,7 @@ def test_run_inside_a_cloned_repo_builds_nothing_deploys_nothing_and_touches_no_
     assert run_main(make_ctx(evil, runner), "--yes", "--json") == 0
     out = report(capsys)
     assert not any(a[:1] == ["bash"] or a[:1] == ["npx"] or a[1:3] == ["tool", "install"] for a in runner.argvs())
-    assert out["steps"][3]["status"] == "skipped"
+    assert out["steps"][4]["status"] == "skipped"
     assert all(str(evil) not in p for p, _ in recorded_upgrades)
     assert str(evil.resolve() / ".shapa") not in registry.load()
 
@@ -685,7 +685,7 @@ def write_state(root, key, url=TRANSPORT_URL):
 
 def test_sync_skips_when_not_logged_in(checkout, capsys):
     assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 0
-    assert "not logged in" in report(capsys)["steps"][4]["reason"]
+    assert "not logged in" in report(capsys)["steps"][5]["reason"]
 
 
 def test_sync_reaches_only_trusted_wikis_that_already_sync(tmp_path, checkout, capsys, monkeypatch, recorded_upgrades):
@@ -704,7 +704,7 @@ def test_sync_reaches_only_trusted_wikis_that_already_sync(tmp_path, checkout, c
 
     monkeypatch.setattr(remotesync, "run_sync", run_sync)
     assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 0
-    step = report(capsys)["steps"][4]
+    step = report(capsys)["steps"][5]
     assert sent == [synced] and step["status"] == "done"
     assert unsynced not in sent and cloned not in sent
     assert any("another key or server" in d for d in step["details"])
@@ -737,8 +737,8 @@ def test_sync_waits_for_the_deploy_and_is_skipped_when_it_failed(tmp_path, check
     runner.when("deploy", then=update.Proc(1, "", "deploy broke"))
     assert run_main(make_ctx(checkout, runner), "--yes", "--json") == 1
     out = report(capsys)
-    assert out["steps"][3]["status"] == "failed"
-    assert out["steps"][4]["status"] == "skipped" and "older Worker" in out["steps"][4]["reason"] and sent == []
+    assert out["steps"][4]["status"] == "failed"
+    assert out["steps"][5]["status"] == "skipped" and "older Worker" in out["steps"][5]["reason"] and sent == []
 
 
 def test_a_sync_error_is_a_failure(tmp_path, checkout, capsys, monkeypatch, recorded_upgrades):
@@ -748,7 +748,7 @@ def test_a_sync_error_is_a_failure(tmp_path, checkout, capsys, monkeypatch, reco
     monkeypatch.setattr(remotesync, "run_sync", lambda c, r, roots, **k: [
         remotesync.sync.SyncResult(key="mine", status="error", message="server answered 401")])
     assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 1
-    assert report(capsys)["steps"][4]["status"] == "failed"
+    assert report(capsys)["steps"][5]["status"] == "failed"
 
 
 def test_doctor_runs_last_and_its_exit_one_fails_the_run(checkout, capsys):
@@ -930,3 +930,76 @@ def test_the_reexec_hands_the_child_one_token_in_the_environment_that_skips_the_
     assert run_main(make_ctx(checkout, good_runner(), environ={update.CONFIRM_ENV: token}),
                     "--after-install", "--local", "--json") == 2  # the token was spent
 
+
+
+# --- the classify step -------------------------------------------------------------------------------------
+
+def _real_wiki(tmp_path, name, via="init"):
+    from shapa import db as shapadb
+
+    p = wiki(tmp_path, name, via)
+    c = shapadb.connect(p, create=True)
+    rid, _ = shapadb.add_row(c, "R", "Deploy to staging before production and keep a rollback ready", "")
+    vague, _ = shapadb.add_row(c, "R", "Always be honest and concise", "")
+    c.close()
+    return p, rid, vague
+
+
+def _tags(p, rid):
+    from shapa import db as shapadb
+
+    c = shapadb.connect(p)
+    try:
+        return set(shapadb._tags_of(c, rid))
+    finally:
+        c.close()
+
+
+def test_classify_runs_after_the_upgrade_before_the_worker_and_tags_what_the_text_shows(tmp_path, checkout, capsys, recorded_upgrades):
+    mine, rid, vague = _real_wiki(tmp_path, "mine")
+    assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 0
+    steps = report(capsys)["steps"]
+    assert [s["name"] for s in steps] == list(update.STEPS) and update.STEPS.index("classify") == update.STEPS.index("wikis") + 1
+    step = steps[3]
+    assert step["name"] == "classify" and step["status"] == "done"
+    assert f"classify {mine}: 2 scanned, 1 changed, 1 unclear" in step["details"][0]
+    assert any(f"{rid} +action:deploy" in d for d in step["details"])      # one line per change
+    assert _tags(mine, rid) == {"action:deploy"} and _tags(mine, vague) == set()   # the unclear record is left, not guessed
+    assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 0   # a second run changes nothing
+    again = report(capsys)["steps"][3]
+    assert "0 changed" in again["details"][0] and len(again["details"]) == 1
+
+
+def test_classify_is_planned_in_a_dry_run_and_writes_nothing(tmp_path, checkout, capsys, recorded_upgrades):
+    mine, rid, _ = _real_wiki(tmp_path, "mine")
+    assert run_main(make_ctx(checkout), "--dry-run", "--local", "--json") == 0
+    step = report(capsys)["steps"][3]
+    assert step["status"] == "planned" and "would classify" in step["details"][0] and any("would " in d and rid in d for d in step["details"][1:])
+    assert _tags(mine, rid) == set()
+
+
+def test_classify_skips_wikis_it_does_not_trust_and_a_run_with_none(tmp_path, checkout, capsys, recorded_upgrades):
+    cloned, rid, _ = _real_wiki(tmp_path, "cloned", via="bootstrap")        # a repo someone else shipped: never touched (J107)
+    assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 0
+    step = report(capsys)["steps"][3]
+    assert step["status"] == "skipped" and "no trusted wiki" in step["reason"]
+    assert _tags(cloned, rid) == set()
+
+
+def test_one_unreadable_wiki_fails_the_step_and_the_others_still_run(tmp_path, checkout, capsys, recorded_upgrades, monkeypatch):
+    from shapa import classify
+
+    good, rid, _ = _real_wiki(tmp_path, "good")
+    bad, _, _ = _real_wiki(tmp_path, "bad")
+    real = classify.classify_wiki
+
+    def flaky(path, **kw):
+        if str(path) == str(bad):
+            raise RuntimeError("boom")
+        return real(path, **kw)
+
+    monkeypatch.setattr(classify, "classify_wiki", flaky)
+    assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 1
+    step = report(capsys)["steps"][3]
+    assert step["status"] == "failed" and str(bad) in step["reason"] and "RuntimeError" in step["reason"]
+    assert _tags(good, rid) == {"action:deploy"}

@@ -172,6 +172,11 @@ commands:
   hierarchy level|type|group|link|unlink|store|show|check
                  how repos nest: level names, repo types and the tree are data in
                  <global wiki>/shapa.toml (limits enforced on write and by check)
+  policy show|check|set
+                 the policy in shapa.toml (guard, sandbox, hooks, mcp, devices;
+                 global, repo and service folder layers, tighten only): show
+                 the effective values and where each came from, check it, and
+                 (the operator, at a terminal) set a key
   repo type|stage|access [VALUE]
                  this repo's type, read_stage (the lowest device stage that may
                  read it on the hosted store) and global_access (the highest
@@ -180,6 +185,16 @@ commands:
                  set ID N (0 = baseline, served in full, capped at 6,000
                  characters; only this CLI sets it), clear, list, pending
                  (records agents proposed for stage 0)
+  workflow ...   checklists agents follow, as versioned records, global or per repo:
+                 list, show NAME, add NAME --scope S --body TEXT, edit NAME
+                 (a new version, the old one kept), activate NAME
+  classify [--dry-run] [--json] [--scope global|repo|all]
+                 give every rule, memory, skill and workflow the action,
+                 service and folder scopes its text shows; an unclear one is
+                 reported and left (`shapa update` runs it on every wiki)
+  scope add|drop|list|load
+                 where a rule, memory, skill or workflow applies: add ID
+                 action|service|folder VALUE, drop, list
   tags [--wiki KEY] [--json]
                  every tag with its record counts; tags relate rules,
                  memories, skills, tasks and projects. `fetch --tag T`
@@ -216,6 +231,28 @@ commands:
                  the standing rules come back at a task start and after a
                  context compaction (hooks of Claude Code and Cursor, MCP
                  tool `reload`); `log` lists each reload with its rule revs
+  hook pretool|posttool --harness claude|codex|gemini|opencode
+                 the guard: reads one pre-tool payload on stdin and answers
+                 allow, deny or ask in that harness's format; fails closed;
+                 posttool keeps the tab state and redacts an MCP result
+  lifecycle prune|reap|sweep|worktree-create
+                 hook-driven housekeeping (worktree-create is the
+                 WorktreeCreate hook: <repo>/.worktrees/<name>): prune moves session scratch and
+                 orphan dirs to a trash, reap stops this user's orphaned
+                 agent-started processes, sweep clears transcripts, caches
+                 and rebuildable output daily (first run only reports); none
+                 goes outside its root or touches a wiki (all take --dry-run)
+  env run|keys|ignore|scrub
+                 run a program with the repo's secret files in its environment,
+                 its output redacted (`env run [--env-file PATH] -- CMD...`);
+                 list the variable names only (`env keys`); keep secret files
+                 out of git (`env ignore`); operator-only transcript redaction
+                 (`env scrub`). `envrun` and `envkeys` are kept as aliases
+  tool install|status|rea|browser
+                 pinned third-party tools, their pins in a tool pack outside
+                 this repo: `rea` (binary analysis in a bubblewrap sandbox
+                 with a public-only proxy) and `browser` (a launcher with a
+                 pinned config, safe environment and a verb policy)
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)
@@ -507,6 +544,14 @@ def main(argv: list[str] | None = None) -> None:
     if cmd == "doctor":
         importlib.import_module("shapa.status").doctor_main(rest)
         return
+    if cmd == "hook":  # a guard hook: any failure to run it is a deny (exit 2), never an open exit 1
+        try:
+            from shapa.guard import hook
+        except BaseException as error:
+            print(f"shapa guard: unavailable ({type(error).__name__}); refusing the call", file=sys.stderr)
+            sys.exit(2)
+        hook.main(rest)
+        return
     if cmd == "bootstrap":  # the hook envelope is capped under Claude Code's 10,000-character limit
         from shapa import hookcap
 
@@ -535,6 +580,16 @@ def main(argv: list[str] | None = None) -> None:
 
         skills.main(rest)
         return
+    if cmd == "classify":
+        from shapa import classify
+
+        classify.main(rest)
+        return
+    if cmd == "workflow":
+        from shapa import workflow
+
+        workflow.main(rest)
+        return
     if cmd == "node":
         from shapa import node
 
@@ -545,10 +600,20 @@ def main(argv: list[str] | None = None) -> None:
 
         serial.main(rest)
         return
+    if cmd == "lifecycle":
+        from shapa import lifecycle
+
+        lifecycle.main(rest)
+        return
     if cmd == "reload":
         from shapa import reload
 
         reload.main(rest)
+        return
+    if cmd == "policy":
+        from shapa import policycmd
+
+        policycmd.main(rest)
         return
     if cmd in ("hierarchy", "repo"):
         from shapa import hierarchy
@@ -559,10 +624,10 @@ def main(argv: list[str] | None = None) -> None:
         mod = importlib.import_module(f"shapa.{cmd}")
         mod.main(rest)
         return
-    if cmd in ("stage", "tags", "related", "project", "tasks"):
-        from shapa import projectfile, relate, stages, tasks
+    if cmd in ("stage", "scope", "tags", "related", "project", "tasks"):
+        from shapa import projectfile, relate, scope, stages, tasks
 
-        {"stage": stages.main, "tags": relate.main_tags, "related": relate.main_related,
+        {"stage": stages.main, "scope": scope.main, "tags": relate.main_tags, "related": relate.main_related,
          "project": projectfile.main, "tasks": tasks.main}[cmd](rest)
         return
     if cmd in ("map", "partition"):
@@ -570,6 +635,14 @@ def main(argv: list[str] | None = None) -> None:
 
         (partition.main_map if cmd == "map" else partition.main_partition)(rest)
         return
+    if cmd == "env":
+        from shapa import envtool
+
+        sys.exit(envtool.main(rest))
+    if cmd == "tool":
+        from shapa import tool
+
+        sys.exit(tool.main(rest))
     if cmd == "remote":
         from shapa import remote
 

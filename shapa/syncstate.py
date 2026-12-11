@@ -82,21 +82,45 @@ def save_credentials(creds: Credentials, rdir: Path | None = None) -> None:
         {"url": creds.url, "device": creds.device, "device_id": creds.device_id}, indent=2) + "\n")
 
 
-def load_credentials(rdir: Path | None = None) -> Credentials | None:
-    """The stored login, or ``None`` when absent, unreadable or incomplete
-    (including a missing token file)."""
+@dataclass(frozen=True)
+class Login:
+    """What can be told about the stored login. ``state`` is ``ok`` (the token reads), ``unreadable`` (a login is
+    stored and its token file is there, but empty or denied: an agent sandbox hides it by design) or ``out`` (no
+    login, an unusable config, or no token file). ``creds`` only when ``ok``; the rest comes from remote.json."""
+
+    state: str
+    creds: Credentials | None = None
+    url: str | None = None
+    device: str | None = None
+    device_id: str | None = None
+
+
+def login_state(rdir: Path | None = None) -> Login:
     rdir = rdir or remote_dir()
     try:
         cfg = json.loads((rdir / CONFIG_NAME).read_text(encoding="utf-8"))
-        token = (rdir / TOKEN_NAME).read_text(encoding="utf-8").strip()
     except (OSError, ValueError):
-        return None
-    if not isinstance(cfg, dict) or not token:
-        return None
+        return Login("out")
+    if not isinstance(cfg, dict):
+        return Login("out")
     url, device, device_id = cfg.get("url"), cfg.get("device"), cfg.get("device_id")
     if not all(isinstance(v, str) and v for v in (url, device, device_id)):
-        return None
-    return Credentials(url, device, device_id, token)
+        return Login("out")
+    if not os.path.lexists(rdir / TOKEN_NAME):
+        return Login("out")
+    try:
+        token = (rdir / TOKEN_NAME).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        token = ""
+    if not token:
+        return Login("unreadable", None, url, device, device_id)
+    return Login("ok", Credentials(url, device, device_id, token), url, device, device_id)
+
+
+def load_credentials(rdir: Path | None = None) -> Credentials | None:
+    """The stored login, or ``None`` when absent, unreadable or incomplete
+    (including a missing token file)."""
+    return login_state(rdir).creds
 
 
 HOOK_NAME = "last-hook.json"

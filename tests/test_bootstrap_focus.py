@@ -83,7 +83,7 @@ def test_everything_else_stays_out_by_default(busy):
     text = ctx(busy)
     assert "Feature number 5 with" not in text  # not a fire
     assert "Memory number" not in text
-    assert "Global rule 0:" in text and "Rule 0: always" in text  # every live rule is loaded (operator, 2026-12-11)
+    assert "Global rule 0:" not in text and "Rule 0: always" not in text  # only stage-0 rules load (operator, 2026-12-11, M68)
     assert "Project principles" not in text
     assert "Job 4 of" not in text  # a job of another feature
     assert "--full" in text  # and the way to ask for it

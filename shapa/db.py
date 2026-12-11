@@ -77,7 +77,22 @@ SKILL_TAG = "skill"
 #: A repo node in the global wiki (``node.py``). Not plain ``node``: a wiki's own Node.js topic must not collide.
 NODE_TAG = "shapa-node"
 NODE_ALIAS_PREFIX = "node:"
-RESERVED_DOC_TAGS = (FOCUS_TAG, SKILL_TAG, NODE_TAG)
+#: A workflow (``workflow.py``): a document tagged ``workflow`` and ``workflow:NAME`` holding a checklist; reserved like a skill.
+WORKFLOW_TAG = "workflow"
+WORKFLOW_PREFIX = "workflow:"
+RESERVED_DOC_TAGS = (FOCUS_TAG, SKILL_TAG, NODE_TAG, WORKFLOW_TAG)
+#: Scopes (F45): where a rule, memory, skill version or workflow applies, as tags a record may carry several of:
+#: ``action:NAME`` (what an agent is doing, NAME one of :data:`ACTIONS`: the fixed list a hook infers from a tool call
+#: or a claimed job, ``shapa/scope.py``), ``service:NAME`` (a service folder of a repo) and ``folder:PATH``
+#: (repo-relative); ``project:KEY`` is the existing project scope. ``tests/test_parity.py`` holds the Worker's twin equal.
+ACTION_PREFIX = "action:"
+ACTIONS = ("build", "review", "test", "deploy", "commit", "research", "write", "plan")
+SERVICE_PREFIX = "service:"
+FOLDER_PREFIX = "folder:"
+MAX_SCOPE_TAGS = 8  # tags of one scope family on one record: what a scope loads stays bounded
+_SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_FOLDER_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_WORKFLOW_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 PROJECT_PREFIX = "project:"
 REPO_PREFIX = "repo:"
 #: ``serial:S<n>`` on a global ``agent_task``: the short code a builder types to start a session on it
@@ -94,9 +109,9 @@ PROPOSED_PREFIX = "stage-proposed:"
 STAGE_PROPOSED = PROPOSED_PREFIX + "0"
 STAGE_MAX = 9
 MAX_TAGS = 100  # tags on one record, as the wire format (syncrec) allows
-#: The ``source`` of a rule an agent writes (the local MCP ``save``): ``agent:mcp``. The Worker sets ``agent:<device name>`` on
-#: the same field from the authenticated device (``records.ts`` ``AGENT_SOURCE_PREFIX``; tests/test_parity.py). A caller never
-#: sets it, and the session start labels a rule that carries it as agent-written.
+#: The ``source`` of a rule or memory an agent writes (the local MCP ``save``): ``agent:mcp``. The Worker sets ``agent:<device name>``
+#: on the same field from the authenticated device (``records.ts`` ``AGENT_SOURCE_PREFIX``; tests/test_parity.py). A caller never
+#: sets it, and the session start and a scoped load label a record that carries it as agent-written.
 AGENT_SOURCE_PREFIX = "agent:"
 AGENT_SOURCE = AGENT_SOURCE_PREFIX + "mcp"
 BASELINE_BUDGET = 6000  # characters of the global wiki's stage-0 set; the Worker holds the same constant
@@ -109,6 +124,15 @@ IDEA_TAG = "idea"
 DECISION_TAG = "decision"
 #: Memories carrying one of these are kept by the sweep (they are written to be kept).
 KEPT_MEMORY_TAGS = (IDEA_TAG, DECISION_TAG)
+#: Rows the guard engine and the policy compiler read (tag ``guard`` or ``policy``, or ``guard:...`` /
+#: ``policy:...``). The sweep never expires one, never takes one as a stale memory or a learned correction,
+#: and never merges one into a near-duplicate: a near-identical rule with the opposite decision is not a copy.
+GUARD_TAGS = ("guard", "policy")
+GUARD_TAG_PREFIXES = ("guard:", "policy:")
+
+
+def is_guard_row(tags) -> bool:
+    return any(t in GUARD_TAGS or t.startswith(GUARD_TAG_PREFIXES) for t in tags)
 #: The learning loop's own tags (``shapa learn`` writes them; see ``learn.py``): the correction marker
 #: (an issue row the prompt hook filed), the principle marker, its counters, the repeat and learned
 #: states. They are system tags like the rest (never a topic,
@@ -119,9 +143,9 @@ LEARNING_TAGS = ("correction", "principle", "churn", "violation", "repeat", "rep
                  "meta-learning", "dismissed", "soft", "fire", "promote")
 LEARNING_TAG_PREFIXES = ("violations:", "revisions:", "repeats:", "serves:", "repeat-of:", "last-seen:",
                          "evidence:", "learned-at:", "generalized-into:")
-SYSTEM_TAGS = (SKILL_TAG, FOCUS_TAG, NODE_TAG, *OWNER_TAGS, IDEA_TAG, DECISION_TAG, *LEARNING_TAGS)
+SYSTEM_TAGS = (SKILL_TAG, FOCUS_TAG, NODE_TAG, WORKFLOW_TAG, *OWNER_TAGS, IDEA_TAG, DECISION_TAG, *LEARNING_TAGS)
 SYSTEM_TAG_PREFIXES = (STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", "rank:", PROJECT_PREFIX,
-                       REPO_PREFIX, SERIAL_PREFIX, *LEARNING_TAG_PREFIXES)
+                       REPO_PREFIX, SERIAL_PREFIX, WORKFLOW_PREFIX, ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, *LEARNING_TAG_PREFIXES)
 #: Kept under its old names for the callers that import them.
 RESERVED_ROW_TAGS = LEARNING_TAGS
 RESERVED_ROW_TAG_PREFIXES = LEARNING_TAG_PREFIXES
@@ -548,8 +572,17 @@ def write(conn: sqlite3.Connection):
 def _next_id(conn: sqlite3.Connection, kind: str) -> str:
     row = conn.execute("SELECT next FROM counters WHERE kind = ?", (kind,)).fetchone()
     n = int(row[0]) if row else 1
+    # A counter behind the file (a restored or merged database) must not hand out an id a record or a
+    # tombstone already holds: a clash is an IntegrityError at best, a deleted record's id come back at worst.
+    while _id_taken(conn, f"{kind}{n}"):
+        n += 1
     conn.execute("INSERT OR REPLACE INTO counters(kind, next) VALUES (?, ?)", (kind, n + 1))
     return f"{kind}{n}"
+
+
+def _id_taken(conn: sqlite3.Connection, record_id: str) -> bool:
+    return any(conn.execute(f"SELECT 1 FROM {table} WHERE id = ?", (record_id,)).fetchone()
+               for table in ("mri", "items", "docs", "tombstones") if _has_table(conn, table))
 
 
 def kind_of(item_id: str) -> str | None:
@@ -862,9 +895,10 @@ def check_tag_spelling(tags) -> None:
 def _imitates(tag: str, plain: str, spelled: str) -> bool:
     if not spelled.endswith(":"):
         return plain == spelled
-    if spelled in LEARNING_TAG_PREFIXES or spelled == SERIAL_PREFIX:
+    if spelled in LEARNING_TAG_PREFIXES or spelled in (SERIAL_PREFIX, FOLDER_PREFIX):
         # the learning loop's families carry mixed-case values (``last-seen:2026-11-13T10:00:00Z``,
-        # ``repeat-of:R12``), a serial its capital S: only the family name is checked
+        # ``repeat-of:R12``), a serial its capital S, a folder its path's case: only the family name is checked
+        # here (``check_scope_tags`` holds the values to their own shape)
         return plain.startswith(spelled) and not tag.startswith(spelled)
     return plain.startswith(spelled)
 
@@ -917,8 +951,80 @@ def stage_of(tags) -> int | None:
 
 
 def takes_stage(letter: str, tags=()) -> bool:
-    """Stages apply to rules, memories and skill versions."""
-    return letter in ("M", "R") or (letter == DOC_KIND and SKILL_TAG in tags)
+    """Stages apply to rules, memories, skill versions and workflows."""
+    return letter in ("M", "R") or (letter == DOC_KIND and (SKILL_TAG in tags or WORKFLOW_TAG in tags))
+
+
+def takes_scope(letter: str, tags=()) -> bool:
+    """Scope tags go on the four kinds of content an agent loads: rules, memories, skill versions and workflows
+    (the kinds that take a stage)."""
+    return takes_stage(letter, tags)
+
+
+#: The longest device name an agent label shows (the hosted `AGENT_LABEL_MAX`).
+AGENT_LABEL_MAX = 24
+
+
+def agent_label(source) -> str:
+    """The label that opens the text of a record an agent wrote (its ``source`` is ``agent:NAME``): the name is cut to letters,
+    digits and ``._-`` so it can neither break the JSON nor pass for text. "" for any other source."""
+    source = str(source or "")
+    if not source.startswith(AGENT_SOURCE_PREFIX):
+        return ""
+    name = re.sub(r"[^A-Za-z0-9._-]", "", source[len(AGENT_SOURCE_PREFIX):])[:AGENT_LABEL_MAX] or "device"
+    return f"[{AGENT_SOURCE_PREFIX}{name}] "
+
+
+def scope_tags_of(tags) -> dict[str, list[str]]:
+    """The values of each scope family a tag list carries: ``{"action": [...], "service": [...], "folder": [...]}``
+    (well-formed values only, sorted, no duplicates)."""
+    out: dict[str, list[str]] = {"action": [], "service": [], "folder": []}
+    for t in sorted(set(tags)):
+        for fam, prefix in (("action", ACTION_PREFIX), ("service", SERVICE_PREFIX), ("folder", FOLDER_PREFIX)):
+            if t.startswith(prefix):
+                out[fam].append(t[len(prefix):])
+    return out
+
+
+def check_scope_tags(tags, letter: str) -> None:
+    """The scope and workflow tags of one record are well formed: ``action:NAME`` with NAME in :data:`ACTIONS`,
+    ``service:NAME`` a slug (``a-z 0-9 . _ -``, up to 64), ``folder:PATH`` a repo-relative path (names of letters,
+    digits, ``.``, ``_``, ``-`` joined by ``/``, no ``.`` or ``..`` name, at most 80 characters with the prefix); a
+    record may carry several of each (at most :data:`MAX_SCOPE_TAGS` per family), only on a record that takes a stage
+    (an ``action:`` also goes on a ledger job or task: the action it is, read by the scope hook while it is claimed);
+    ``workflow:NAME`` a slug beside ``workflow``, one per record. Raises :class:`LedgerError`."""
+    tags = list(tags)
+    acts = {t for t in tags if t.startswith(ACTION_PREFIX)}
+    svcs = {t for t in tags if t.startswith(SERVICE_PREFIX)}
+    folders = {t for t in tags if t.startswith(FOLDER_PREFIX)}
+    named = {t for t in tags if t.startswith(WORKFLOW_PREFIX)}
+    for t in sorted(acts):
+        if t[len(ACTION_PREFIX):] not in ACTIONS:
+            raise LedgerError(f"invalid action tag {t[:40]!r}: action:{'|'.join(ACTIONS)}")
+    for t in sorted(svcs):
+        if len(t) > 80 or not _SERVICE_RE.fullmatch(t[len(SERVICE_PREFIX):]):
+            raise LedgerError(f"invalid service tag {t[:40]!r}: service:NAME, a slug of a-z, 0-9, . _ and -, up to 64")
+    for t in sorted(folders):
+        path = t[len(FOLDER_PREFIX):]
+        if len(t) > 80 or not _FOLDER_RE.fullmatch(path) or any(part in (".", "..") for part in path.split("/")):
+            raise LedgerError(f"invalid folder tag {t[:40]!r}: a repo-relative path of letters, digits . _ - and / "
+                              "(no .. or . part, no leading or trailing slash), at most 80 characters")
+    for fam, group in (("action", acts), ("service", svcs), ("folder", folders)):
+        if len(group) > MAX_SCOPE_TAGS:
+            raise LedgerError(f"a record carries at most {MAX_SCOPE_TAGS} {fam} tags")
+    if (svcs or folders) and not takes_scope(letter, tags):
+        raise LedgerError("an action, service or folder scope applies to rules, memories, skill versions and workflows only")
+    if acts and not (takes_scope(letter, tags) or letter in ("J", "T")):
+        # a claimed job or task names the action it is, so the hook that sees it can load that action's records
+        raise LedgerError("an action, service or folder scope applies to rules, memories, skill versions and workflows only "
+                          "(and an action to a job or task)")
+    if named and not (letter == DOC_KIND and WORKFLOW_TAG in tags):
+        raise LedgerError("a workflow:NAME tag goes on a workflow document only")
+    for t in named:
+        if not _WORKFLOW_NAME_RE.fullmatch(t[len(WORKFLOW_PREFIX):]):
+            raise LedgerError(f"invalid workflow tag {t[:40]!r}: workflow:NAME, a slug of a-z, 0-9 and -, up to 64")
+    if len(named) > 1:
+        raise LedgerError("a workflow has one name")
 
 
 def is_research_note(note_id) -> bool:
@@ -951,7 +1057,7 @@ def check_stage_tags(tags, letter: str, note_id=None) -> None:
     if staged and proposed:
         raise LedgerError("a record cannot carry both a stage and a proposed stage")
     if (staged or proposed) and not takes_stage(letter, tags):
-        raise LedgerError("a stage applies to rules, memories and skill versions only")
+        raise LedgerError("a stage applies to rules, memories, skill versions and workflows only")
 
 
 def _stage_budget_check(conn: sqlite3.Connection, record_id: str | None, size: int | None) -> None:
@@ -986,6 +1092,8 @@ def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: st
         drop = [t for t in have if t.startswith(PROJECT_PREFIX) and t != mine[0]]
     if any(t.startswith((STAGE_PREFIX, PROPOSED_PREFIX)) for t in clean):
         check_stage_tags(have | set(clean), letter)
+    if any(t.startswith((ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, WORKFLOW_PREFIX)) for t in raw):
+        check_scope_tags(have | set(raw), letter)
     insert = [t for t in clean if t not in have]
     if len((have - set(drop)) | set(insert)) > MAX_TAGS:
         raise LedgerError(f"a record carries at most {MAX_TAGS} tags")
@@ -1379,7 +1487,7 @@ def add_doc(conn: sqlite3.Connection, title: str, body: str = "", *, tags=(), al
     tags = [t for t in (_clean_tag(x) for x in tags) if t]
     if not system and any(t in RESERVED_DOC_TAGS for t in tags):
         raise LedgerError(f"the tags {', '.join(RESERVED_DOC_TAGS)} are reserved: "
-                          "use `shapa focus`, `shapa skill` and `shapa node`")
+                          "use `shapa focus`, `shapa skill`, `shapa workflow` and `shapa node`")
     if not system and is_node_alias(alias):
         raise LedgerError(f"the alias prefix {NODE_ALIAS_PREFIX!r} is reserved for `shapa node`")
     key = clean_project(project)
@@ -1638,15 +1746,15 @@ def tag(conn: sqlite3.Connection, target: str, tags, *, privileged: bool = False
         clean = [t for t in (_clean_tag(x) for x in tags) if t]
         if any(t in RESERVED_DOC_TAGS for t in clean):
             raise LedgerError(f"the tags {', '.join(RESERVED_DOC_TAGS)} are reserved: "
-                              "use `shapa focus`, `shapa skill` and `shapa node`")
+                              "use `shapa focus`, `shapa skill`, `shapa workflow` and `shapa node`")
         check_project_tags([" ".join(str(x).split()) for x in tags])  # before any truncation
         moves = sorted({t for t in clean if t.startswith(PROJECT_PREFIX)})
         if len(moves) > 1:
             raise LedgerError("a document belongs to one project")
         doc = get_doc(conn, target)
         if doc is not None and any(t in RESERVED_DOC_TAGS for t in doc.tags):
-            raise LedgerError(f"{target} is the focus record, a skill version or a node: its tags are the "
-                              "engine's, use `shapa focus`, `shapa skill` and `shapa node`")
+            raise LedgerError(f"{target} is the focus record, a skill version, a workflow or a node: its tags are the "
+                              "engine's, use `shapa focus`, `shapa skill`, `shapa workflow` and `shapa node`")
         if doc is not None and moves:
             was, new = project_of(doc.tags), moves[0][len(PROJECT_PREFIX):]
             # the lean gate also covers a retag: no moving into a project another document holds
@@ -1836,7 +1944,9 @@ def sweep(conn: sqlite3.Connection, *, vectors: dict[str, list[float]] | None = 
 
     with write(conn):   # a learned correction is kept as evidence inside its principle: the row itself goes
         report.learned = [r[0] for r in conn.execute(
-            "SELECT t.id FROM tags t JOIN mri m ON m.id = t.id WHERE t.tag = 'learned' AND m.kind = 'I'")]
+            "SELECT t.id FROM tags t JOIN mri m ON m.id = t.id WHERE t.tag = 'learned' AND m.kind = 'I' "
+            "AND NOT EXISTS (SELECT 1 FROM tags g WHERE g.id = t.id AND (g.tag IN ('guard', 'policy') "
+            "OR g.tag LIKE 'guard:%' OR g.tag LIKE 'policy:%'))")]
     delete(conn, report.learned)
 
     all_rows = rows(conn)
@@ -1869,6 +1979,12 @@ def sweep(conn: sqlite3.Connection, *, vectors: dict[str, list[float]] | None = 
                     elif ("principle" in newer.tags and "principle" not in older.tags
                           and f"{STAGE_PREFIX}0" not in older.tags):
                         keep, drop = newer, older   # the evidence rides on the principle
+                    old_guard, new_guard = is_guard_row(older.tags), is_guard_row(newer.tags)
+                    if old_guard or new_guard:
+                        if older.hash != newer.hash:
+                            continue  # a guard or policy row is never merged into a near-duplicate's text
+                        if new_guard and not old_guard and f"{STAGE_PREFIX}0" not in older.tags:
+                            keep, drop = newer, older   # of identical copies the guard row stays
                     if "principle" in drop.tags and older.hash != newer.hash:
                         continue  # a principle's evidence is never dropped with a near-duplicate
                     _merge_into(conn, drop.id, keep.id)
@@ -1891,6 +2007,8 @@ def sweep(conn: sqlite3.Connection, *, vectors: dict[str, list[float]] | None = 
             last_dt = _parse_iso(last)
             if any(t in KEPT_MEMORY_TAGS or t.startswith(STAGE_PREFIX) for t in r.tags):
                 continue  # ideas and decisions are written to be kept; a staged memory is served
+            if is_guard_row(r.tags):
+                continue  # a guard or policy row is read by the engine, whether or not a session recalls it
             if created and created < stale_cut and (last_dt is None or last_dt < stale_cut) and not count:
                 report.stale_memories.append(r.id)
         delete(conn, report.stale_memories)
