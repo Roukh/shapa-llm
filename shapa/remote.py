@@ -247,7 +247,7 @@ def cmd_status(args) -> int:
                    token="readable" if creds else "present, not readable here")
         rdir = syncstate.remote_dir()
         for root in remotesync.wikis_in_scope(args.cwd, args.all):
-            primary = None if remotesync.is_global(root) else remotesync.clone_of(root)
+            primary = None if remotesync.is_global(root) else remotesync.clone_of(root, named=remotesync.is_named(root, rdir=rdir))
             if primary is not None:
                 out["wikis"].append({"key": None, "name": remotesync.folder_name(root), "path": str(root),
                                      "pending": None, "last_sync": None, "clone_of": str(primary)})

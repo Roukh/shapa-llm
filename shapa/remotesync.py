@@ -104,21 +104,44 @@ def _has_wiki(folder: Path) -> bool:
     return any(registry.is_wiki(folder / name) for name in config.WIKI_DIRNAMES)
 
 
-def clone_of(root) -> Path | None:
+def _registered_primary(here: Path, ident: str) -> Path | None:
+    """The registered checkout that is the PRIMARY of the repo with origin *ident*, when it is not *here*: the one registered
+    first (``added`` in the registry; a tie goes to the shorter path) among the existing checkouts, wherever they sit, that have a
+    wiki and the same ``host/owner/repo`` origin. A checkout the registry does not hold counts as the newest, so a registered twin
+    is its primary. ``None`` when *here* is the first, or no other exists."""
+    ranked = []
+    for path, entry in registry.load().items():
+        folder = Path(path).parent
+        if not (folder / ".git").is_dir() or not _has_wiki(folder) or _identity(origin_url(folder)) != ident:
+            continue
+        try:
+            folder = folder.resolve()
+        except OSError:
+            continue
+        added = entry.get("added")
+        ranked.append(((added if isinstance(added, str) and added else "~"), len(folder.parts), str(folder), folder))
+    mine = next((r[:3] for r in ranked if r[3] == here), ("~~", 0, ""))  # unregistered: the newest of them all
+    older = [r for r in ranked if r[3] != here and r[:3] < mine]
+    return min(older)[3] if older else None
+
+
+def clone_of(root, *, named: bool = False) -> Path | None:
     """The checkout this wiki's checkout is a CLONE of, or ``None`` when it is a repo of its own.
 
     A builder works in ``<repo>/.worktrees/F42``, a full clone with its own ``.git`` directory and a copy of the wiki: its folder
     name is not a repo, and a sync from it once registered the stray hosted wiki ``f42``. A checkout is a clone of another one that
-    has a wiki when either (1) its ``origin`` is a path on this machine that names that checkout, or (2) it sits INSIDE that
-    checkout's tree and the two have the same ``host/owner/repo`` origin. A repo nested in another with a different origin is its own
-    repo; a clone on another machine has nothing around it and is that machine's primary."""
+    has a wiki when (1) its ``origin`` is a path on this machine that names that checkout, unless *named* (the operator gave the
+    wiki a key, now or earlier: a primary cloned from a local copy must still sync), or (2) it sits INSIDE that checkout's tree and
+    the two have the same ``host/owner/repo`` origin, or (3) a checkout registered ANYWHERE before it has that same origin (a clone
+    made in a scratch folder is no repo of its own either). A repo nested in another with a different origin is its own repo; a
+    clone on another machine has nothing around it and is that machine's primary."""
     here = checkout_dir(root)
     try:
         real = here.resolve()
     except OSError:
         return None
     raw = origin_url(real)
-    if _LOCAL_URL_RE.match(raw):
+    if _LOCAL_URL_RE.match(raw) and not named:
         path = raw[len("file://"):] if raw.startswith("file://") else raw
         try:
             target = (real / Path(path).expanduser()).resolve()  # an absolute path stays itself
@@ -131,7 +154,15 @@ def clone_of(root) -> Path | None:
         for parent in real.parents:
             if (parent / ".git").is_dir() and _has_wiki(parent) and _identity(origin_url(parent)) == ident:
                 return parent
+        return _registered_primary(real, ident)
     return None
+
+
+def is_named(root, key: str | None = None, rdir: Path | None = None) -> bool:
+    """Whether the wiki has a key the operator chose: passed now, or kept from an earlier ``--key``."""
+    if key:
+        return True
+    return bool(syncstate.named_key(syncstate.state_path(rdir or syncstate.remote_dir(), db.db_path(root))))
 
 
 def wikis_in_scope(cwd, everything: bool) -> list[Path]:
@@ -160,7 +191,7 @@ def run_sync(client: Client, rdir: Path, roots: list[Path], *, key: str | None =
              ) -> list[sync.SyncResult]:
     results = []
     for root in roots:
-        primary = None if is_global(root) else clone_of(root)
+        primary = None if is_global(root) else clone_of(root, named=is_named(root, key, rdir))
         if primary is not None:
             # A clone's wiki is a copy of the primary's: never a hosted wiki of its own, whatever key it is given.
             results.append(sync.SyncResult(
