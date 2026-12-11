@@ -49,6 +49,21 @@ const DDL: string[] = [
      created TEXT NOT NULL, last_seen TEXT NOT NULL DEFAULT '', revoked TEXT)`,
   `CREATE TABLE IF NOT EXISTS attempts (ip TEXT NOT NULL, ts INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS attempts_ip ON attempts (ip, ts)`,
+  // The second factor: one row. `seed` is the active seed and `pending` one awaiting its first code, each AES-GCM sealed
+  // (totp.ts); `last_step` is the newest time step ever accepted, so a code is used once.
+  `CREATE TABLE IF NOT EXISTS totp (
+     id INTEGER PRIMARY KEY CHECK (id = 1), seed TEXT NOT NULL DEFAULT '', pending TEXT NOT NULL DEFAULT '',
+     last_step INTEGER NOT NULL DEFAULT 0, updated TEXT NOT NULL)`,
+  // The redirect hosts the owner approved on the consent page (consent.ts): one is asked for once, then remembered.
+  `CREATE TABLE IF NOT EXISTS approved_hosts (host TEXT PRIMARY KEY, ts TEXT NOT NULL) WITHOUT ROWID`,
+  // The audit log (audit.ts), 90 days.
+  `CREATE TABLE IF NOT EXISTS device_events (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, device TEXT NOT NULL, event TEXT NOT NULL,
+     ip TEXT NOT NULL DEFAULT '', country TEXT NOT NULL DEFAULT '', asn TEXT NOT NULL DEFAULT '',
+     ua TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')`,
+  `CREATE INDEX IF NOT EXISTS device_events_dev ON device_events (device, event, ts)`,
+  // Hashes of refresh tokens the provider accepted once: presenting one again is a replay (index.ts).
+  `CREATE TABLE IF NOT EXISTS refresh_seen (hash TEXT PRIMARY KEY, device TEXT NOT NULL, ts INTEGER NOT NULL) WITHOUT ROWID`,
   // The relation index: tags and links are the relations. Kept in step by Repo.save (every write path)
   // and backfilled once. `kind` is the record's bucket (tags.ts), `open` an open task, `vis` a record a
   // baseline device may see, `rank` the rank:N tag (1000 = none), `seq` creation order, `rev` last change.
@@ -76,7 +91,25 @@ const DDL: string[] = [
 const COLUMNS: string[] = [
   `ALTER TABLE records ADD COLUMN base_vis INTEGER NOT NULL DEFAULT 1`,
   `ALTER TABLE devices ADD COLUMN reach TEXT NOT NULL DEFAULT ''`,
+  // When the owner last proved themselves (owner key + TOTP) for this device or grant; '' = never, which is a lapsed device.
+  `ALTER TABLE devices ADD COLUMN verified_at TEXT NOT NULL DEFAULT ''`,
+  // The OAuth client a grant came from (deleting the client revokes these devices) and the places it is known from.
+  `ALTER TABLE devices ADD COLUMN client_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE devices ADD COLUMN places TEXT NOT NULL DEFAULT '[]'`,
+  // The new place that withdrew the trust; the owner's next verification of this device accepts it.
+  `ALTER TABLE devices ADD COLUMN pending_place TEXT NOT NULL DEFAULT ''`,
+  // A new place withdrew the trust: the device is refused until the owner verifies it again. Kept apart from verified_at,
+  // which stays the true time of the last check (blanking it made an old device look unverified for 90 days and purged it).
+  `ALTER TABLE devices ADD COLUMN lapsed INTEGER NOT NULL DEFAULT 0`,
+  // The second factor's lockout: the steps reached (and when last), the time the lock ends, and the day's failure count (totp.ts).
+  `ALTER TABLE totp ADD COLUMN strikes INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE totp ADD COLUMN strike_ts INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE totp ADD COLUMN locked_until INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE totp ADD COLUMN day_start INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE totp ADD COLUMN day_fails INTEGER NOT NULL DEFAULT 0`,
 ];
+/** Meta key: set once the devices stored before verification existed were graded (see `gradeOnce`). */
+export const VERIFY_KEY = "verify_v1";
 
 export function migrate(sql: SqlStorage): void {
   for (const stmt of DDL) sql.exec(stmt);
@@ -90,6 +123,17 @@ export function migrate(sql: SqlStorage): void {
   sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', ?)`, String(SCHEMA_VERSION));
   sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('rev', '0')`);
   backfillOnce(sql);
+  gradeOnce(sql);
+}
+
+/** Devices stored before verification existed. A device token was minted with the owner key, so it is treated as
+ *  verified now and has the usual days to be verified again; an OAuth grant was always a baseline agent and stays one
+ *  (reach is explicit now), and is never verified, so it asks for a new sign-in. */
+export function gradeOnce(sql: SqlStorage): void {
+  if (sql.exec(`SELECT 1 FROM meta WHERE key = ?`, VERIFY_KEY).toArray().length > 0) return;
+  sql.exec(`UPDATE devices SET reach = 'baseline' WHERE source = 'oauth' AND reach = ''`);
+  sql.exec(`UPDATE devices SET verified_at = ? WHERE source = 'token' AND revoked IS NULL AND verified_at = ''`, new Date().toISOString().replace(/\.\d{3}Z$/, "Z"));
+  sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES (?, '1')`, VERIFY_KEY);
 }
 
 /** The one-time step for rows stored before the relation index: a stage:0 tag stored before stages existed was

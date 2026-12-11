@@ -1,4 +1,4 @@
-import { BASE, OWNER, call } from "./helpers.js";
+import { BASE, OWNER, call, freshTotp } from "./helpers.js";
 
 export const REDIRECT = "https://client.example/callback";
 export const RESOURCE = `${BASE}/mcp`;
@@ -64,8 +64,10 @@ export async function submitConsent(
   over: { cookies?: string; ip?: string } = {},
 ): Promise<Response> {
   const form = new URLSearchParams();
+  // The owner confirms a redirect host nobody approved before by typing it: by default the tests type the right one.
+  const redirect = new URL(page.url, BASE).searchParams.get("redirect_uri") ?? REDIRECT;
   const all: Record<string, string | string[]> = {
-    handle: page.handle, csrf: page.csrf, owner_key: OWNER, device_name: "Test app", scope: ["read", "write"], decision: "approve", ...fields,
+    handle: page.handle, csrf: page.csrf, owner_key: OWNER, confirm_host: new URL(redirect).hostname, totp: fields["totp"] ?? await freshTotp(), device_name: "Test app", scope: ["read", "write"], decision: "approve", ...fields,
   };
   for (const [k, v] of Object.entries(all)) for (const x of Array.isArray(v) ? v : [v]) form.append(k, x);
   const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded", cookie: over.cookies ?? page.cookies };
@@ -82,14 +84,14 @@ export async function exchange(code: string, clientId: string, verifier: string)
 }
 
 /** Run the whole flow: register, consent with the owner key, exchange the code. */
-export async function oauthLogin(opts: { scope?: string; scopes?: string[]; name?: string; wikis?: string } = {}): Promise<{ access: string; refresh: string; clientId: string; deviceName: string }> {
+export async function oauthLogin(opts: { scope?: string; scopes?: string[]; name?: string; wikis?: string; reach?: "baseline" } = {}): Promise<{ access: string; refresh: string; clientId: string; deviceName: string }> {
   const clientId = await registerClient();
   const { verifier, challenge } = await pkce();
   const page = await openConsent(authorizeUrl(clientId, challenge, opts.scope ?? "read write"));
   if (page.status !== 200) throw new Error(`consent page ${page.status}: ${page.html}`);
   const deviceName = opts.name ?? "Chat app";
   const res = await submitConsent(page, {
-    device_name: deviceName, ...(opts.scopes ? { scope: opts.scopes } : {}), ...(opts.wikis ? { wikis: opts.wikis } : {}),
+    device_name: deviceName, ...(opts.scopes ? { scope: opts.scopes } : {}), ...(opts.wikis ? { wikis: opts.wikis } : {}), ...(opts.reach ? { reach: opts.reach } : {}),
   });
   if (res.status !== 302) throw new Error(`consent submit ${res.status}: ${await res.text()}`);
   const code = new URL(res.headers.get("location")!).searchParams.get("code");

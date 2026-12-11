@@ -48,5 +48,5 @@ and memory/rule/issue rows, in one sqlite file tracked in git.
 - An ID is a kind letter plus a per-wiki counter, never reused; the hierarchy lives in `parent`, not the ID.
 - Every worktree of a repo resolves to the primary checkout's one file (`db_path` walks `.git` -> `commondir`); a feature branch never has its own copy.
 - Committed only on the default branch; `shapa ledger pre-commit` refuses the commit anywhere else.
-- A merged feature's sweep: closes its open jobs/tasks, deletes its `temp/F<n>/`, expires rows open >30 days, deletes closed rows from earlier merges, dedups/supersedes M/R/I rows, drops memories unused for 60 days, and links similar rule pairs `conflicts` for judgment.
+- A merged feature's sweep: closes its open jobs/tasks, deletes its `temp/F<n>/`, never expires an open feature, job or task (J73), deletes closed rows from earlier merges, dedups/supersedes M/R/I rows, drops memories unused for 60 days, and links similar rule pairs `conflicts` for judgment.
 - Deletions are never undone by the engine; the database file's git history is the only record of a removed row.

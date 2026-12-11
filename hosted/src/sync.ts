@@ -14,7 +14,7 @@ import { syncGate } from "./projects.js";
 import { backlinkProject, projectLinks } from "./projectapi.js";
 import { activationGate } from "./skills.js";
 import { budgetProblem, gateStage, kindProblem, mayBaseline, tagProblem } from "./gates.js";
-import { guardNodeSync, guardPrinted, guardSerial, storedNames } from "./reach.js";
+import { guardNodeSync, guardPrinted, guardSerial, isAgent, storedNames } from "./reach.js";
 import { projectKeyOf } from "./tags.js";
 import { projectOf } from "./records.js";
 import { piiSyncGate } from "./piigate.js";
@@ -216,7 +216,7 @@ function applyDel(
 
 export function sync(repo: Repo, d: Device, wiki: string, req: SyncIn): SyncResponseOut {
   needScope(d, "write");
-  if (d.reach === "baseline") fail("forbidden", "this device does not sync: it reads stage 0 and writes notes, tasks, ideas, decisions and files through the API or MCP");
+  if (isAgent(d)) fail("forbidden", "this device does not sync: an app or agent reads and writes through the API or MCP (a sync put carries tags only the operator's own device may set)");
   wikiFor(repo, d, wiki);
   if (req.ops.length > LIMITS.opsPerSync) fail("too_large", `at most ${LIMITS.opsPerSync} ops per sync request`);
   const current = repo.rev();

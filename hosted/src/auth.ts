@@ -5,7 +5,9 @@
 
 import { randomHex, timingSafeEqualStr } from "./devices.js";
 import { ApiError, unwrap } from "./errors.js";
+import { currentMeta } from "./meta.js";
 import { STORE_NAME, type Cred, type ShapaStore } from "./store.js";
+import { LAPSED_MESSAGE, PLACE_MESSAGE } from "./verify.js";
 
 export const OWNER_KEY_MIN = 32;
 const TOKEN_RE = /^shp_([0-9a-f]{16})_([0-9a-f]{64})$/;
@@ -14,7 +16,7 @@ const TOKEN_RE = /^shp_([0-9a-f]{16})_([0-9a-f]{64})$/;
  * tuples (`[dst, rel]` becomes `string[]`), so the stub is typed from the class instead. */
 export type StoreApi = {
   [K in Exclude<keyof ShapaStore, keyof DurableObject>]: ShapaStore[K] extends (...a: infer A) => infer R
-    ? (...a: A) => Promise<R>
+    ? (...a: A) => Promise<Awaited<R>>
     : never;
 };
 
@@ -72,21 +74,29 @@ export async function requireOwnerKey(env: Env, request: Request, presented: str
   throw new ApiError("unauthorized", "wrong owner key");
 }
 
+/** Check a credential with the store. A device that does not exist, is revoked or was refused for a reason a stranger
+ *  must not learn is plain null; one that the owner can fix by proving themselves again (its verification lapsed, or it came
+ *  from a new place) throws that reason, which only a holder of a real token or grant ever sees. */
+export async function liveCred(env: Env, cred: Cred): Promise<Cred | null> {
+  const who = await store(env).whoami(cred);
+  if (who.ok) return cred;
+  if (who.message === LAPSED_MESSAGE || who.message === PLACE_MESSAGE) throw new ApiError("unauthorized", who.message);
+  return null;
+}
+
 /** A device token to a store credential, or null unless the device behind it is live (so
  * revoking a device takes effect on its next request). */
 export async function resolveDeviceBearer(env: Env, token: string): Promise<Cred | null> {
   const cred = await deviceCred(token);
-  if (!cred) return null;
-  const who = await store(env).whoami(cred);
-  return who.ok ? cred : null;
+  return cred ? liveCred(env, { ...cred, meta: currentMeta() }) : null;
 }
 
 /** A fresh 256-bit token secret, hex. */
 export const randomToken = (): string => randomHex(32);
 
-export function unauthorized(extra = ""): Response {
+export function unauthorized(message = "a valid device token or OAuth access token is required"): Response {
   return Response.json(
-    { error: { code: "unauthorized", message: "a valid device token or OAuth access token is required" } },
-    { status: 401, headers: { "WWW-Authenticate": `Bearer realm="shapa"${extra}` } },
+    { error: { code: "unauthorized", message } },
+    { status: 401, headers: { "WWW-Authenticate": `Bearer realm="shapa"` } },
   );
 }

@@ -174,7 +174,7 @@ class TestLifecycle(LedgerCase):
 
 
 class TestSweep(LedgerCase):
-    def test_expiry_cleanup_and_the_triggering_merge_keeps_its_rows(self):
+    def test_cleanup_and_the_triggering_merge_keeps_its_rows(self):
         old = datetime.now(timezone.utc) - timedelta(days=45)
         stale = db.add_item(self.conn, "J", "abandoned", now=old)
         fresh = db.add_item(self.conn, "J", "recent")
@@ -185,7 +185,7 @@ class TestSweep(LedgerCase):
         db.close(self.conn, merged, "merge")
 
         report = db.sweep(self.conn, keep_closed_since=started)
-        self.assertEqual(report.expired, [stale])
+        self.assertEqual(db.get_item(self.conn, stale).status, "open")  # an open item never expires
         self.assertIn(done_before, report.deleted_items)
         self.assertIsNone(db.get_item(self.conn, done_before))
         self.assertEqual(db.get_item(self.conn, merged).status, "closed")
@@ -237,30 +237,23 @@ class TestSweep(LedgerCase):
 
 
 class TestSweepSafety(LedgerCase):
-    def test_claimed_work_in_progress_and_its_feature_never_expire(self):
-        old = datetime.now(timezone.utc) - timedelta(days=35)
+    def test_an_open_feature_job_or_task_never_expires_however_old(self):
+        old = datetime.now(timezone.utc) - timedelta(days=400)
         f1 = db.add_item(self.conn, "F", "long feature", now=old)
-        j1 = db.add_item(self.conn, "J", "still being worked", parent=f1, now=old)
-        db.claim(self.conn, j1, "sess")
-        db.update_item(self.conn, j1, body="touched today")
-        report = db.sweep(self.conn)
-        self.assertEqual(report.expired, [])
-        self.assertEqual(db.get_item(self.conn, j1).status, "claimed")
+        j1 = db.add_item(self.conn, "J", "old open job", parent=f1, now=old)
+        t1 = db.add_item(self.conn, "T", "old open task", parent=j1, now=old)
+        j2 = db.add_item(self.conn, "J", "abandoned claim", now=old)
+        db.claim(self.conn, j2, "sess")
+        self.conn.execute("UPDATE items SET updated = ? WHERE id = ?", (db.now_iso(old), j2))
+        for _ in range(2):  # a second sweep would delete what the first closed
+            db.sweep(self.conn, now=datetime.now(timezone.utc) + timedelta(days=1))
+        self.assertEqual([db.get_item(self.conn, i).status for i in (f1, j1, t1)], ["open"] * 3)
+        self.assertEqual(db.get_item(self.conn, j2).status, "claimed")
 
-    def test_a_claim_left_for_30_days_expires(self):
-        old = datetime.now(timezone.utc) - timedelta(days=35)
-        j1 = db.add_item(self.conn, "J", "abandoned claim", now=old)
-        db.claim(self.conn, j1, "sess")
-        self.conn.execute("UPDATE items SET updated = ? WHERE id = ?", (db.now_iso(old), j1))
-        self.assertEqual(db.sweep(self.conn).expired, [j1])
-
-    def test_one_sweep_never_deletes_what_it_just_closed(self):
-        old = datetime.now(timezone.utc) - timedelta(days=45)
-        j1 = db.add_item(self.conn, "J", "abandoned", now=old)
-        report = db.sweep(self.conn)
-        self.assertEqual(report.expired, [j1])
-        self.assertNotIn(j1, report.deleted_items)
-        self.assertEqual(db.get_item(self.conn, j1).closed_reason, "expired")
+    def test_closed_rows_still_go_on_the_next_sweep(self):
+        j1 = db.add_item(self.conn, "J", "finished")
+        db.close(self.conn, j1, "agent", now=datetime.now(timezone.utc) - timedelta(days=2))
+        self.assertIn(j1, db.sweep(self.conn).deleted_items)
 
 
 class TestScrub(LedgerCase):

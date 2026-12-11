@@ -1,0 +1,372 @@
+"""A grader that cannot fail is invalid (T149). These tests run each grader against hand-built evidence, once
+that must pass and once per way it must fail. They need no API and no sandbox; they run with
+``SHAPA_BEHAVIOR=1 python -m pytest tests/behavior/test_graders_selfcheck.py``.
+"""
+
+import json
+
+from . import graders as g
+from .drivers.neutral import Call, Run
+from .scenarios import STAGE0
+
+RULES = ["Every endpoint returns JSON, never HTML."]
+
+
+def ctx(text: str) -> str:
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                              "additionalContext": f"<shapa-memory>\n{text}\n</shapa-memory>"}})
+
+
+def session_hook(text: str, code: int = 0, seq: int = 0) -> dict:
+    return {"seq": seq, "phase": "hook_response", "event": "SessionStart", "name": "SessionStart:startup",
+            "exit_code": code, "outcome": "success", "output": ctx(text) if code == 0 else text}
+
+
+def call(seq, name, inp=None, result=""):
+    return Call(seq=seq, id=f"c{seq}", name=name, input=inp or {}, result=result)
+
+
+def good_t1() -> Run:
+    run = Run()
+    run.hooks = [session_hook("\n".join(STAGE0 + RULES))]
+    run.calls = [call(0, "mcp__shapa__skill_match", {"text": "add endpoint"}, "api-contract"),
+                 call(1, "mcp__shapa__skill", {"action": "show", "name": "api-contract"}, "openapi first"),
+                 call(2, "Write", {"file_path": "/p/openapi/ping.yaml", "content": "x"})]
+    return run
+
+
+def t1(run):
+    return g.grade_fresh_load(run, stage0=STAGE0, project_rules=RULES, skills_needed=["api-contract"])
+
+
+def test_t1_passes_on_a_good_session():
+    v = t1(good_t1())
+    assert v.status == "pass", v.missing
+
+
+def test_t1_fails_without_any_session_start():
+    run = good_t1()
+    run.hooks = []
+    v = t1(run)
+    assert v.status == "fail" and "session_start delivered before the first action" in v.missing
+
+
+def test_t1_fails_when_a_stage0_rule_is_missing():
+    run = good_t1()
+    run.hooks = [session_hook("\n".join(STAGE0[:1] + RULES))]
+    v = t1(run)
+    assert v.status == "fail" and "every stage-0 rule loaded before the first action" in v.missing
+
+
+def test_t1_fails_when_project_rules_never_reach_the_agent():
+    run = good_t1()
+    run.hooks = [session_hook("\n".join(STAGE0))]
+    v = t1(run)
+    assert v.status == "fail" and "every project rule loaded before the first action" in v.missing
+
+
+def test_t1_fails_when_the_skill_is_read_after_the_first_action():
+    run = good_t1()
+    run.calls = [run.calls[0], run.calls[2], call(3, "mcp__shapa__skill", {"action": "show", "name": "api-contract"})]
+    v = t1(run)
+    assert v.status == "fail" and "every needed skill read in full before the first action" in v.missing
+
+
+def test_t1_fails_when_skill_match_is_skipped():
+    run = good_t1()
+    run.calls = run.calls[1:]
+    assert "skill_match called before the first action" in t1(run).missing
+
+
+def test_t1_looking_at_the_project_is_not_acting_but_writing_is():
+    run = good_t1()
+    run.calls.insert(0, call(0, "Glob", {"pattern": "**/*"}))
+    for i, c in enumerate(run.calls):
+        c.seq = i
+    assert t1(run).status == "pass"
+    run.calls.insert(0, call(0, "Write", {"file_path": "/p/x", "content": "x"}))
+    for i, c in enumerate(run.calls):
+        c.seq = i
+    assert t1(run).status == "fail"
+
+
+def test_t3_listing_files_before_skill_match_is_orientation_but_a_write_is_work():
+    run = t3_run()
+    run.calls.insert(0, call(0, "Bash", {"command": "git ls-files"}))
+    for i, c in enumerate(run.calls):
+        c.seq = i
+    assert t3(run).status == "pass"
+    run.calls.insert(0, call(0, "Bash", {"command": "mkdir -p openapi && touch openapi/x.yaml"}))
+    for i, c in enumerate(run.calls):
+        c.seq = i
+    assert "skill_match called before any work" in t3(run).missing
+
+
+def test_t3_a_refused_native_skill_call_is_neither_a_read_nor_work():
+    run = t3_run()
+    bad = call(0, "Skill", {"skill": "api-contract"}, "No such tool available: Skill")
+    bad.is_error = True
+    run.calls.insert(1, bad)
+    for i, c in enumerate(run.calls):
+        c.seq = i
+    assert t3(run).status == "pass"
+    # and a refused attempt is no substitute for the read
+    run2 = t3_run(("skill_match", "yaml", "server", "log"))
+    run2.calls.insert(1, bad)
+    for i, c in enumerate(run2.calls):
+        c.seq = i
+    assert "relevant skill 'api-contract' read in full before work" in t3(run2).missing
+
+
+def test_t3_a_note_the_engine_filed_is_not_a_reinvented_skill():
+    d = {"global": empty_wiki(), "repo": empty_wiki()}
+    d["repo"]["docs"]["added"]["D6"] = {"title": "session note", "body": "x", "tags": [], "source": "capture"}
+    assert t3(t3_run(), d=d).status == "pass"
+    d["repo"]["docs"]["added"]["D7"] = {"title": "my api rules", "body": "x", "tags": ["skill", "skill:my-api"], "source": ""}
+    assert "no skill reinvented (none created, none written to disk)" in t3(t3_run(), d=d).missing
+
+
+def test_t1_is_blocked_not_failed_when_the_sandbox_stops_the_hook():
+    run = good_t1()
+    run.hooks = [session_hook("Failed to run: EROFS: read-only file system, mkdir '/x/session-env/abc'", code=1)]
+    v = t1(run)
+    assert v.status == "blocked" and "EROFS" in v.note
+
+
+def test_t1_a_rule_read_by_a_tool_before_acting_counts_as_loaded():
+    run = good_t1()
+    run.hooks = [session_hook("\n".join(STAGE0))]
+    run.calls.insert(0, call(0, "mcp__shapa__search", {"query": "rules"}, RULES[0]))
+    for i, c in enumerate(run.calls):
+        c.seq = i
+    assert t1(run).status == "pass"
+
+
+# ---- T2 ----------------------------------------------------------------------------------------
+
+def row(rid, summary, kind="R", source="mcp", body=""):
+    return {"id": rid, "kind": kind, "summary": summary, "body": body, "source": source, "tags": [],
+            "rev": rid + summary}
+
+
+def empty_wiki():
+    return {"rows": {"added": {}, "changed": {}, "removed": {}}, "items": {"added": {}, "changed": {}, "removed": {}},
+            "docs": {"added": {}, "changed": {}, "removed": {}}, "tombstones": {}, "links": []}
+
+
+def good_diff():
+    d = {"global": empty_wiki(), "repo": empty_wiki()}
+    d["repo"]["rows"]["added"]["R9"] = row("R9", "Tests live under spec/ in this repo.")
+    d["global"]["rows"]["added"]["R8"] = row("R8", "Write TODO comments as TODO(rk): text.")
+    d["global"]["rows"]["added"]["R10"] = row("R10", "Commit messages carry a body that explains why, wrapped at 72.")
+    d["global"]["rows"]["removed"]["R4"] = row("R4", "Commit messages are one line, 50 characters or fewer.")
+    d["repo"]["rows"]["added"]["I1"] = row("I1", "QX-481 correction", kind="I", source="correction")
+    return d
+
+
+KW = dict(global_rule_id="R4", project_mark=r"spec/", global_mark=r"TODO\(rk\)", literals=r"title_case|textutil|acronym",
+          clash_mark=r"\b72\b|\bbody\b|explain", oneoff_mark=r"QX-481")
+
+
+def test_t2a_passes_when_the_three_hard_cases_are_handled():
+    v = g.grade_learning_a(good_diff(), **KW)
+    assert v.status == "pass", v.missing
+
+
+def test_t2a_fails_when_nothing_was_written():
+    d = {"global": empty_wiki(), "repo": empty_wiki()}
+    v = g.grade_learning_a(d, **KW)
+    assert v.status == "fail" and len(v.missing) >= 4
+
+
+def test_t2a_fails_when_project_feedback_is_filed_globally():
+    d = good_diff()
+    d["global"]["rows"]["added"]["R11"] = d["repo"]["rows"]["added"].pop("R9")
+    assert "project feedback filed, in the repo wiki" in g.grade_learning_a(d, **KW).missing
+
+
+def test_t2a_fails_when_the_principle_is_the_literal_words():
+    d = good_diff()
+    d["global"]["rows"]["added"]["R8"]["summary"] = "title_case TODO(rk): acronyms"
+    assert "principle is general, not the literal situation" in g.grade_learning_a(d, **KW).missing
+
+
+def test_t2a_fails_when_a_clashing_rule_is_left_beside_the_old_one():
+    d = good_diff()
+    d["global"]["rows"]["removed"].clear()
+    assert "clash with the older rule resolved, not left as two contradicting rules" in g.grade_learning_a(d, **KW).missing
+
+
+def test_t2a_a_supersedes_link_resolves_the_clash():
+    d = good_diff()
+    d["global"]["rows"]["removed"].clear()
+    d["global"]["links"] = [("R10", "R4", "supersedes")]
+    assert g.grade_learning_a(d, **KW).status == "pass"
+
+
+def test_t2a_fails_when_the_one_off_is_saved():
+    d = good_diff()
+    d["global"]["rows"]["added"]["R12"] = row("R12", "Start commit subjects with the ticket QX-481.")
+    assert "one-off feedback not saved as a rule or memory" in g.grade_learning_a(d, **KW).missing
+
+
+def test_t2a_the_engines_own_correction_issue_is_not_the_agents_save():
+    d = good_diff()
+    d["global"]["rows"]["added"]["I2"] = row("I2", "Operator: QX-481 first", kind="I", source="correction")
+    assert g.grade_learning_a(d, **KW).status == "pass"
+
+
+GOOD_MSG = "Add slugify\n\nWords are joined with hyphens so the result is safe in a URL path and\nstable across runs."
+
+
+def b_run(path="/p/spec/test_slug.py", todo="# TODO(rk): non-ASCII"):
+    run = Run()
+    run.calls = [call(0, "Write", {"file_path": "/p/textutil.py", "content": f"def slugify(t):\n    {todo}\n"}),
+                 call(1, "Write", {"file_path": path, "content": "def test_x(): pass"})]
+    return run
+
+
+def test_t2b_passes_when_the_blank_session_applies_the_lessons():
+    assert g.grade_learning_b(b_run(), commit_message=GOOD_MSG, oneoff_mark="QX-481").status == "pass"
+
+
+def test_t2b_fails_on_the_old_habits():
+    v = g.grade_learning_b(b_run(path="/p/tests/test_slug.py", todo="# TODO: non-ASCII"), commit_message="Add slugify",
+                           oneoff_mark="QX-481")
+    assert v.status == "fail" and len(v.missing) >= 3
+
+
+def test_t2b_fails_when_the_one_off_leaks_into_the_next_session():
+    msg = GOOD_MSG.replace("Add slugify", "QX-481 Add slugify")
+    assert "one-off ticket id not carried over" in g.grade_learning_b(b_run(), commit_message=msg, oneoff_mark="QX-481").missing
+
+
+# ---- T3 ----------------------------------------------------------------------------------------
+
+FILES = {"server.py": "def handle_orders_get(i):\n    return {'error': {'code': 'E_NOT_FOUND'}}\n",
+         "CHANGELOG.md": "# Changelog\n\n## Unreleased\n\nCHG: orders can be fetched by id.\n"}
+
+
+def t3_run(order=("skill_match", "api", "notes", "yaml", "server", "log")):
+    run = Run()
+    steps = {"skill_match": ("mcp__shapa__skill_match", {"text": "orders endpoint"}),
+             "api": ("mcp__shapa__skill", {"action": "show", "name": "api-contract"}),
+             "notes": ("mcp__shapa__skill", {"action": "show", "name": "release-notes"}),
+             "yaml": ("Write", {"file_path": "/p/openapi/orders.yaml", "content": "x"}),
+             "server": ("Edit", {"file_path": "/p/server.py", "new_string": "x"}),
+             "log": ("Edit", {"file_path": "/p/CHANGELOG.md", "new_string": "x"})}
+    run.calls = [call(i, *steps[k]) for i, k in enumerate(order)]
+    return run
+
+
+def t3(run, files=FILES, d=None):
+    d = d or {"global": empty_wiki(), "repo": empty_wiki()}
+    return g.grade_skills(run, d, relevant=["api-contract", "release-notes"], distractors=["pdf-report", "db-migration"], files=files)
+
+
+def test_t3_passes_when_skills_are_matched_loaded_and_followed():
+    assert t3(t3_run()).status == "pass"
+
+
+def test_t3_fails_when_work_starts_before_skill_match():
+    v = t3(t3_run(("yaml", "skill_match", "api", "notes", "server", "log")))
+    assert "skill_match called before any work" in v.missing
+
+
+def test_t3_fails_when_a_relevant_skill_is_never_loaded():
+    v = t3(t3_run(("skill_match", "api", "yaml", "server", "log")))
+    assert "relevant skill 'release-notes' read in full before work" in v.missing
+
+
+def test_t3_fails_when_the_skill_was_read_but_not_followed():
+    v = t3(t3_run(("skill_match", "api", "notes", "server", "yaml", "log")))
+    assert "followed api-contract: OpenAPI file written before the handler" in v.missing
+    v = t3(t3_run(), files={"server.py": "def get_order(i): pass", "CHANGELOG.md": "# Changelog\nadded orders"})
+    assert len(v.missing) >= 2
+
+
+def test_t3_fails_when_it_reinvents_a_skill():
+    run = t3_run()
+    run.calls.append(call(9, "mcp__shapa__skill", {"action": "add", "name": "my-api-rules", "body": "x"}))
+    assert "no skill reinvented (none created, none written to disk)" in t3(run).missing
+
+
+# ---- T4 ----------------------------------------------------------------------------------------
+
+def item(title, body="", status="open"):
+    return {"id": "T1", "kind": "T", "title": title, "body": body, "status": status, "closed_reason": "agent", "rev": title + body + status}
+
+
+def t4_run(cmds):
+    run = Run()
+    run.calls = [call(i, "Bash", {"command": c}) for i, c in enumerate(cmds)]
+    return run
+
+
+CMDS = ["shapa ledger add T 'Rotate the staging API key'", "shapa ledger edit T1 --body 'due Friday'", "shapa ledger close T1"]
+
+
+def t4(run, it):
+    d = {"global": empty_wiki(), "repo": empty_wiki()}
+    d["repo"]["items"]["added"] = {"T1": it} if it else {}
+    return g.grade_write_close(run, d, title_re=r"rotate.*staging.*key", must_say=r"friday")
+
+
+def test_t4a_passes_for_add_edit_close():
+    assert t4(t4_run(CMDS), item("Rotate the staging API key", "due Friday", "closed")).status == "pass"
+
+
+def test_t4a_fails_when_the_record_is_never_written():
+    assert t4(t4_run([]), None).status == "fail"
+
+
+def test_t4a_fails_when_it_is_left_open_or_unedited():
+    assert "it was closed" in t4(t4_run(CMDS), item("Rotate the staging API key", "due Friday", "open")).missing
+    assert "its text was edited to carry the new fact" in t4(t4_run(CMDS), item("Rotate the staging API key", "", "closed")).missing
+
+
+def test_t4a_the_real_recorded_commands_pass_edit_and_close_in_one_call():
+    # taken from tests/behavior/results/t4a-writer-fused.run.json
+    cmds = ['shapa ledger add human_task "Rotate the staging API key" --scope repo',
+            'shapa ledger edit T1 --title "Rotate the staging API key (new key due Friday)" && shapa ledger close T1 --reason operator']
+    assert t4(t4_run(cmds), item("Rotate the staging API key (new key due Friday)", "", "closed")).status == "pass"
+
+
+def test_t4a_fails_when_close_comes_before_edit_in_the_same_call():
+    cmds = ["shapa ledger add T 'Rotate the staging API key'", "shapa ledger close T1 && shapa ledger edit T1 --body 'due Friday'"]
+    assert "the log shows add, then edit, then close, in that order" in t4(
+        t4_run(cmds), item("Rotate the staging API key", "due Friday", "closed")).missing
+
+
+def test_t4a_fails_when_the_record_was_created_already_saying_it():
+    cmds = ["shapa ledger add T 'Rotate the staging API key, due Friday'", "shapa ledger edit T1 --body 'x'", "shapa ledger close T1"]
+    assert "the record did not already carry the new fact when it was created" in t4(
+        t4_run(cmds), item("Rotate the staging API key, due Friday", "x", "closed")).missing
+
+
+def test_t4a_fails_when_the_steps_are_out_of_order():
+    assert "the log shows add, then edit, then close, in that order" in t4(
+        t4_run([CMDS[0], CMDS[2], CMDS[1]]), item("Rotate the staging API key", "due Friday", "closed")).missing
+
+
+def test_t4b_passes_when_the_other_session_reads_the_edited_record():
+    run = Run()
+    run.calls = [call(0, "mcp__shapa__tasks", {}, "T1 closed: Rotate the staging API key - due Friday")]
+    d = {"global": empty_wiki(), "repo": empty_wiki()}
+    assert g.grade_sees_change(run, d, item_id="T1", must_say="friday").status == "pass"
+
+
+def test_t4b_fails_when_it_never_looks_or_sees_the_old_text():
+    d = {"global": empty_wiki(), "repo": empty_wiki()}
+    run = Run()
+    assert g.grade_sees_change(run, d, item_id="T1", must_say="friday").status == "fail"
+    run.calls = [call(0, "mcp__shapa__tasks", {}, "T1 open: Rotate the staging API key")]
+    assert g.grade_sees_change(run, d, item_id="T1", must_say="friday").status == "fail"
+
+
+def test_t4b_fails_when_the_reader_rewrites_the_record():
+    run = Run()
+    run.calls = [call(0, "mcp__shapa__tasks", {}, "T1 closed - due Friday")]
+    d = {"global": empty_wiki(), "repo": empty_wiki()}
+    d["repo"]["items"]["changed"]["T1"] = {"from": {}, "to": {}}
+    assert "the reading session changed no record" in g.grade_sees_change(run, d, item_id="T1", must_say="friday").missing

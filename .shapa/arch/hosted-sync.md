@@ -81,7 +81,7 @@ The server applies `ops` in order inside one transaction:
 | del, `base_rev` equals `rev`, or record `updated` <= `deleted_at` | tombstone: `accepted` |
 | del, otherwise | `rejected` (a later edit beats a delete) |
 
-- A `baseline` device never syncs: the whole request is 403.
+- An agent device (an OAuth grant, or a `baseline` device) never syncs: the whole request is 403. A sync put carries tags (the learning loop's, `serves:`, a serial) that the agent guards would never see.
 - `results[i]` is `{id, status, rev, new_id?, error?, note?}` for `ops[i]`. Every accepted change takes the next `rev`. An alias another live record holds is dropped, not refused. `note` is set on an `accepted` or `renamed` result when the server stored something other than what the client sent: today only a `stage:0` put from a device that may not set stage 0, stored as `stage-proposed:0` ("stage:0 is the operator's: stored as stage-proposed:0 for review (...)"). The client may print it (the next pull carries the stored tags, so the local record is corrected either way); it is never an error.
 - A put is also `rejected` (checked before anything else) for: a tag list a rule of [[hosted-tags]] refuses (a lookalike of a system tag, two stage markers, `stage:0` or `stage-proposed:0` in a repo wiki, a bad project tag, a task with both or neither owner tag in the global wiki), and a note named `session-instructions` or `response-style` in the global wiki from a device without the delete scope.
 - `changes`: every record with `rev` > request `cursor`, oldest first, plus the current record for each rejected op and each `want` id. A page holds at most 500 records and 8 MB; `more: true` means call again with the returned cursor and no ops.

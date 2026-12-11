@@ -90,13 +90,16 @@ describe("OAuth 2.1", () => {
     expect((await adminFrom(ip, OWNER)).status).toBe(429);
   });
 
-  it("tells the owner everything a granted app can read: skills and global mistakes, never repo nodes", async () => {
+  it("tells the owner what a grant is: full access, the one-time code, the interval, the baseline box; never repo nodes", async () => {
     const clientId = await registerClient("Reader");
     const { challenge } = await pkce();
     const page = await openConsent(authorizeUrl(clientId, challenge));
     expect(page.status).toBe(200);
-    expect(page.html).toContain("your active skills");
-    expect(page.html).toContain("the global mistakes that still carry a lesson");
+    expect(page.html).toContain("full access");
+    expect(page.html).toContain("one-time code");
+    expect(page.html).toContain("every 14 days");
+    expect(page.html).toMatch(/name="totp"[^>]*autocomplete="one-time-code"/);
+    expect(page.html).toMatch(/name="reach" value="baseline"/);
     expect(page.html).not.toMatch(/\bnodes?\b/i);
   });
 

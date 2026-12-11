@@ -101,24 +101,30 @@ def test_an_open_task_is_never_expired_or_deleted_by_the_sweep(g):
     db.close(g, done, "agent")
     backdate(g, 100)
     first = db.sweep(g)
-    assert first.expired == []
+    assert first.deleted_items == []
     second = db.sweep(g, now=datetime.now(timezone.utc) + timedelta(days=1))
-    assert second.expired == [] and second.deleted_items == [done]  # the closed one goes; the open ones stay
+    assert second.deleted_items == [done]  # the closed one goes; the open ones stay
     assert [db.get_item(g, i).status for i in (mine, theirs)] == ["open", "open"]
 
 
-def test_an_expiring_parent_leaves_the_operators_task_open(g):
+def test_an_old_parent_leaves_every_open_child_open(g):
     feature = db.add_item(g, "F", "Old feature")
     job = db.add_item(g, "J", "Old job", parent=feature)
     errand, _ = tasks.add_task(g, "Operator errand under a job", "human", parent=job)
     plain = db.add_item(g, "T", "Plain task under the job", parent=job)
     backdate(g, 100)
-    report = db.sweep(g)
-    assert errand not in report.expired and db.get_item(g, errand).status == "open"
-    assert db.get_item(g, plain).status == "closed"  # an ordinary task goes with its parent
+    db.sweep(g)
     db.sweep(g, now=datetime.now(timezone.utc) + timedelta(days=1))
-    kept = db.get_item(g, errand)
-    assert kept is not None and kept.status == "open" and kept.parent is None
+    assert [db.get_item(g, i).status for i in (feature, job, errand, plain)] == ["open"] * 4  # nothing open expires
+
+
+def test_a_closing_parent_leaves_the_operators_task_open(g):
+    job = db.add_item(g, "J", "Job closed by hand")
+    errand, _ = tasks.add_task(g, "Operator errand under a job", "human", parent=job)
+    plain = db.add_item(g, "T", "Plain task under the job", parent=job)
+    db.close(g, job, "agent")
+    assert db.get_item(g, errand).status == "open" and db.get_item(g, errand).parent is None
+    assert db.get_item(g, plain).status == "closed"  # an ordinary task goes with its parent
 
 
 def test_the_task_list_survives_an_after_merge_sweep_and_the_ledger_sweep_command(wikis, g, capsys):

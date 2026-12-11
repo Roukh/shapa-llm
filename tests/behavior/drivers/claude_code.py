@@ -1,0 +1,235 @@
+"""Driver: a REAL headless Claude Code session (``claude -p``) in a throwaway shapa sandbox.
+
+What makes the session "blank": ``--safe-mode`` drops every customization of the machine's own Claude
+config (its CLAUDE.md, skills, plugins, hooks, MCP servers, agents); the default Claude Code system
+prompt stays. What a normal shapa install adds is then wired back explicitly, from the sandbox only:
+
+- hooks: the ones ``install.sh`` writes (SessionStart bootstrap and ledger hook-start and commit
+  catch-up, UserPromptSubmit fetch and correction and serial, PostToolUse(Bash) ledger hook-posttool,
+  Stop capture and maintain, SubagentStop capture, SessionEnd commit), pointed at the sandbox launcher;
+- the ``shapa`` MCP server (``shapa mcp``) from the sandbox launcher;
+- shapa's own system prompt (core plus the Claude Code adapter, `shapa harness` append mode), added with
+  ``--append-system-prompt-file``.
+
+The agent gets no hint about shapa beyond that. Output is stream-json with hook events; the raw stream
+is kept on disk and is the only evidence the graders read (plus wiki state).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..kit import REPO, Sandbox
+from .neutral import Call, Run, scrub
+
+DEFAULT_MODEL = "claude-sonnet-5-5"
+WIRING_MODEL = "wiring-check-no-such-model"
+# the parent session's identifiers must not leak into a nested one
+_STRIP = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET",
+          "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_CHILD_NOTES_DIR",
+          "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_PID", "CLAUDE_CODE_EXECPATH", "AI_AGENT")
+
+SHAPA_READ = ("mcp__shapa__search", "mcp__shapa__get", "mcp__shapa__tasks", "mcp__shapa__skill_match",
+              "mcp__shapa__skill", "mcp__shapa__projects", "mcp__shapa__project", "mcp__shapa__tags",
+              "mcp__shapa__related", "mcp__shapa__focus", "mcp__shapa__placement", "mcp__shapa__partition")
+
+
+def claude_available() -> str | None:
+    return shutil.which("claude")
+
+
+def hook_settings(sb: Sandbox, enabled: bool = True) -> dict:
+    """The hooks `install.sh` writes, with the sandbox launcher as the shapa command."""
+    if not enabled:
+        return {"hooks": {}}
+    s = str(sb.launcher)
+
+    def h(cmd: str, matcher: str = "") -> dict:
+        return {"matcher": matcher, "hooks": [{"type": "command", "command": cmd, "timeout": 60}]}
+
+    return {"hooks": {
+        "SessionStart": [h(f"{s} bootstrap"), h(f"{s} ledger hook-start"), h(f"{s} commit --hook")],
+        "UserPromptSubmit": [h(f"{s} fetch"), h(f"{s} correction"), h(f"{s} serial --hook")],
+        "PostToolUse": [h(f"{s} ledger hook-posttool", "Bash")],
+        "Stop": [h(f"{s} capture"), h(f"{s} maintain --prune")],
+        "SubagentStop": [h(f"{s} capture")],
+        "SessionEnd": [h(f"{s} commit --hook")],
+    }}
+
+
+def mcp_settings(sb: Sandbox) -> dict:
+    return {"mcpServers": {"shapa": {"command": str(sb.launcher), "args": ["mcp"]}}}
+
+
+def harness_prompt(sb: Sandbox) -> Path:
+    """shapa's composed system prompt for Claude Code (what `shapa harness install` appends)."""
+    import sys
+    sys.path.insert(0, str(REPO))
+    from shapa import harness  # noqa: PLC0415 - the checkout under test
+    p = sb.root / "shapa-harness-prompt.md"
+    p.write_text(harness.render("claude-code"), encoding="utf-8")
+    return p
+
+
+def build_command(sb: Sandbox, *, prompt: str | None, model: str, max_turns: int, max_budget: float,
+                  hooks: bool, harness_prompt_file: Path | None, stream_input: bool) -> list[str]:
+    root = sb.root
+    (root / "settings.json").write_text(json.dumps(hook_settings(sb, hooks)), encoding="utf-8")
+    (root / "mcp.json").write_text(json.dumps(mcp_settings(sb)), encoding="utf-8")
+    allowed = ["Read", "Write", "Edit", "Glob", "Grep", "mcp__shapa",
+               "Bash(shapa:*)", "Bash(git:*)", "Bash(python3:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(mkdir:*)",
+               "Bash(mv:*)", "Bash(pytest:*)", "Bash(python3 -m pytest:*)"]
+    cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-hook-events",
+           "--setting-sources", "project", "--disable-slash-commands",
+           "--settings", str(root / "settings.json"),
+           "--mcp-config", str(root / "mcp.json"), "--strict-mcp-config",
+           "--model", model, "--max-turns", str(max_turns), "--max-budget-usd", str(max_budget),
+           "--permission-mode", "acceptEdits", "--allowedTools", ",".join(allowed),
+           "--no-session-persistence"]
+    if harness_prompt_file is not None:
+        cmd += ["--append-system-prompt-file", str(harness_prompt_file)]
+    if stream_input:
+        cmd += ["--input-format", "stream-json"]
+    elif prompt is not None:
+        cmd += ["--", prompt]
+    return cmd
+
+
+def session_env(sb: Sandbox) -> dict[str, str]:
+    e = sb.env()
+    for k in _STRIP:
+        e.pop(k, None)
+    # the model's Bash resolves `shapa` to the sandbox launcher, never an installed one
+    e["PATH"] = f"{sb.bin}{os.pathsep}{e.get('PATH', '')}"
+    # the machine's own CLAUDE.md files and auto-memory are not part of a blank session
+    e["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1"
+    e["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    # claude keeps its own login: the real config dir is kept, only HOME-relative state is the sandbox's
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        e["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
+    else:
+        e["HOME"] = os.environ["HOME"]
+    return e
+
+
+def _user_line(text: str) -> str:
+    return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
+
+
+def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, out_dir: Path,
+                hooks: bool = True, harness: bool = True, model: str = DEFAULT_MODEL, max_turns: int = 30,
+                max_budget: float = 1.5, timeout: int = 900, init_only: bool = False) -> Run:
+    """Run one session: the first prompt, then each further prompt after the previous turn's result."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if init_only:
+        model = WIRING_MODEL  # the session starts and its hooks run; the first API call fails, billing nothing
+    stream_path = out_dir / f"{label}.stream.jsonl"
+    err_path = out_dir / f"{label}.stderr.txt"
+    hp = harness_prompt(sb) if harness else None
+    multi = len(prompts) > 1
+    cmd = build_command(sb, prompt=prompts[0] if prompts else None, model=model, max_turns=max_turns,
+                        max_budget=max_budget, hooks=hooks, harness_prompt_file=hp, stream_input=multi)
+    started = time.time()
+    with open(err_path, "w", encoding="utf-8") as err:
+        proc = subprocess.Popen(cmd, cwd=str(sb.project_dir(project)), env=session_env(sb), stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=err, text=True, bufsize=1)
+        watchdog = threading.Timer(timeout, proc.kill)
+        watchdog.start()
+        events: list[dict] = []
+        turns_done = 0
+        pending = list(prompts[1:]) if multi else []
+        try:
+            if multi:
+                proc.stdin.write(_user_line(prompts[0]))
+                proc.stdin.flush()
+            else:
+                proc.stdin.close()  # closed stdin: nothing can answer a question
+            with open(stream_path, "w", encoding="utf-8") as raw:
+                for line in proc.stdout:
+                    raw.write(scrub(line))
+                    raw.flush()
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    events.append(ev)
+                    # init_only: a wiring check that stops once the SessionStart hooks have answered,
+                    # before any model output is produced
+                    if init_only and ev.get("type") in ("assistant", "result"):
+                        break
+                    if ev.get("type") == "result":
+                        turns_done += 1
+                        if multi and pending:
+                            proc.stdin.write(_user_line(pending.pop(0)))
+                            proc.stdin.flush()
+                        elif multi:
+                            proc.stdin.close()
+        finally:
+            watchdog.cancel()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    err_path.write_text(scrub(err_path.read_text(encoding="utf-8", errors="replace")), encoding="utf-8")
+    run = parse_stream(events)
+    run.label, run.driver, run.cmd = label, "claude-code", cmd
+    run.stream_path, run.stderr_path = str(stream_path), str(err_path)
+    run.seconds = round(time.time() - started, 1)
+    run.exit_code = proc.returncode
+    return run
+
+
+def parse_stream(events: list[dict]) -> Run:
+    """Stream-json events -> the neutral `Run`: ordered tool calls (with results) and hook outputs."""
+    run = Run(events=events)
+    by_id: dict[str, Call] = {}
+    seq = 0
+    for ev in events:
+        t, st = ev.get("type"), ev.get("subtype")
+        if t == "system" and st == "init":
+            run.session_id = ev.get("session_id", "")
+            run.model = ev.get("model", "")
+            run.tools = list(ev.get("tools") or [])
+            run.mcp_servers = {m.get("name"): m.get("status") for m in ev.get("mcp_servers") or []}
+        elif t == "system" and st in ("hook_started", "hook_response"):
+            run.hooks.append({"seq": seq, "phase": st, "event": ev.get("hook_event"), "name": ev.get("hook_name"),
+                              "exit_code": ev.get("exit_code"), "outcome": ev.get("outcome"),
+                              "output": ev.get("output") or ev.get("stdout") or ""})
+        elif t == "assistant":
+            for b in (ev.get("message") or {}).get("content") or []:
+                if b.get("type") == "tool_use":
+                    c = Call(seq=seq, id=b.get("id", ""), name=b.get("name", ""), input=b.get("input") or {})
+                    run.calls.append(c)
+                    by_id[c.id] = c
+                    seq += 1
+        elif t == "user":
+            content = (ev.get("message") or {}).get("content")
+            if isinstance(content, list):
+                for b in content:
+                    if b.get("type") == "tool_result" and b.get("tool_use_id") in by_id:
+                        c = by_id[b["tool_use_id"]]
+                        c.result = _text(b.get("content"))
+                        c.is_error = bool(b.get("is_error"))
+        elif t == "result":
+            run.results.append({"subtype": st, "is_error": ev.get("is_error"), "num_turns": ev.get("num_turns"),
+                                "cost": ev.get("total_cost_usd"), "terminal_reason": ev.get("terminal_reason")})
+            run.cost = ev.get("total_cost_usd") or run.cost
+        # additional context a hook injected may also arrive as an attachment-style event
+        if t == "attachment" or (t == "system" and st == "hook_additional_context"):
+            run.injected.append({"seq": seq, "event": ev})
+    return run
+
+
+def _text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict))
+    return ""

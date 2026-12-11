@@ -8,7 +8,10 @@ export default defineConfig({
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },
       miniflare: {
-        bindings: { SHAPA_OWNER_KEY: "test-owner-key-0123456789abcdef0123456789" },
+        bindings: {
+          SHAPA_OWNER_KEY: "test-owner-key-0123456789abcdef0123456789",
+          SHAPA_TOTP_KEY: "test-totp-key-0123456789abcdef0123456789",
+        },
       },
     }),
   ],

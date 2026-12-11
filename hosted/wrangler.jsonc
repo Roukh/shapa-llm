@@ -14,6 +14,12 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ShapaStore"] }],
   // OAuth state only (clients, grants, codes, tokens as hashes). No id: `wrangler deploy` creates and binds it.
   "kv_namespaces": [{ "binding": "OAUTH_KV" }],
-  // Set with `wrangler secret put SHAPA_OWNER_KEY` (32+ characters).
-  "secrets": { "required": ["SHAPA_OWNER_KEY"] }
+  // SHAPA_OWNER_KEY: the first factor. SHAPA_TOTP_KEY: encrypts the second factor's seed at rest. Each 32+ characters,
+  // set with `wrangler secret put NAME` (the README's deploy section). Neither is ever in this file.
+  "secrets": { "required": ["SHAPA_OWNER_KEY", "SHAPA_TOTP_KEY"] },
+  // Not set here, on purpose: SHAPA_TOTP_ENROLL = "open" opens the second factor's enrolment window (a first enrolment, or one over a
+  // pending or unreadable seed). Add it to vars for the enrolment, deploy, run `shapa remote totp enroll`, then remove it and deploy.
+  // Days a grant or device token stays trusted before the owner proves themselves again (1 to 90; anything else is 14), and
+  // whether a request from a new country or network forces that earlier ("0" turns the place check off).
+  "vars": { "SHAPA_REVERIFY_DAYS": "14", "SHAPA_PLACE_CHECK": "1" }
 }

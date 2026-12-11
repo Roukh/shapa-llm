@@ -9,8 +9,10 @@ import { registerV1, type App, type AppEnv } from "./api.js";
 import { bearerOf, requireOwnerKey, randomToken, sha256Hex, store, unauthorized } from "./auth.js";
 import { getKit } from "./kit.js";
 import { ApiError, unwrap } from "./errors.js";
-import { resolveBearer } from "./oauth.js";
-import { DeviceOut, ErrorBody, LIMITS, SCOPES, WIKI_KEY_RE } from "./records.js";
+import { currentMeta } from "./meta.js";
+import { dropGrants, resolveBearer } from "./oauth.js";
+import { DeviceOut, ErrorBody, EventOut, LIMITS, SCOPES, WIKI_KEY_RE } from "./records.js";
+import { TOTP_HEADER, otpauthUri } from "./totp.js";
 
 function tooBig(c: { json: (b: unknown, s: 413) => Response }): Response {
   return c.json({ error: { code: "too_large", message: "request body is too large" } }, 413);
@@ -20,7 +22,13 @@ const v1Auth = createMiddleware<AppEnv>(async (c, next) => {
   const token = bearerOf(c.req.raw);
   if (!token) return unauthorized();
   const kit = getKit(c.req.raw);
-  const cred = await resolveBearer(kit.server, c.env, kit.mcpResource, token);
+  let cred;
+  try {
+    cred = await resolveBearer(kit.server, c.env, kit.mcpResource, token);
+  } catch (e) {
+    if (e instanceof ApiError) return unauthorized(e.message);
+    throw e;
+  }
   if (!cred) return unauthorized();
   c.set("cred", cred);
   await next();
@@ -35,8 +43,21 @@ const DeviceCreate = z.object({
   name: z.string().min(1).max(64),
   scopes: z.array(z.enum(SCOPES)).min(1).max(3),
   wikis: z.array(z.string().regex(WIKI_KEY_RE)).max(100).nullable().default(null),
-  reach: z.enum(["full", "baseline"]).default("full").describe("baseline (an agent device): reads stage 0 and writes rules (stage 0 included), notes, tasks, ideas, decisions and files, edits issues and skills, deletes with a survivor (for an agent outside the operator's machine); an OAuth grant is always baseline."),
+  reach: z.enum(["full", "baseline"]).default("full").describe("full: everything the device's scopes allow. baseline: an explicit limit to the stage-0 baseline, for an agent that should read little: it reads stage 0 and writes rules (stage 0 included), notes, tasks, ideas, decisions and files, edits issues and skills, deletes with a survivor."),
 }).openapi("DeviceCreate");
+
+/** The place the owner confirmed, as the device list shows it (`country|network`): a device that waits for a new place to be
+ *  approved is verified again only when the request names exactly that place. */
+const ReverifyIn = z.object({ place: z.string().regex(/^[A-Za-z0-9]{0,8}\|[0-9]{0,12}$/).default("") }).strict();
+
+/** The owner's one-time code, the second factor, for an action that grants or widens access (mint, re-verify, revoke all, a
+ *  new enrolment). It travels in a header so it is never in a URL, a log line or a body schema. A missing code is a 401 that
+ *  uses no attempt; a wrong or used one is counted and the same refusal. */
+async function stepUp(c: { req: { raw: Request }; env: Env }): Promise<void> {
+  const code = c.req.raw.headers.get(TOTP_HEADER);
+  if (!code) throw new ApiError("unauthorized", `a one-time code is required (header ${TOTP_HEADER})`);
+  await unwrap(store(c.env).totpCheck(code, currentMeta()));
+}
 
 /** The public card at `GET /`: what this is and how to connect, nothing stored, no token. */
 export function card(origin: string): string {
@@ -60,15 +81,111 @@ function registerAdmin(app: App): void {
 
   app.openapi(
     createRoute({
-      method: "post", path: "/admin/devices", tags, security, summary: "Mint a device token (shown once)",
+      method: "post", path: "/admin/devices", tags, security, summary: "Mint a device token (shown once). Needs the owner key and a one-time code (header X-Shapa-Totp)",
       request: { body: { content: { "application/json": { schema: DeviceCreate } }, required: true } },
       responses: { 201: j(z.object({ id: z.string(), token: z.string(), name: z.string(), scopes: z.array(z.string()), wikis: z.array(z.string()).nullable(), reach: z.enum(["full", "baseline"]) }), "The device and its token"), ...errs },
     }),
     async (c) => {
       const b = c.req.valid("json");
+      await stepUp(c);
       const secret = randomToken();
-      const d = await unwrap(store(c.env).createDevice({ name: b.name, scopes: b.scopes, wikis: b.wikis, source: "token", tokenHash: await sha256Hex(secret), reach: b.reach }));
+      const d = await unwrap(store(c.env).createDevice({ name: b.name, scopes: b.scopes, wikis: b.wikis, source: "token", tokenHash: await sha256Hex(secret), reach: b.reach }, currentMeta()));
       return c.json({ id: d.id, token: `shp_${d.id}_${secret}`, name: d.name, scopes: d.scopes, wikis: d.wikis, reach: d.reach }, 201);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post", path: "/admin/devices/{id}/reverify", tags, security, summary: "Verify a device again (the owner key and a one-time code): trusted for another interval",
+      request: {
+        params: z.object({ id: z.string().regex(/^[0-9a-f]{16}$/).openapi({ param: { name: "id", in: "path" } }) }),
+        body: { content: { "application/json": { schema: ReverifyIn } }, required: false },
+      },
+      responses: { 200: j(z.object({ device: DeviceOut }), "The device, verified now"), 404: j(ErrorBody, "Unknown device"), 409: j(ErrorBody, "The device is revoked, or waits for a new place that the request did not name"), ...errs },
+    }),
+    async (c) => {
+      const { id } = c.req.valid("param");
+      const place = (c.req.valid("json") as { place?: string } | undefined)?.place ?? "";
+      await stepUp(c);
+      return c.json({ device: await unwrap(store(c.env).reverifyDevice(id, currentMeta(), place)) }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post", path: "/admin/revoke-all", tags, security, summary: "Revoke every device and grant (the owner key and a one-time code)",
+      responses: { 200: j(z.object({ revoked: z.array(z.string()) }), "The devices revoked"), ...errs },
+    }),
+    async (c) => {
+      await stepUp(c);
+      const ids = await unwrap(store(c.env).revokeAll(currentMeta()));
+      const kit = getKit(c.req.raw);
+      await Promise.all(ids.map((id) => dropGrants(kit, c.env, id)));
+      return c.json({ revoked: ids }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "delete", path: "/admin/clients/{id}", tags, security, summary: "Delete an OAuth client and revoke every device it was granted (its live tokens stop at once)",
+      request: { params: z.object({ id: z.string().regex(/^[A-Za-z0-9._~:/-]{1,300}$/).openapi({ param: { name: "id", in: "path" } }) }) },
+      responses: { 200: j(z.object({ revoked: z.array(z.string()) }), "The devices revoked"), ...errs },
+    }),
+    async (c) => {
+      const { id } = c.req.valid("param");
+      const ids = await unwrap(store(c.env).deleteClientDevices(id, currentMeta()));
+      const kit = getKit(c.req.raw);
+      await Promise.all(ids.map((d) => dropGrants(kit, c.env, d)));
+      try {
+        await kit.server.getOAuthApi(c.env).deleteClient(id);
+      } catch {
+        // An unknown client is not an error here: the point is that nothing granted to it works.
+      }
+      return c.json({ revoked: ids }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get", path: "/admin/events", tags, security, summary: "The audit log (90 days): grants, verifications, failures, revocations, deletions, lapses, new places",
+      request: { query: z.object({ limit: z.coerce.number().int().min(1).max(500).default(100), device: z.string().regex(/^[0-9a-f]{16}$/).optional() }) },
+      responses: { 200: j(z.object({ events: z.array(EventOut) }), "Newest first"), ...errs },
+    }),
+    async (c) => {
+      const q = c.req.valid("query");
+      return c.json({ events: await unwrap(store(c.env).listEvents({ limit: q.limit, ...(q.device ? { device: q.device } : {}) })) }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get", path: "/admin/totp", tags, security, summary: "Whether a second factor is enrolled",
+      responses: { 200: j(z.object({ enrolled: z.boolean(), pending: z.boolean(), key_configured: z.boolean() }), "Status (never the seed)"), ...errs },
+    }),
+    async (c) => c.json(await unwrap(store(c.env).totpStatus()), 200),
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post", path: "/admin/totp/enroll", tags, security, summary: "Start enrolling the second factor: returns the seed ONCE. Replacing an active one needs a current code (header X-Shapa-Totp)",
+      responses: { 200: j(z.object({ secret: z.string(), uri: z.string() }), "The seed (base32) and its otpauth URI; confirm with the first code"), ...errs },
+    }),
+    async (c) => {
+      const r = await unwrap(store(c.env).totpEnroll(currentMeta(), c.req.raw.headers.get(TOTP_HEADER) ?? ""));
+      c.header("Cache-Control", "no-store");
+      return c.json({ secret: r.secret, uri: otpauthUri(r.secret, new URL(c.req.url).host) }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post", path: "/admin/totp/confirm", tags, security, summary: "Finish enrolment with the first one-time code",
+      request: { body: { content: { "application/json": { schema: z.object({ code: z.string().max(16) }) } }, required: true } },
+      responses: { 200: j(z.object({ enrolled: z.literal(true) }), "Enrolled"), ...errs },
+    }),
+    async (c) => {
+      await unwrap(store(c.env).totpConfirm(c.req.valid("json").code, currentMeta()));
+      return c.json({ enrolled: true as const }, 200);
     },
   );
 
@@ -88,15 +205,9 @@ function registerAdmin(app: App): void {
     }),
     async (c) => {
       const { id } = c.req.valid("param");
-      const device = await unwrap(store(c.env).revokeDevice(id));
+      const device = await unwrap(store(c.env).revokeDevice(id, currentMeta()));
       // The device row already refuses its OAuth tokens; also drop the grants so they cannot refresh.
-      const api = getKit(c.req.raw).server.getOAuthApi(c.env);
-      try {
-        const grants = await api.listUserGrants(id);
-        await Promise.all(grants.items.map((g) => api.revokeGrant(g.id, id)));
-      } catch {
-        // Best effort: the revoked device row is what enforces revocation.
-      }
+      await dropGrants(getKit(c.req.raw), c.env, id);
       return c.json({ device }, 200);
     },
   );

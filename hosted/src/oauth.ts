@@ -3,10 +3,13 @@
 // A token issued after the owner approves a client carries a device id; like a device token it is
 // resolved to a live device row on every request, so revoking the device refuses it at once.
 
-import { OAuthAuthorizationServer, OAuthResourceServer, type OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
-import { resolveDeviceBearer, store } from "./auth.js";
+import { OAuthAuthorizationServer, OAuthError, OAuthResourceServer, type OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
+import { liveCred, resolveDeviceBearer, store } from "./auth.js";
+import { ApiError } from "./errors.js";
+import { currentMeta } from "./meta.js";
 import { SCOPES } from "./records.js";
 import type { Cred } from "./store.js";
+import { ACCESS_TOKEN_TTL_S, REFRESH_MAX_AGE_S } from "./verify.js";
 
 export interface AuthProps extends Record<string, unknown> {
   cred: Cred;
@@ -42,12 +45,27 @@ export function oauthKit(
     tokenEndpoint: "/token",
     clientRegistrationEndpoint: "/register",
     scopesSupported: [...SCOPES],
+    // An access token lives an hour; a refresh token rotates on every use and the grant ends 14 days after the sign-in
+    // however often it is refreshed (a fixed lifetime, never an idle one: using it does not extend it).
+    accessTokenTTL: ACCESS_TOKEN_TTL_S,
+    refreshTokenTTL: REFRESH_MAX_AGE_S,
+    // Every code exchange and every refresh asks the store again: a revoked grant, a lapsed verification and a new place
+    // end the grant here (`invalid_grant` also revokes it in the provider), so a client must sign in again.
+    tokenExchangeCallback: async (options) => {
+      const r = await store(options.env).checkGrant(options.userId, currentMeta());
+      if (!r.ok) throw new OAuthError("invalid_grant", { description: r.message });
+    },
   });
   const mcp = new OAuthResourceServer<Env, AuthProps>({
     resourceMetadata: { resource: mcpResource, authorization_servers: [origin], resource_name: "shapa" },
     validateToken: (env) => async (resource, token) => {
-      const cred = await resolveBearer(server, env, resource, token);
-      return cred ? { props: { cred }, audience: resource } : null;
+      try {
+        const cred = await resolveBearer(server, env, resource, token);
+        return cred ? { props: { cred }, audience: resource } : null;
+      } catch (e) {
+        if (e instanceof ApiError) throw new OAuthError("invalid_token", { description: e.message });
+        throw e;
+      }
     },
     handler: { fetch: (request, env, ctx) => mcpHandler(request, env, ctx) },
   });
@@ -58,7 +76,8 @@ export function oauthKit(
 }
 
 /** A bearer token to a store credential: a device token, or an OAuth access token for the MCP
- * resource. Returns null unless the device behind it is live (so revocation takes effect now). */
+ * resource. Returns null unless the device behind it is live and verified (so revocation takes effect now), and throws
+ * the reason (`ApiError` 401) when the owner can fix it by verifying again. */
 export async function resolveBearer(
   server: OAuthAuthorizationServer<Env>, env: Env, resource: string, token: string,
 ): Promise<Cred | null> {
@@ -66,8 +85,17 @@ export async function resolveBearer(
   const t = await server.validateToken<{ deviceId?: string }>(resource, token, env);
   const id = t?.props?.deviceId;
   if (typeof id !== "string") return null;
-  const cred: Cred = { device: id };
-  const who = await store(env).whoami(cred);
-  return who.ok ? cred : null;
+  return liveCred(env, { device: id, meta: currentMeta() });
+}
+
+/** Drop a device's OAuth grants so it cannot refresh (best effort: the revoked device row is what refuses its tokens at once). */
+export async function dropGrants(kit: OAuthKit, env: Env, deviceId: string): Promise<void> {
+  const api = kit.server.getOAuthApi(env);
+  try {
+    const grants = await api.listUserGrants(deviceId);
+    await Promise.all(grants.items.map((g) => api.revokeGrant(g.id, deviceId)));
+  } catch {
+    // Nothing to drop, or KV is unwell: the device row still refuses every token.
+  }
 }
 
