@@ -179,20 +179,23 @@ def test_the_mempm_block_has_the_same_heading_keys_order_and_limits():
     share = re.search(r"\bconst MEMPM_SHARE\s*=\s*([\d.]+)\s*;", _ts_files())
     assert share and float(share.group(1)) == bootstrap.MEMPM_SHARE
     assert _list("NOT_A_LESSON") == list(bootstrap.NOT_A_LESSON)
-    assert consts["PRINCIPLE"] == "principle" and "principle" in db.LEARNING_TAGS
+    assert "principle" in db.LEARNING_TAGS
 
 
-def test_the_rules_a_session_start_reads_are_bounded_and_ordered_alike_on_both_sides():
-    """Every live rule in scope loads (operator, 2026-12-11): the bound of one read, and the order the other rules follow
-    the stage-0 rules and the principles in, are the same text on both sides."""
-    assert re.search(r"export const RULE_READ = 2 \* MEMPM_MAX\.P;", _ts_files())
-    assert bootstrap.RULE_READ == 2 * bootstrap.MEMPM_MAX["P"]
+def test_the_session_start_and_the_reload_load_stage_zero_rules_only_alike_on_both_sides():
+    """The session start and the reload load the stage-0 rules and no other rule or mistake (operator, 2026-12-11, shapa M68,
+    J275, F45): every other record reaches the agent by scope. Neither side keeps the old every-live-rule reads or the
+    reload's extra rules, and the line that says how the rest loads is the same sentence on both sides."""
     ts = _ts_files()
     py = (SRC.parent.parent / "shapa" / "bootstrap.py").read_text(encoding="utf-8")
-    order = ["the rules of the repo wiki the request names", "the global rules tagged", "the staged global rules", "the newest of the other global rules"]
-    assert all(x in ts for x in order)
-    assert all(x in py for x in ("repo\n    wiki's own rules", "the global rules tagged for the project", "the staged global rules", "newest of the other global rules"))
-    assert "project:" in ts and bootstrap.db.PROJECT_PREFIX == "project:"
+    assert _consts()["SCOPE_NOTE"] == bootstrap.SCOPE_NOTE
+    flat = lambda text: " ".join(text.replace("*", " ").replace("//", " ").split())  # noqa: E731 - comment markers and line breaks do not matter
+    assert "the stage-0 rules alone, no memories" in flat(ts)
+    assert "the stage-0 rules alone, no memories" in flat(py)
+    for old in ("RULE_COUNT_CAP", "globalRuleTotal", "newestIssues", "RULE_READ", "newestRules"):
+        assert old not in ts, old
+    for old in ("_global_rules", "_lesson_issues", "ENGINE_SOURCES", "RULE_READ", "_project_rules", "_repo_rules"):
+        assert old not in py, old
 
 
 def test_the_same_subject_test_an_agents_supersede_passes_is_the_same_on_both_sides():

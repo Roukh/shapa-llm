@@ -15,14 +15,15 @@ HOOK = "shapa.scope"
 
 @pytest.fixture
 def w(wikis):
-    """Rules in the global and the repo wiki, a service folder with its own shapa.toml, and the hook payload builder."""
+    """Rules in the global and the repo wiki, a service folder marked by a .shapa.toml, and the hook payload builder."""
     wikis.g = wikis.conn(wikis.global_wiki)
     wikis.r = wikis.conn(wikis.wiki)
     (wikis.repo / "hosted" / "src").mkdir(parents=True)
     (wikis.repo / "apps" / "api" / "lib").mkdir(parents=True)
-    (wikis.repo / "apps" / "api" / "shapa.toml").write_text('[service]\nname = "Billing-API"\n', encoding="utf-8")
+    (wikis.repo / "apps" / "api" / ".shapa.toml").write_text("", encoding="utf-8")
     (wikis.repo / "apps" / "web").mkdir(parents=True)
-    (wikis.repo / "apps" / "web" / "shapa.toml").write_text("not = [valid toml", encoding="utf-8")
+    (wikis.repo / "apps" / "web" / "shapa.toml").write_text("not a service marker", encoding="utf-8")
+    (wikis.repo / ".shapa.toml").write_text("", encoding="utf-8")   # a repo-root file is no service
     yield wikis
     wikis.g.close()
     wikis.r.close()
@@ -79,28 +80,29 @@ def test_a_path_is_its_folders_and_the_nearest_service(w):
     s = scope.scopes_of_call("Edit", {"file_path": str(w.repo / "hosted" / "src" / "tags.ts")}, str(w.repo))
     assert (s.actions, s.folders, s.services) == (["build"], ["hosted/src", "hosted"], [])
     s = scope.scopes_of_call("Read", {"file_path": "apps/api/lib/x.py"}, str(w.repo))  # relative to the cwd
-    assert (s.actions, s.folders, s.services) == ([], ["apps/api/lib", "apps/api", "apps"], ["billing-api"])
+    assert (s.actions, s.folders, s.services) == ([], ["apps/api/lib", "apps/api", "apps"], ["api"])
     s = scope.scopes_of_call("Grep", {"path": str(w.repo / "hosted")}, str(w.repo))     # a search path is a folder itself
     assert s.folders == ["hosted"]
     s = scope.scopes_of_call("Read", {"file_path": "README.md"}, str(w.repo))
     assert not s
-    # a service file that is no TOML is no service; the folder still counts
+    # a folder with no .shapa.toml (only the old shapa.toml name) is no service; the folder still counts
     s = scope.scopes_of_call("Read", {"file_path": "apps/web/index.ts"}, str(w.repo))
     assert s.services == [] and s.folders == ["apps/web", "apps"]
 
 
-def test_a_service_name_that_is_no_slug_or_a_symlinked_file_is_no_service(w):
-    (w.repo / "apps" / "bad").mkdir()
-    (w.repo / "apps" / "bad" / "shapa.toml").write_text('[service]\nname = "../../etc"\n', encoding="utf-8")
-    assert scope.service_of("apps/bad/x.py", w.repo) is None
+def test_a_service_is_the_folder_with_a_dot_shapa_toml_and_nothing_in_the_file_is_read(w):
+    (w.repo / "apps" / "named").mkdir()
+    (w.repo / "apps" / "named" / ".shapa.toml").write_text('[service]\nname = "stolen"\n', encoding="utf-8")
+    assert scope.service_of("apps/named/x.py", w.repo) == "named"            # the folder names it, the file is not read
+    (w.repo / "apps" / "Bad Name!").mkdir()
+    (w.repo / "apps" / "Bad Name!" / ".shapa.toml").write_text("", encoding="utf-8")
+    assert scope.service_of("apps/Bad Name!/x.py", w.repo) is None           # a name that is no slug
     (w.repo / "apps" / "link").mkdir()
     outside = w.tmp / "outside.toml"
-    outside.write_text('[service]\nname = "stolen"\n', encoding="utf-8")
-    os.symlink(outside, w.repo / "apps" / "link" / "shapa.toml")
-    assert scope.service_of("apps/link/x.py", w.repo) is None
-    (w.repo / "apps" / "big").mkdir()
-    (w.repo / "apps" / "big" / "shapa.toml").write_text("# " + "x" * 70000 + '\n[service]\nname = "big"\n', encoding="utf-8")
-    assert scope.service_of("apps/big/x.py", w.repo) == "big"  # too big to read: the folder's name, not the file's
+    outside.write_text("", encoding="utf-8")
+    os.symlink(outside, w.repo / "apps" / "link" / ".shapa.toml")
+    assert scope.service_of("apps/link/x.py", w.repo) is None                # a symlinked marker is no marker
+    assert scope.service_of("top.py", w.repo) is None                        # the repo-root .shapa.toml is no service
 
 
 @pytest.mark.parametrize("path", ["/etc/passwd", "../outside/x.py", "hosted/../../x.py", "", "a\x00b", None, 7, "/"])
@@ -129,17 +131,17 @@ def test_the_records_tagged_for_a_scope_load_and_the_others_do_not(w):
     other, _ = db.add_row(w.g, "R", "Never test on friday", "", tags=["action:test"])
     plain, _ = db.add_row(w.g, "R", "A rule with no scope", "")
     base, _ = db.add_row(w.g, "R", "Baseline rule scoped", "", tags=["action:build", "stage:0"], privileged=True)
-    mem, _ = db.add_row(w.r, "M", "The api service uses retries", "details", tags=["service:billing-api", "stage:2"])
+    mem, _ = db.add_row(w.r, "M", "The api service uses retries", "details", tags=["service:api", "stage:2"])
     folder, _ = db.add_row(w.r, "R", "Keep hosted/src files small", "", tags=["folder:hosted"])
     issue, _ = db.add_row(w.g, "I", "A mistake", "")
-    out = scope.load(config.wiki_roots(str(w.repo)), scope.Scopes(["build"], ["billing-api"], ["hosted/src", "hosted"]))
+    out = scope.load(config.wiki_roots(str(w.repo)), scope.Scopes(["build"], ["api"], ["hosted/src", "hosted"]))
     assert out["count"] == 3 and out["pages"] == 1 and out["page"] == 1
     assert set(out["ids"]) == {scoped, mem, folder}
     assert "Run the build before you push" in out["text"] and "| Why: a broken build blocks everyone." in out["text"]
     for left_out in (other, plain, base, issue):
         assert f"[{left_out} " not in out["text"]
     assert out["text"].startswith(scope.OPEN) and out["text"].endswith(scope.CLOSE)
-    assert "SCOPE action:build service:billing-api folder:hosted/src folder:hosted: 3 records, page 1 of 1" in out["text"]
+    assert "SCOPE action:build service:api folder:hosted/src folder:hosted: 3 records, page 1 of 1" in out["text"]
     assert scope.MORE not in out["text"]
 
 
@@ -218,6 +220,41 @@ def test_a_scope_loads_once_per_session_and_a_new_session_or_subagent_gets_it_ag
     assert "Check the hosted folder first" in run_hook(payload(w, "Read", {"file_path": "hosted/a.ts"}, session="s2"))
     assert "Check the hosted folder first" in run_hook(payload(w, "Read", {"file_path": "hosted/a.ts"}, agent_id="sub1"))
     assert run_hook(payload(w, "Read", {"file_path": "hosted/a.ts"}, agent_id="sub1")) == ""
+
+
+def test_a_compaction_makes_the_next_call_deliver_every_loaded_scope_again_in_full(w, monkeypatch):
+    from shapa import metrics
+
+    db.add_row(w.g, "R", "Check the hosted folder first", "", tags=["folder:hosted"])
+    db.add_row(w.g, "R", "Run the typecheck before the tests", "", tags=["action:test"])
+    read = payload(w, "Read", {"file_path": str(w.repo / "hosted" / "src" / "a.ts")})
+    assert "Check the hosted folder first" in run_hook(read)
+    assert "Run the typecheck" in run_hook(payload(w, "Bash", {"command": "pytest -q"}))
+    assert run_hook(read) == "" and run_hook(payload(w, "Bash", {"command": "pytest -q"})) == ""
+    scope.rearm(metrics.home_of(config.wiki_roots(str(w.repo))), "s1")             # the context was compacted
+    after = run_hook(payload(w, "Bash", {"command": "git status"}))                 # a call that touches no scope still delivers
+    assert after == ""                                                              # (no scope on the call: nothing yet)
+    again = run_hook(payload(w, "Bash", {"command": "pytest -q"}))                  # the next scoped call brings back BOTH
+    assert "Run the typecheck" in again and "Check the hosted folder first" in again
+    assert run_hook(payload(w, "Bash", {"command": "pytest -q"})) == ""             # and only once
+    assert run_hook(read) == ""
+
+
+def test_a_compaction_reload_rearms_the_scopes_of_that_session_only(w):
+    from shapa import metrics, reload
+
+    db.add_row(w.g, "R", "Check the hosted folder first", "", tags=["folder:hosted"])
+    run_hook(payload(w, "Read", {"file_path": "hosted/src/a.ts"}, session="s1"))
+    run_hook(payload(w, "Read", {"file_path": "hosted/src/a.ts"}, session="s2"))
+    db.add_row(w.g, "R", "Stage zero rule", "", privileged=True, tags=["stage:0"])
+    home = metrics.home_of(config.wiki_roots(str(w.repo)))
+    built = reload.build(str(w.repo), "compact")
+    assert reload.record(home, "s1", "compact", built, harness="claude-code", roots=config.wiki_roots(str(w.repo)))
+    assert "Check the hosted folder first" in run_hook(payload(w, "Read", {"file_path": "hosted/src/b.ts"}, session="s1"))
+    assert run_hook(payload(w, "Read", {"file_path": "hosted/src/b.ts"}, session="s2")) == ""   # another session keeps its marks
+    # a reload that is not a compaction leaves them
+    assert reload.record(home, "s2", "task", built, harness="claude-code", roots=config.wiki_roots(str(w.repo)))
+    assert run_hook(payload(w, "Read", {"file_path": "hosted/src/b.ts"}, session="s2")) == ""
 
 
 def test_a_record_for_two_active_scopes_loads_once(w):

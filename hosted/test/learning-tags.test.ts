@@ -22,13 +22,15 @@ describe("the learning loop's tags are system tags", () => {
 
     expect((await tagsOf(token, `?wiki=${w}`)).map((x) => x.tag)).toEqual([topic]);
     expect((await tagsOf(token, `?wiki=${w}&system=1`)).map((x) => x.tag)).toEqual(expect.arrayContaining([topic, ...PRINCIPLE_TAGS]));
-    // R1 is churned (it needs enforcement, not rewording): it is no principle for the ranking, but it is a live rule, so it loads
-    // after the principles. A principle that is not churned prints as a P entry: its summary, never a tag.
+    // R1 is churned (it needs enforcement, not rewording) and R2 is a plain principle: both are live rules, stored with their tags. Neither
+    // the session start nor a reload prints them (M68, J275, F45: stage 0 alone; the rest loads by scope), and no tag is ever printed.
     const live = await sync(token, w, { ops: [put(row("R2", "Run the formatter first", { tags: PRINCIPLE_TAGS.filter((t) => t !== "churn") }))] });
     expect(live.body.results[0].status).toBe("accepted");
-    const session = await sessionText(token, { wiki: w });
-    expect(mempmIn(session).P.map((e) => e[2])).toEqual(["Run the formatter first", "Install with npm in a worktree"]);
-    for (const t of PRINCIPLE_TAGS) expect(JSON.stringify(mempmIn(session)), t).not.toContain(t);
+    expect(mempmIn(await sessionText(token, { wiki: w })).P).toEqual([]);
+    const session = await sessionText(token, { wiki: w, reload: true, trigger: "task" });
+    expect(mempmIn(session).P).toEqual([]);
+    for (const t of PRINCIPLE_TAGS) expect(session, t).not.toContain(`"${t}"`);
+    expect(JSON.stringify((await get(rec(w, "/R2"), token)).body)).toContain("Run the formatter first");
   });
 
   it("refuses a lookalike of a learning tag, and still takes the exact words as ordinary topics where they are not the tag", async () => {
@@ -42,20 +44,18 @@ describe("the learning loop's tags are system tags", () => {
   });
 });
 
-describe("a wiki keeps every principle (no count cap): the session text loads a bounded part and says what it left out", () => {
-  it("syncs more than 60 principles in, prints the newest ones, and counts the rest in the cut note", async () => {
+describe("a wiki keeps every principle (no count cap): none is printed by the session start or a reload", () => {
+  it("syncs more than 60 principles in and keeps each one, while the start and the reload carry stage 0 alone", async () => {
     const { token, w } = await setup();
     const ops = Array.from({ length: 180 }, (_, i) => put(row(`R${100 + i}`, `Principle number ${i} says keep the plan in step`, { tags: ["principle"] })));
     for (let i = 0; i < ops.length; i += 60) {
       const r = await sync(token, w, { ops: ops.slice(i, i + 60) });
       expect(r.body.results.every((x: { status: string }) => x.status === "accepted")).toBe(true);
     }
-    const session = await sessionText(token, { wiki: w, budget: 40_000 });
-    const p = mempmIn(session).P;
-    expect(p.length).toBeGreaterThan(60); // past the old cap of 60
-    expect(p.length).toBeLessThanOrEqual(130); // the load cap (MEMPM_MAX.P)
-    const cut = /MEMPM CUT: left out (\d+) rules \(P\)/.exec(session);
-    expect(cut, session.slice(-600)).not.toBeNull();
-    expect(Number(cut![1]) + p.length).toBe(180);
+    for (const id of ["R100", "R279"]) expect((await get(rec(w, `/${id}`), token)).status).toBe(200);
+    expect(mempmIn(await sessionText(token, { wiki: w, budget: 40_000 })).P).toEqual([]);
+    const session = await sessionText(token, { wiki: w, reload: true, trigger: "task" });
+    expect(mempmIn(session).P).toEqual([]);
+    expect(session).not.toContain("MEMPM CUT");   // nothing was left out of a list that never held them
   });
 });

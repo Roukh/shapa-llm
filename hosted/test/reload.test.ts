@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MEMPM_MAX, RELOAD_BUDGET, RELOAD_HEAD, RELOAD_LINE, RELOAD_SKILLS, SKILL_GATE } from "../src/instructions.js";
+import { MEMPM_MAX, RELOAD_BUDGET, RELOAD_HEAD, RELOAD_LINE, RELOAD_SKILLS, SCOPE_NOTE, SKILL_GATE } from "../src/instructions.js";
 import { OWNER, TS, freshKey, put, rec, row, send, setup, sync, uidOf, wiki } from "./helpers.js";
 import { mempmIn, sessionText, tool } from "./mcp-helpers.js";
 
@@ -45,26 +45,34 @@ describe("session_start with reload", () => {
     const s = await seed(token, w);
     const text = await reload(token, { wiki: w });
     expect(text).toContain(RELOAD_HEAD.replace("{trigger}", "task"));
-    expect(mine(text, s.p)).toEqual([s.text.zero, s.text.principle, s.text.repo, s.text.project]);
+    expect(mine(text, s.p)).toEqual([s.text.zero]);                  // stage 0 alone: the rest loads by scope
+    expect(text).not.toContain(s.text.principle);
+    expect(text).not.toContain(s.text.repo);
+    expect(text).not.toContain(s.text.project);
     expect(text).not.toContain(s.text.staged);
     expect(text).not.toContain(s.text.plain);
     expect(text).not.toContain(`${s.p} a stage-0 memory`);
     expect(text).not.toContain("Fetch on demand");
     expect(mempmIn(text).M).toEqual([]);
+    expect(text).toContain(SCOPE_NOTE);
     expect(text).toContain(SKILL_GATE);
     expect(text).toContain("WRITE BACK: call `save`");
     expect(text.length).toBeLessThanOrEqual(RELOAD_BUDGET);
   });
 
-  it("is smaller than the ordinary session text on the same wiki, and the ordinary text says when to reload", async () => {
+  it("carries the stage-0 rules alone, like the ordinary start, and both say how the rest loads", async () => {
     const { token, w } = await setup();
     const s = await seed(token, w);
     const full = await sessionText(token, { wiki: w });
     const lean = await reload(token, { wiki: w });
     expect(full).toContain(RELOAD_LINE);
     expect(lean).not.toContain(RELOAD_LINE);
-    expect(full).toContain(s.text.plain);
-    expect(lean.length).toBeLessThan(full.length);
+    // the start and the reload both carry stage 0 alone (M68, J275, F45): the principles, the repo's rules and the project's own load by scope
+    expect(mine(full, s.p)).toEqual([s.text.zero]);
+    expect(full).not.toContain(s.text.plain);
+    expect(mine(lean, s.p)).toEqual([s.text.zero]);
+    expect(full).toContain(SCOPE_NOTE);
+    expect(lean).toContain(SCOPE_NOTE);
   });
 
   it("names the skills the task text matches, and none when no word matches", async () => {
@@ -93,10 +101,9 @@ describe("session_start with reload", () => {
     const [second, first] = lines;                                   // newest first
     expect(first!.detail).toMatch(/ compact wiki \S+ \d+ rules: /);
     expect(second!.detail).toMatch(/ task wiki \S+ \d+ rules: /);
-    for (const k of [1, 2, 3]) expect(first!.detail).toMatch(new RegExp(`global/${s.id(k)}@\\d+`));
-    expect(first!.detail).toMatch(new RegExp(`${w}/R1@\\d+`));
-    expect(first!.detail).not.toContain(s.id(4));                    // the staged rule and the plain one are not loaded
-    expect(first!.detail).not.toContain(s.id(5));
+    expect(first!.detail).toMatch(new RegExp(`global/${s.id(1)}@\\d+`));
+    for (const k of [2, 3, 4, 5]) expect(first!.detail).not.toContain(s.id(k));   // only stage 0 is loaded
+    expect(first!.detail).not.toContain(`${w}/R1@`);
   });
 
   it("a rule edited between two reloads shows a different revision in the log", async () => {
@@ -114,19 +121,6 @@ describe("session_start with reload", () => {
     expect(Number(after)).toBeGreaterThan(Number(before));
   });
 
-  it("cuts to its budget whole and says so", async () => {
-    const { token, w } = await setup();
-    await seed(token, w);
-    const ops = Array.from({ length: 150 }, (_, i) => ruleRow(`R${i + 1}`, `Repo rule number ${String(i).padStart(4, "0")}: ` + "name tests by behavior ".repeat(4)));
-    for (let i = 0; i < ops.length; i += 75) expect((await sync(token, w, { ops: ops.slice(i, i + 75) })).status).toBe(200);
-    const text = await reload(token, { wiki: w, budget: 40_000 });
-    expect(text.length).toBeLessThanOrEqual(RELOAD_BUDGET);
-    expect(text).toContain("MEMPM CUT: left out");
-    const n = mempmIn(text).P.length;
-    expect(n).toBeGreaterThan(0);
-    expect(n).toBeLessThanOrEqual(MEMPM_MAX.P);
-  });
-
   it("works for a baseline device, which reloads stage 0 only, and logs it", async () => {
     const { token, w } = await setup();
     const s = await seed(token, w);
@@ -135,6 +129,20 @@ describe("session_start with reload", () => {
     const text = await reload(made.body.token, { wiki: w });
     expect(mine(text, s.p)).toEqual([s.text.zero]);
     expect((await events(made.body.id)).filter((e) => e.event === "reload")).toHaveLength(1);
+  });
+
+  it("cuts to its budget whole and says so", async () => {
+    const { token, w } = await setup();
+    await seed(token, w);
+    // stage-0 rules fill the 6,000-character baseline, more than the 5,000-character reload leaves room for
+    const ops = Array.from({ length: 40 }, (_, i) => ruleRow(`R${7000 + i}`, `Zero rule ${String(i).padStart(3, "0")}: ` + "name tests by behavior ".repeat(5), ["stage:0"]));
+    for (let i = 0; i < ops.length; i += 20) expect((await sync(token, "global", { ops: ops.slice(i, i + 20) })).status).toBe(200);
+    const text = await reload(token, { wiki: w, budget: 40_000 });
+    expect(text.length).toBeLessThanOrEqual(RELOAD_BUDGET);
+    expect(text).toContain("MEMPM CUT: left out");
+    const n = mempmIn(text).P.length;
+    expect(n).toBeGreaterThan(0);
+    expect(n).toBeLessThanOrEqual(MEMPM_MAX.P);
   });
 
   it("logs at most thirty reloads of one device a minute, and still answers every call", async () => {

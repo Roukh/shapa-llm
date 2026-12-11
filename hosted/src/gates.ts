@@ -155,6 +155,9 @@ export interface GateIn {
   /** An agent device (baseline reach) writes a rule: its `stage:0` is stored as written (the personal-data gate and the
    *  baseline budget still apply to it, and `budgetProblem` is the caller's). Never true for a sync put. */
   agent?: boolean;
+  /** A full agent device edits a stored stage-0 RULE (`reach.mayEditBaseline`): it keeps the tag `stage:0` and no other change of
+   *  stage is made. Never true for a sync put. */
+  baselineEdit?: boolean;
 }
 export type GateOut = { tags: string[]; notice?: string } | { error: string };
 
@@ -163,7 +166,10 @@ export type GateOut = { tags: string[]; notice?: string } | { error: string };
 export function gateStage(g: GateIn): GateOut {
   if (g.kind === "N") return { tags: [...g.next] };
   if (g.privileged) return { tags: [...g.next] };
-  if (g.stored && hasBaseline(g.stored)) return { error: BASELINE_EDIT_REFUSAL };
+  if (g.stored && hasBaseline(g.stored)) {
+    if (g.baselineEdit && g.kind === "R") return hasBaseline(g.next) ? { tags: [...g.next] } : { error: "an agent device keeps a stage-0 rule at stage 0 (the operator takes a rule out of the baseline with `shapa stage`)" };
+    return { error: BASELINE_EDIT_REFUSAL };
+  }
   if (!hasBaseline(g.next)) return { tags: [...g.next] };
   if (g.agent && g.kind === "R") return { tags: [...g.next] };
   const tags = normTags([...g.next.filter((t) => t !== BASELINE_TAG), PROPOSED_TAG]);
@@ -182,12 +188,13 @@ export function baselineCost(kind: Kind, tags: readonly string[], data: Record<s
   return chars(data["summary"]);
 }
 
-/** The refusal when putting `n` at stage 0 would take the global wiki's baseline past the budget, else null. */
-export function budgetProblem(repo: Repo, wiki: string, n: Normalized): string | null {
+/** The refusal when putting `n` at stage 0 would take the global wiki's baseline past the budget, else null. `replaced` are the ids
+ *  of the stage-0 rules the write retires (a supersede): they leave the baseline with it, so they do not count against it. */
+export function budgetProblem(repo: Repo, wiki: string, n: Normalized, replaced: readonly string[] = []): string | null {
   if (wiki !== "global" || !hasBaseline(n.tags) || !stagedKind(n.kind, n.tags)) return null;
   let held = 0;
   for (const s of baselineSet(repo.raw, wiki)) {
-    if (s.uid === n.uid || s.id === n.id) continue;
+    if (s.uid === n.uid || s.id === n.id || replaced.includes(s.id)) continue;
     held += baselineCost(s.kind, s.tags, s.data);
   }
   const need = baselineCost(n.kind, n.tags, n.data);

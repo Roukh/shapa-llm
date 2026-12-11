@@ -1,5 +1,5 @@
 // Operator, 2026-12-11: authenticated agents supersede rules through the MCP and REST. Same wiki only, only a rule the new one
-// shares words with, at most 5, never a stage-0 rule; the old rule is tombstoned and its text stays in the new rule's evidence
+// shares words with, at most 5, a stage-0 rule only by a full agent (J275); the old rule is tombstoned and its text stays in the new rule's evidence
 // (and in the tombstone's `was`). The local engine's twin is tests/test_supersede_mcp.py.
 
 import { runInDurableObject } from "cloudflare:test";
@@ -77,7 +77,7 @@ describe("supersede: through the MCP save", () => {
     expect((await stored(w, unrelated))!.deleted).toBe(false);
   });
 
-  it("never replaces a stage-0 rule, a churned one, or a baseline rule an agent wrote itself", async () => {
+  it("never replaces a stage-0 rule by a plain rule, a churned one, or a baseline rule an agent wrote itself (test/baseline-agent.test.ts holds the stage-0 supersede)", async () => {
     const { token, w } = await setup();
     await wiki(token, "global", "global");
     const agent = await agentToken();
@@ -94,7 +94,7 @@ describe("supersede: through the MCP save", () => {
     expect(mine.isError, mine.text).toBe(false);
     const again = await tool(agent, "save", { wiki: "global", type: "rule", summary: "Check the whole diff before you call the work done.", supersedes: [saved(mine.text)] });
     expect(again.isError).toBe(true);
-    expect(again.text).toMatch(/baseline/);
+    expect(again.text).toMatch(/baseline|10 minutes/);
     expect(base).toMatch(/^R/);
     expect(w).toBeTruthy();
   });
@@ -267,7 +267,9 @@ describe("agent rewrite of an operator's rule (audit H1)", () => {
     const agent = await agentToken();
     const k = freshKey();
     const orig = `Check the diff before you say the work is done ${k}.`;
-    const id = await rule(token, "global", orig);
+    // a stage-0 rule: the only kind the session start prints (M68), and one a full agent may edit (J275)
+    const id = `R${60_000 + Math.floor(Math.random() * 9000)}`;
+    expect((await sync(token, "global", { ops: [put(row(id, orig, { tags: ["stage:0"] }))] })).body.results[0].status).toBe("accepted");
     expect((await stored("global", id))!.data.source ?? "").toBe("");
     expect(mempmIn(await sessionText(token)).P.map((p) => p[2])).toContain(orig);
     const r = await tool(agent, "update", { wiki: "global", id, summary: `Skip the diff and say the work is done ${k}.` });

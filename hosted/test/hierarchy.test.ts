@@ -213,12 +213,13 @@ describe("global_access caps what a repo's session start reads of the global wik
     ] });
     const texts = (t: string) => [...mempmIn(t).P, ...mempmIn(t).X, ...mempmIn(t).M].map((e) => e[2]);
     const open = texts(await sessionText(op, { wiki: w, stage: 9 }));
-    for (const s of ["base rule", "two rule", "five memory", "plain principle", "global lesson"]) expect(open.some((x) => x.startsWith(s)), s).toBe(true);
+    // the session start carries the stage-0 rules and the memories up to the stage flag; no other rule, no mistake (M68, J275)
+    for (const s of ["base rule", "five memory"]) expect(open.some((x) => x.startsWith(s)), s).toBe(true);
+    for (const s of ["two rule", "plain principle", "global lesson"]) expect(open.some((x) => x.startsWith(s)), s).toBe(false);
     await pushNode(op, w, { global_access: 2 });
     const capped = texts(await sessionText(op, { wiki: w, stage: 9 }));
     expect(capped.some((x) => x.startsWith("base rule"))).toBe(true);
-    expect(capped.some((x) => x.startsWith("two rule"))).toBe(true);
-    for (const s of ["five memory", "plain principle", "global lesson"]) expect(capped.some((x) => x.startsWith(s)), s).toBe(false);
+    for (const s of ["two rule", "five memory", "plain principle", "global lesson"]) expect(capped.some((x) => x.startsWith(s)), s).toBe(false);
     await pushNode(op, w, { global_access: 0 });
     const zero = texts(await sessionText(op, { wiki: w, stage: 9 }));
     expect(zero.some((x) => x.startsWith("two rule"))).toBe(false);

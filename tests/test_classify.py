@@ -161,7 +161,7 @@ def checkout(wikis):
         (wikis.repo / d).mkdir(parents=True, exist_ok=True)
     (wikis.repo / "hosted/src/tags.ts").write_text("x", encoding="utf-8")
     (wikis.repo / "apps/api/lib/x.py").write_text("x", encoding="utf-8")
-    (wikis.repo / "apps/api/shapa.toml").write_text('[service]\nname = "billing"\n', encoding="utf-8")
+    (wikis.repo / "apps/api/.shapa.toml").write_text("", encoding="utf-8")
     return wikis
 
 
@@ -176,7 +176,7 @@ def test_a_path_the_text_names_and_the_checkout_holds_is_a_folder_and_its_servic
     rep = classify.classify_wiki(checkout.wiki, vectors=False)
     c2 = checkout.conn(checkout.wiki)
     assert tags(c2, folder) >= {"folder:hosted/src"} and not any(t.startswith("service:") for t in tags(c2, folder))
-    assert tags(c2, svc) >= {"folder:apps/api/lib", "service:billing"}
+    assert tags(c2, svc) >= {"folder:apps/api/lib", "service:api"}
     assert not any(t.startswith(("folder:", "service:")) for t in tags(c2, ghost) | tags(c2, url) | tags(c2, outside))
     assert "folder:docs" in tags(c2, folder_dir)
     assert rep.scanned == 6

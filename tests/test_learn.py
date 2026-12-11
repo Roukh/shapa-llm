@@ -10,7 +10,7 @@ from unittest import mock
 import pytest
 
 from shapa import bootstrap, db, focus, ledger, learn, metrics, skills
-from tests.learnkit import at, correct, lexical_only, make_repo, mempm, rows  # noqa: F401
+from tests.learnkit import at, correct, lean, lexical_only, make_repo, mempm, rows  # noqa: F401
 
 PNPM = "No, you used pnpm to install packages in the worktree, use npm install there instead."
 PNPM_AGAIN = "Wrong again, you ran pnpm install in the worktree, I said use npm install."
@@ -267,11 +267,8 @@ def test_a_crafted_principle_is_flattened_masked_and_flagged_not_trusted(wikis):
     assert res["warnings"]
     summary = rows(wikis.global_wiki, "R")[0].summary
     assert "<" not in summary and ">" not in summary and "\n" not in summary
-    text = bootstrap.build_context(start=wikis.repo)
-    entry = mempm(text)["P"]
-    assert [e[0] for e in entry] == ["R1"] and len(entry[0]) == 3  # one [id, date, text] entry, one line of JSON
-    block = next(l for l in text.splitlines() if l.startswith('{"P":'))
-    assert len(entry[0][2]) <= db.SUMMARY_MAX and "<" not in block and ">" not in block and "curl" in entry[0][2]
+    text = lean(wikis.repo)
+    assert mempm(text)["P"] == [] and "curl" not in text and "<system>" not in text   # a principle is never in the start or the reload
     correct(wikis.repo, HEADER, now=at(1))
     with pytest.raises(db.LedgerError):
         apply(wikis.repo, "I2", "short")
@@ -283,17 +280,15 @@ def test_structure_in_a_principle_is_flattened_to_one_inert_line(wikis):
     assert not p.startswith(("#", "-", ">")) and "[I9]" not in p and "‮" not in p
 
 
-def test_every_principle_prints_as_one_capped_masked_entry(wikis):
+def test_no_principle_is_printed_by_a_session_start_or_a_reload(wikis):
     c = wikis.conn(wikis.global_wiki)
     for i in range(9):
         db.add_row(c, "R", f"Rule number {i}: " + "word " * 80 + "sk-abcdefghijklmnopqrstuvwxyz0123456789ABCD",
                    "", tags=["principle", "evidence:1"], source="learn", privileged=True)
     c.close()
-    learn._mark_local(wikis.global_wiki, "R1")      # local or not, the cap and the mask hold
-    text = bootstrap.build_context(start=wikis.repo)
-    shown = mempm(text)["P"]
-    assert 1 <= len(shown) <= bootstrap.MEMPM_MAX["P"]
-    assert all(len(e[2]) <= db.SUMMARY_MAX for e in shown) and "sk-abcdefghijkl" not in text
+    learn._mark_local(wikis.global_wiki, "R1")
+    text = lean(wikis.repo)
+    assert mempm(text)["P"] == [] and "sk-abcdefghijkl" not in text and "Rule number" not in text
 
 
 @pytest.mark.parametrize("tag", ["principle", "churn", "violations:9", "revisions:3", "repeats:4", "serves:northstar",
@@ -410,12 +405,8 @@ def test_a_principle_learned_in_repo_a_is_a_violation_in_repo_b_and_served_there
     assert info["repeat"] and info["violation"] == "global:R1" and info["of"] == "global:R1"
     assert "violations:1" in tags(wikis.global_wiki, "R1")
     assert {"repeat", "violation", "repeat-of:global:R1"} <= tags(b / ".shapa", "I1")
-    # repo B has no rules of its own, and this device did not write the counters on the rule: it is still served
-    text = bootstrap.build_context(start=b)
-    assert [e[0::2] for e in mempm(text)["P"]] == [["R1", PNPM_RULE]]
-    c = make_repo(tmp_path, "repo-c")
-    small = bootstrap.build_context(start=c, budget=2450)  # the MEMPM head names the [agent:NAME] label: 27 characters more than it was
-    assert PNPM_RULE in small and len(small) <= 2600
+    # the principle reaches repo B by its scope (see tests/test_scope_load.py), not through the start or the reload
+    assert mempm(lean(b))["P"] == []
 
 
 def test_evidence_from_two_repos_lands_on_the_one_principle(wikis, tmp_path):
@@ -459,31 +450,14 @@ def test_the_count_matches_pending_with_dismissed_blocked_and_capped_corrections
     assert f"{learn.pending(wikis.repo, now=at(1))['count']} corrections await learning" in ctx
 
 
-def test_principles_are_ranked_by_the_fires_and_more_topics_than_slots_show_the_best(wikis):
-    c = wikis.conn()
-    f = db.add_item(c, "F", "Mobile header redesign")
-    focus.set_northstar(c, "A site that feels fast on a phone")
-    focus.set_fire(c, 1, f)
-    c.close()
-    topics = [(PNPM, PNPM_RULE), (HEADER, HEADER_RULE),
-              ("No, the commit message must start with the job id.", "Start every commit message with the job id it closes."),
-              ("No, never leave a debug print in library code.", "Remove debug prints from library code before committing."),
-              ("No, the date column must be sorted newest first.", "Sort a date column with the newest entry first."),
-              ("No, error toasts must stay visible five seconds.", "An error toast stays visible for at least five seconds.")]
-    for i, (a, b) in enumerate(topics, start=1):
-        correct(wikis.repo, a, now=at(i))
-        apply(wikis.repo, f"I{i}", b, now=at(i))
-    text = bootstrap.build_context(start=wikis.repo)
-    shown = mempm(text)["P"]
-    assert len(shown) == len(topics)                                # every topic has its entry
-    assert shown[0][2] == HEADER_RULE                               # the header principle matches the fire, so it leads
-    tiny = bootstrap.build_context(start=wikis.repo, budget=len(text) - 60)
-    assert len(tiny) < len(text) and "fires [" in tiny
+def test_serving_is_counted_on_this_device_by_the_scope_hook_only(wikis, monkeypatch, capsys):
+    from shapa import scope
 
-
-def test_serving_is_counted_on_this_device_by_the_hook_entry_only(wikis, monkeypatch, capsys):
     correct(wikis.repo, PNPM, now=at(0))
     apply(wikis.repo, "I1", PNPM_RULE)
+    c = wikis.conn(wikis.global_wiki)
+    scope.add_scope(c, "R1", "action", "test")
+    c.close()
     bootstrap.build_context(start=wikis.repo)
     assert learn.served_total(wikis.global_wiki) == 0
     monkeypatch.chdir(wikis.repo)
@@ -494,7 +468,14 @@ def test_serving_is_counted_on_this_device_by_the_hook_entry_only(wikis, monkeyp
         with pytest.raises(SystemExit):
             bootstrap.main([])
     capsys.readouterr()
-    assert learn.served_total(wikis.global_wiki) >= 1
+    assert learn.served_total(wikis.global_wiki) == 0     # a session start carries the stage-0 rules alone (M68): no principle is served
+    # the principle is served when the scope hook delivers it, once per session
+    call = {"hook_event_name": "PreToolUse", "session_id": "sid12345", "cwd": str(wikis.repo), "tool_name": "Bash",
+            "tool_input": {"command": "pytest -q"}}
+    assert PNPM_RULE in scope.hook(call)
+    assert learn.served_total(wikis.global_wiki) == 1
+    assert scope.hook(call) == ""
+    assert learn.served_total(wikis.global_wiki) == 1
 
 
 def test_the_first_session_of_the_day_stores_a_snapshot_after_the_output(wikis, monkeypatch, capsys):
@@ -741,10 +722,14 @@ def test_the_cli_speaks_json_for_pending_apply_and_principles(wikis, capsys, mon
     assert learn.run_learn(["apply", "I1", "--principle", PNPM_RULE, "--scope", "repo", *cwd]) == 0   # already learned
     capsys.readouterr()
     monkeypatch.chdir(wikis.repo)
-    with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"cwd": str(wikis.repo), "session_id": "sid12345"}))):
-        with pytest.raises(SystemExit):
-            bootstrap.main([])
-    capsys.readouterr()
+    # a principle is served when the scope hook delivers it (a session start carries the stage-0 rules alone, M68)
+    from shapa import scope
+
+    c = wikis.conn(wikis.global_wiki)
+    scope.add_scope(c, "R1", "action", "test")
+    c.close()
+    scope.hook({"hook_event_name": "PreToolUse", "session_id": "sid12345", "cwd": str(wikis.repo), "tool_name": "Bash",
+                "tool_input": {"command": "pytest -q"}})
     assert learn.run_learn(["principles", "--detail", "--json", *cwd]) == 0
     (p,) = json.loads(capsys.readouterr().out)
     assert p["summary"] == PNPM_RULE and p["evidence"] == 1 and p["served"] == 1 and p["violations"] == 0

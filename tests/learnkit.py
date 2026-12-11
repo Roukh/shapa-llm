@@ -61,3 +61,13 @@ def mempm(text: str) -> dict:
         if line.startswith('{"P":'):
             return json.loads(line)
     return {"P": [], "X": [], "M": []}
+
+
+def lean(repo, **kw) -> str:
+    """The rules a context-loss reload prints for `repo` (stage 0, the principles, the repo's own, the project's own).
+
+    The session start carries the stage-0 rules alone since 2026-12-11 (M68, J275): principles reach an agent through
+    this reload set until the on-demand loads (J282) take them over, so the learning-loop tests read them here."""
+    from shapa import bootstrap, config
+
+    return bootstrap.build_focused(config.wiki_roots(repo), reload="task", **kw)

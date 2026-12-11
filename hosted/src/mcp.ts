@@ -15,7 +15,7 @@ import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
 import type { Cred } from "./store.js";
 
 export const SERVER_INSTRUCTIONS =
-  "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, every live rule and principle, mistakes and memories as compact JSON, and how to write back), " +
+  "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, the stage-0 rules and memories as compact JSON, and how to write back), " +
   "then call it again with `reload: true` at the start of every new task and after any compaction or summary of your context, " +
   "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `tasks` for what the operator must do (overall work; a repo's code work is in its ledger, `ledger_list`), `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
 
@@ -282,7 +282,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     {
       title: "Save a memory, rule, issue, idea, decision, task, document or note",
       description:
-        "Create a record. memory: something the operator said that matters or a strategy shift. rule: a standing rule (ONE imperative sentence). issue: a mistake the operator corrected. decision: a decision the operator made, with its reason. idea: a thought worth keeping. human_task: something the operator must do. agent_task: something an agent can do. document: longer text (give title and body). note: a file (give path and body). `project` links a task, idea, decision or document to a project. Identical text returns the existing record. Every field is a top-level argument (nothing nested under `data`). A stage:0 tag on a rule from an agent device (an OAuth connection) puts it in the baseline, inside its 6,000-character budget; on any other record or device it is stored as stage-proposed:0. A rule that conflicts with an older one of the same wiki names it in `supersedes` (at most 5, each about the same subject, never a stage-0 rule): the older is deleted and its text kept in the new rule's evidence.",
+        "Create a record. memory: something the operator said that matters or a strategy shift. rule: a standing rule (ONE imperative sentence). issue: a mistake the operator corrected. decision: a decision the operator made, with its reason. idea: a thought worth keeping. human_task: something the operator must do. agent_task: something an agent can do. document: longer text (give title and body). note: a file (give path and body). `project` links a task, idea, decision or document to a project. Identical text returns the existing record. Every field is a top-level argument (nothing nested under `data`). A stage:0 tag on a rule from an agent device (an OAuth connection) puts it in the baseline, inside its 6,000-character budget; on any other record or device it is stored as stage-proposed:0. A rule that conflicts with an older one of the same wiki names it in `supersedes` (at most 5, each about the same subject; a stage-0 rule only from a full agent device, at most 3, and the new rule then carries stage:0 too): the older is deleted and its text kept in the new rule's evidence.",
       inputSchema: z.object({
         wiki: wikiKey,
         type: z.enum(["memory", "idea", "decision", "human_task", "agent_task", "rule", "issue", "document", "note"]),
@@ -294,7 +294,7 @@ export function buildServer(env: Env, cred: Cred): McpServer {
         path: z.string().max(200).optional().describe("Note path, e.g. research/topic.md (note only)."),
         project: z.string().max(80).optional().describe("The project key. A document is the project's file (default: the wiki's own project; a project keeps ONE document); a task, idea, decision, rule or memory is linked to the project."),
         merge: z.boolean().optional().describe("document only: append to the project's existing document as a section instead of refusing."),
-        supersedes: z.array(z.string().max(120)).max(20).optional().describe("rule only: the rules of THIS wiki (R<n>) the new one replaces, at most 5, each about the same subject (they share words with it). Never a stage-0 rule. The old rule is deleted (tombstoned); its text stays in the new rule's evidence."),
+        supersedes: z.array(z.string().max(120)).max(20).optional().describe("rule only: the rules of THIS wiki (R<n>) the new one replaces, at most 5, each about the same subject (they share words with it). A stage-0 rule only from a full agent device, at most 3, and then this rule carries the tag stage:0 too. The old rule is deleted (tombstoned); its text stays in the new rule's evidence."),
       }).passthrough(),
       annotations: { ...WRITE, idempotentHint: true },
     },

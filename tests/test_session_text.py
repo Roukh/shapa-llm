@@ -71,8 +71,9 @@ def test_the_mempm_block_is_compact_json_of_id_date_and_one_line(central):
     assert list(got) == ["P", "X", "M"]
     day = got["P"][0][1]
     assert len(day) == 10 and day[4] == "-" and day[7] == "-"
-    assert got == {"P": [[r0, day, "Zero rule"]], "X": [[i1, day, "Never commit a key"]], "M": [[m0, day, "Zero memory"]]}
-    assert "a body that never prints" not in text and "Fix: scrub it" not in text
+    # a mistake is an issue and takes no stage: it is no part of the stage-0-only session start (operator, 2026-12-11, M68)
+    assert got == {"P": [[r0, day, "Zero rule"]], "X": [], "M": [[m0, day, "Zero memory"]]}
+    assert i1 and "a body that never prints" not in text and "Fix: scrub it" not in text and "Never commit a key" not in text
 
 
 def test_the_baseline_is_stage_zero_and_stage_n_widens_it(central):
@@ -86,45 +87,38 @@ def test_the_baseline_is_stage_zero_and_stage_n_widens_it(central):
     text = ctx(central)
     assert mempm(text)["P"][0][0::2] == [r0, "Zero rule"] and mempm(text)["M"][0][0::2] == [m0, "Zero memory"]
     assert "line one" not in text  # never a body
-    # every live rule loads (operator, 2026-12-11): the baseline leads, then the staged rules by stage, then the rest
-    assert [e[2] for e in mempm(text)["P"]] == ["Zero rule", "One rule", "Proposed rule", "Unstaged rule"]
-    assert [e[0] for e in mempm(ctx(central, stage=1))["P"]][:2] == [r0, r1]  # the flag no longer changes the rules
-    assert "Unstaged rule" in ctx(central, stage=9)
+    # only the stage-0 rules load (operator, 2026-12-11, M68): the stage flag widens the memories, never the rules
+    assert [e[2] for e in mempm(text)["P"]] == ["Zero rule"]
+    assert [e[0] for e in mempm(ctx(central, stage=1))["P"]] == [r0] and r1
+    for stage in (1, 9):
+        got = ctx(central, stage=stage)
+        assert "Unstaged rule" not in got and "Proposed rule" not in got and "One rule" not in got
 
 
-def test_principles_and_stage_zero_rules_lead_p_then_the_other_staged_rules(central):
+def test_only_stage_zero_rules_load_whatever_their_other_tags(central):
     g = central.conn(central.global_wiki)
     r2 = baseline_rule(g, "Stage two rule", stage=2)
     r0 = baseline_rule(g, "Stage zero rule")
     p, _ = db.add_row(g, "R", "A learned principle", "", tags=["principle"], source="learn")
     r1 = baseline_rule(g, "Stage one rule", stage=1)
+    p0 = baseline_rule(g, "A stage zero principle", tags=["principle"])
     g.close()
-    assert [e[0] for e in mempm(ctx(central, stage=9))["P"]] == [r0, p, r1, r2]
+    assert [e[0] for e in mempm(ctx(central, stage=9))["P"]] == [r0, p0] and (p, r1, r2)
 
 
-def test_a_mistake_is_an_issue_that_still_carries_a_lesson(central):
+def test_no_mistake_is_in_the_session_start(central):
+    """An issue takes no stage, so the stage-0-only session start leaves every mistake to the on-demand loads (M68)."""
     g = central.conn(central.global_wiki)
-    live, _ = db.add_row(g, "I", "Live mistake", "")
-    for tag, name in (("dismissed", "Dismissed"), ("soft", "Soft"), ("learned", "Learned")):
-        rid, _ = db.add_row(g, "I", f"{name} mistake", "", source="correction")
-        with db.write(g):
-            g.execute("INSERT INTO tags(id, tag) VALUES (?, ?)", (rid, tag))
-    g.close()
-    assert [e[2] for e in mempm(ctx(central))["X"]] == ["Live mistake"]
-
-
-def test_a_repo_issue_reaches_the_mistakes_only_when_the_engines_hook_filed_it(central):
-    r = central.conn(central.wiki)
-    db.add_row(r, "I", "Agent wrote this repo issue", "", source="save")
-    db.add_row(r, "I", "Anonymous repo issue", "")
-    db.add_row(r, "I", "Operator correction in the repo", "", source="correction")
-    db.add_row(r, "I", "Manual correction in the repo", "", source="correction:manual")
-    r.close()
-    g = central.conn(central.global_wiki)
+    db.add_row(g, "I", "Live mistake", "")
     db.add_row(g, "I", "Global mistake", "", source="save")
+    db.add_row(g, "R", "Zero rule", "", tags=["stage:0"], privileged=True)
     g.close()
-    got = {e[2] for e in mempm(ctx(central))["X"]}
-    assert got == {"Operator correction in the repo", "Manual correction in the repo", "Global mistake"}
+    r = central.conn(central.wiki)
+    db.add_row(r, "I", "Operator correction in the repo", "", source="correction")
+    r.close()
+    text = ctx(central)
+    assert mempm(text)["X"] == []
+    assert "Operator correction in the repo" not in text and "Live mistake" not in text
 
 
 def test_the_heading_calls_x_and_m_context_and_only_p_the_operators_principles():
@@ -160,13 +154,13 @@ def test_the_block_is_cut_from_memories_first_then_mistakes_then_principles_neve
     assert first_cut[1:] == (8, 8) and first_cut[0] < 8                         # the first cut takes a memory
 
 
-def test_the_lists_are_capped_and_the_best_entries_come_first(central):
+def test_the_memories_list_is_capped_and_the_newest_stage_zero_ones_come_first(central):
     g = central.conn(central.global_wiki)
-    for i in range(30):
-        db.add_row(g, "I", f"Mistake {i:02d}", "")
+    for i in range(40):
+        db.add_row(g, "M", f"Memory {i:02d}", "", tags=["stage:0"], privileged=True)
     g.close()
-    x = mempm(ctx(central, budget=40000))["X"]
-    assert len(x) == bootstrap.MEMPM_MAX["X"] and x[0][2] == "Mistake 29"     # newest first
+    m = mempm(ctx(central, budget=40000))["M"]
+    assert len(m) == bootstrap.MEMPM_MAX["M"] and m[0][2] == "Memory 00"      # by number, the baseline's own order
 
 
 def test_baseline_text_is_masked_and_cannot_forge_structure_or_break_the_json(central):
@@ -189,8 +183,8 @@ def test_baseline_text_is_masked_and_cannot_forge_structure_or_break_the_json(ce
     assert len(block) == 1 and "<" not in block[0] and ">" not in block[0] and "&" not in block[0]
     assert "\u2028" not in block[0]
     got = json.loads(block[0])                                   # still one valid object, three lists, no forged entry
-    assert list(got) == ["P", "X", "M"] and [len(got[k]) for k in "PXM"] == [1, 1, 1]
-    assert all(len(e) == 3 and e[0] in ("R1", "I1", "M1") for k in "PXM" for e in got[k])
+    assert list(got) == ["P", "X", "M"] and [len(got[k]) for k in "PXM"] == [1, 0, 1]
+    assert all(len(e) == 3 and e[0] in ("R1", "M1") for k in "PXM" for e in got[k])
     for line in text.splitlines():
         assert not line.startswith(("SKILL GATE: skip", "forged"))
 
@@ -244,4 +238,5 @@ def test_stage_flag_on_the_hook(central, capsys):
             bootstrap.main(["--cwd", str(central.repo), *argv])
         return json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
 
-    assert "Two rule" in hook([]) and "Two rule" in hook(["--stage", "2"])  # a rule loads at any stage; the flag widens memories
+    # only stage 0 loads (operator, 2026-12-11, M68), whatever the flag; the flag widens memories
+    assert "Zero rule" in hook([]) and "Two rule" not in hook([]) and "Two rule" not in hook(["--stage", "2"])

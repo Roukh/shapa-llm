@@ -25,6 +25,7 @@ describe("session start (MCP session_start)", () => {
   it("composes precedence, the focus, the mempm, the fetch line, operator notes, the gate and the write-back pointer, in that order", async () => {
     const { token, w } = await setup();
     await seedGlobal(token);
+    await sync(token, "global", { ops: [put(row("R9901", "Stage zero rule of the order test", { tags: ["stage:0"] }))] }); // the mempm block holds stage 0 only
     await create(token, w, { type: "feature", title: "Ship hosted mode" });
     await create(token, w, { type: "feature", title: "Closed already" });
     await create(token, w, { type: "job", title: "Store", parent: "F1" });
@@ -41,10 +42,12 @@ describe("session start (MCP session_start)", () => {
     expect(text).toContain("OPERATOR'S SESSION INSTRUCTIONS\nAlways recall before acting. Keep replies short.");
     expect(text).not.toContain("id: session-instructions");
     expect(text).toContain("OPERATOR'S STYLE\nPlain words. No filler. Lead with the answer.");
-    expect(mempmIn(text).P.map((e) => e[2])).toContain("Never push to main directly"); // every live rule is in P, so the RULES listing holds none of them
+    // a plain rule is not in P (only stage 0 loads: M68, J275); `full` lists it in the RULES section instead
+    expect(mempmIn(text).P.map((e) => e[2])).not.toContain("Never push to main directly");
+    expect(text).toContain("RULES\nR1 Never push to main directly");
     expect(text).toContain(`${w}/F1 Ship hosted mode [claimed by tester] (1 open job)`);
     expect(text).not.toContain("Closed already");
-    expect(mempmIn(text).X.map((e) => e[2])).toContain("Pushed a secret into a fixture");
+    expect(mempmIn(text).X).toEqual([]); // a mistake is on demand, never in the session start
     const at = (s: string) => text.indexOf(s);
     const order = ["PRECEDENCE\n", "NORTHSTAR\n", "FIRES (", "MEMPM (", '{"P":', "Fetch on demand", "OPERATOR'S SESSION INSTRUCTIONS", "LIVE FEATURES", "SKILL GATE:", "WRITE BACK:"].map(at);
     expect(order.every((i) => i >= 0), JSON.stringify(order)).toBe(true);
@@ -91,7 +94,7 @@ describe("session start (MCP session_start)", () => {
       expect(text).toContain("PRECEDENCE");
     }
     const tight = await sessionText(token, { budget: 2500, full: true });
-    expect(tight).toMatch(/MEMPM CUT: left out \d+ rules \(P\)/); // the rules take the room: the cut is loud, never silent
+    expect(tight).toMatch(/…and \d+ more/); // the listing takes the room left: the cut is loud, never silent
     const roomy = await sessionText(token, { budget: 30000, full: true });
     expect(roomy.length).toBeGreaterThan(tight.length);
     for (const bad of [1999, 40001]) expect((await tool(token, "session_start", { budget: bad })).isError, String(bad)).toBe(true);
@@ -112,7 +115,7 @@ describe("session start (MCP session_start)", () => {
     expect((await rpc(undefined, "tools/call", { name: "session_start", arguments: {} })).status).toBe(401);
     const one = await sessionText(token, { wiki: w });
     expect(await sessionText(token, { wiki: w })).toBe(one);
-    await correction(token, w, "something new went wrong");
+    await send("PUT", `/v1/wikis/${w}/focus`, { token, body: { northstar: "something new went right" } });
     expect(await sessionText(token, { wiki: w })).not.toBe(one);
     expect((await rpc(token, "initialize", INIT)).json.result.instructions).toContain("session_start");
   });
@@ -145,7 +148,7 @@ describe("session start (MCP session_start)", () => {
     expect(await sessionText(a.token, { wiki: "no-such-wiki" })).toMatch(/^not_found:/);
   });
 
-  it("serves the principles first, then the stage rules, in P; the issues in X; the memories in M", async () => {
+  it("serves the stage-0 rules in P, the stage-0 memories in M and no mistake; nothing else of a rule", async () => {
     const { token, w } = await setup();
     await wiki(token, "global", "global");
     const ops = [
@@ -158,18 +161,17 @@ describe("session start (MCP session_start)", () => {
     ];
     expect((await sync(token, "global", { ops })).body.results.map((r: { status: string }) => r.status)).toEqual(Array(6).fill("accepted"));
     await correction(token, w, "LIVE mistake");
-    for (const tag of ["dismissed", "soft", "learned"]) await correction(token, w, `${tag.toUpperCase()} mistake`, [tag]);
-    // an agent's repo issue (an API write, no engine source) never reaches X; one in the global wiki does
     await create(token, w, { type: "issue", summary: "AGENT repo issue" });
     await create(token, "global", { type: "issue", summary: "GLOBAL issue" });
     const text = await sessionText(token, { wiki: w, stage: 1 });
     const got = mempmIn(text);
-    const mine = ["STAGE-ZERO rule", "A learned PRINCIPLE", "STAGE-ONE rule", "CHURNED principle"];
-    expect(got.P.map((e) => e[2]).filter((t) => mine.includes(t))).toEqual(mine); // stage 0, principles, staged, then the rest: every live rule loads
+    const rest = ["A learned PRINCIPLE", "STAGE-ONE rule", "CHURNED principle"];
+    expect(got.P.map((e) => e[2])).toContain("STAGE-ZERO rule");
+    expect(got.P.map((e) => e[2]).filter((t) => rest.includes(t))).toEqual([]); // principles and staged rules load on demand
     expect(got.M.map((e) => e[2])).toEqual(["STAGE-ZERO memory"]);
-    expect(got.X.map((e) => e[2]).sort()).toEqual(["GLOBAL issue", "LIVE mistake"]);
+    expect(got.X).toEqual([]);
     for (const e of [...got.P, ...got.X, ...got.M]) expect(e[1]).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-    // the stage widens the memories only: a rule of any stage loads at the default stage too
-    expect(mempmIn(await sessionText(token, { wiki: w })).P.map((e) => e[2]).filter((t) => mine.includes(t))).toEqual(mine);
+    // the stage widens the memories only: no rule of another stage loads at any stage
+    expect(mempmIn(await sessionText(token, { wiki: w, stage: 9 })).P.map((e) => e[2]).filter((t) => rest.includes(t))).toEqual([]);
   });
 });

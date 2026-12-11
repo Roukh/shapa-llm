@@ -8,9 +8,8 @@ A scope becomes ACTIVE deterministically, from what the agent touches, never fro
 
 * a file path of a tool call (``file_path``, ``path``, ``notebook_path``) is a folder: the folder holding it and every
   folder above it up to the repo root are active (``folder:hosted/src`` and ``folder:hosted`` for ``hosted/src/tags.ts``),
-  and the nearest folder below the root that holds its own ``shapa.toml`` is a SERVICE, named by ``[service] name``
-  there or else by the folder's name (the service-folder layer of the policy file: ``F39``'s own definition was not
-  readable when this was written, so this one is the engine's until it is reconciled);
+  and the nearest folder below the root that holds a ``.shapa.toml`` is a SERVICE, named by the folder (the service
+  folder of the policy layers, ``shapa/policy.py`` on F39: the file marks the folder, nothing in it is read here);
 * a tool call maps to an action by the fixed table in :func:`action_of_tool`: edit or write of a prose file ``write``,
   of any other ``build``; ``WebFetch`` and ``WebSearch`` ``research``; the plan tools ``plan``; a shell command by its
   program and sub-command (``git commit`` ``commit``, ``pytest`` ``test``, ``wrangler deploy`` ``deploy``, ``npm run
@@ -58,8 +57,7 @@ CLOSE = "</shapa-scope>"
 HEAD = "SCOPE "
 MORE = "SCOPE MORE: "
 STATE_DAYS = 60
-SERVICE_FILE = "shapa.toml"
-SERVICE_FILE_MAX = 65536
+SERVICE_FILE = ".shapa.toml"
 _STATE_SQL = "CREATE TABLE IF NOT EXISTS s_scope (session TEXT NOT NULL, key TEXT NOT NULL, ts REAL NOT NULL, PRIMARY KEY (session, key))"
 
 
@@ -295,28 +293,21 @@ def rel_path(path, cwd, root: Path | None) -> str | None:
 
 
 def service_of(rel: str, root: Path | None) -> str | None:
-    """The service a repo-relative path belongs to: the nearest folder below the repo root, from the path upward, that holds its
-    own ``shapa.toml``; named by ``[service] name`` in it, else by the folder's name. ``None`` when there is none or the name
-    is no slug. The file is read as data only (size-capped, TOML), never run."""
+    """The service a repo-relative path belongs to: the nearest folder below the repo root, from the path upward, that holds a
+    ``.shapa.toml`` (the F39 policy's service folder; a ``.shapa.toml`` at the repo root is no service), named by that folder.
+    ``None`` when there is none, the file is a symlink or not a regular file, or the folder's name is no slug. The file is
+    only looked for, never read."""
     if root is None:
         return None
     parts = rel.split("/")[:-1]
     for i in range(len(parts), 0, -1):
-        folder = root.joinpath(*parts[:i])
-        f = folder / SERVICE_FILE
+        f = root.joinpath(*parts[:i]) / SERVICE_FILE
         try:
             if f.is_symlink() or not f.is_file():
                 continue
-            name = parts[i - 1]
-            if f.stat().st_size <= SERVICE_FILE_MAX:
-                import tomllib
-
-                svc = tomllib.loads(f.read_text(encoding="utf-8", errors="replace")).get("service")
-                if isinstance(svc, dict) and isinstance(svc.get("name"), str):
-                    name = svc["name"]
-        except (OSError, ValueError):
+        except OSError:
             continue
-        name = name.strip().lower()
+        name = parts[i - 1].strip().lower()
         return name if db._SERVICE_RE.fullmatch(name) else None
     return None
 
@@ -436,7 +427,8 @@ def records_for(roots, scopes: Scopes) -> list[dict]:
                 else:
                     continue
                 rev = hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()[:6]
-                out.append({"id": rid, "wiki": wr.kind, "kind": lines[0].split("]")[0][1:], "rev": rev, "lines": lines})
+                out.append({"id": rid, "wiki": wr.kind, "kind": lines[0].split("]")[0][1:], "rev": rev, "lines": lines,
+                            "root": str(wr.path), "principle": "principle" in tag_list})
         except sqlite3.Error:
             continue
         finally:
@@ -529,6 +521,49 @@ def _state(home) -> sqlite3.Connection | None:
     return conn
 
 
+AGAIN = "again:"
+
+
+def rearm(home, session: str) -> None:
+    """A compaction took what this session was given: every scope it had loaded (``scope:`` marks) is to be delivered again,
+    in full, by the hook at the next tool call or prompt, whatever that call touches (``again:`` marks, kept until the scope
+    is delivered whole). Never raises; a session with no scope loaded changes nothing."""
+    try:
+        conn = _state(home)
+        if conn is None:
+            return
+        try:
+            now = time.time()
+            keys = [r[0][len("scope:"):] for r in conn.execute(
+                "SELECT key FROM s_scope WHERE session = ? AND key LIKE 'scope:%'", (session[:120],))]
+            if keys:
+                conn.executemany("INSERT OR REPLACE INTO s_scope(session, key, ts) VALUES (?,?,?)",
+                                 [(session[:120], AGAIN + k, now) for k in keys])
+                conn.execute("DELETE FROM s_scope WHERE session = ? AND (key LIKE 'scope:%' OR key LIKE 'part:%')", (session[:120],))
+                conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _count_served(recs: list[dict], delivered: set[str]) -> None:
+    """The learned principles this delivery carried count as served on this device (``learn.mark_served``): the principles
+    reach an agent through this hook now, no longer through the session start. Never raises."""
+    try:
+        by_root: dict[str, list[str]] = {}
+        for r in recs:
+            if r.get("principle") and r["id"] in delivered and r["wiki"] in ("global", "repo"):
+                by_root.setdefault(r["root"], []).append(r["id"])
+        if by_root:
+            from shapa import learn
+
+            for root, ids in by_root.items():
+                learn.mark_served(root, ids)
+    except Exception:
+        pass
+
+
 def _session_key(data: dict) -> str:
     sid = str(data.get("session_id") or "")
     agent = str(data.get("agent_id") or "")
@@ -561,12 +596,17 @@ def hook(data: dict) -> str:
         return ""
     try:
         done = {r[0] for r in conn.execute("SELECT key FROM s_scope WHERE session = ?", (session,))}
+        again = [k[len(AGAIN):] for k in sorted(done) if k.startswith(AGAIN)]   # scopes a compaction took: delivered again
+        for fam, prefix in FAMILIES.items():
+            extra = [k[len(prefix):] for k in again if k.startswith(prefix)]
+            setattr(scopes, fam + "s", _uniq([*getattr(scopes, fam + "s"), *extra]))
         todo = Scopes([a for a in scopes.actions if "scope:" + db.ACTION_PREFIX + a not in done],
                       [s for s in scopes.services if "scope:" + db.SERVICE_PREFIX + s not in done],
                       [f for f in scopes.folders if "scope:" + db.FOLDER_PREFIX + f not in done])
         if not todo:
             return ""
         recs = records_for(roots, todo)
+        again_keys = [AGAIN + k for k in todo.keys() if AGAIN + k in done]
         parts = [p for r in recs for p in _parts(r) if "part:" + p["key"] not in done]
         now = time.time()
         conn.execute("DELETE FROM s_scope WHERE ts < ?", (now - STATE_DAYS * 86400,))
@@ -574,6 +614,7 @@ def hook(data: dict) -> str:
         if not pages:
             conn.executemany("INSERT OR REPLACE INTO s_scope(session, key, ts) VALUES (?,?,?)",
                              [(session, "scope:" + k, now) for k in todo.keys()])
+            conn.executemany("DELETE FROM s_scope WHERE session = ? AND key = ?", [(session, k) for k in again_keys])
             conn.commit()
             return ""
         first = pages[0]
@@ -583,7 +624,9 @@ def hook(data: dict) -> str:
         if left == 0:  # nothing more to give for these scopes: they are loaded
             conn.executemany("INSERT OR REPLACE INTO s_scope(session, key, ts) VALUES (?,?,?)",
                              [(session, "scope:" + k, now) for k in todo.keys()])
+            conn.executemany("DELETE FROM s_scope WHERE session = ? AND key = ?", [(session, k) for k in again_keys])
         conn.commit()
+        _count_served(recs, {p["id"] for p in first})
         text = render(todo, first, 1, len(pages), records=len({p["id"] for p in parts}), after_parts=left, follow=True)
         return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}) + "\n"
     finally:

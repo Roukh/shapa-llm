@@ -33,6 +33,13 @@ export const isBaseline = (d: Device): boolean => d.reach === "baseline";
  *  hourly cap. A device token the operator minted with a delete scope is the CLI and is none of these. */
 export const isAgent = (d: Device): boolean => d.reach === "baseline" || d.source === "oauth";
 
+/** A FULL agent device (an OAuth grant that passed the owner key and a one-time code, reach full) may supersede and edit a stage-0 RULE
+ *  of the global baseline (operator, 2026-12-11, global T160/T145: the bots' base instruction is merged into stage 0 from the
+ *  hosted store). A baseline-reach device never does, and nothing but a delete-scope device token's sync changes any other
+ *  stage-0 record. The limits that go with it are in ledger.ts: the new rule is itself stage 0, inside the budget, and a count per
+ *  write and per hour. */
+export const mayEditBaseline = (d: Device): boolean => isAgent(d) && !isBaseline(d);
+
 export function denyBaseline(d: Device, what = BASELINE_REFUSAL): void {
   if (isBaseline(d)) throw new ApiError("forbidden", what);
 }

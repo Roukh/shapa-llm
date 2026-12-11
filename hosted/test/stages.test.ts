@@ -124,18 +124,20 @@ describe("stages: stage 0 is the operator's", () => {
     const t = await text(token);
     expect(mempmIn(t).P.map((e) => `${e[0]} ${e[2]}`)).toContain("R50 OPERATOR-S0 answer in plain words");
     expect(t).not.toContain("line one"); // a row's summary prints, never its body
-    // a proposal is no baseline: the operator's stage-0 rule leads P, and the proposals are ordinary live rules after it
+    // a proposal is no baseline, and no other rule loads at session start (M68, J275): the proposals are plain live rules, left out
     const texts = mempmIn(t).P.map((e) => e[2]);
     expect(texts[0]).toBe("OPERATOR-S0 answer in plain words");
-    expect(texts.findIndex((x) => x.startsWith("PLANTED-S0"))).toBeGreaterThan(0);
-    expect(texts.findIndex((x) => x === "PROPOSED-DIRECT")).toBeGreaterThan(0);
-    // a staged rule loads at any threshold now; the threshold widens the memories only
-    await sync(token, "global", { ops: [put(row("R51", "STAGE-THREE rule", { tags: ["stage:3"] }))] });
-    expect(mempmIn(await text(token)).P.map((e) => `${e[0]} ${e[2]}`)).toContain("R51 STAGE-THREE rule");
-    expect(mempmIn(await text(token, { stage: 3 })).P.map((e) => `${e[0]} ${e[2]}`)).toContain("R51 STAGE-THREE rule");
+    expect(texts.some((x) => x.startsWith("PLANTED-S0"))).toBe(false);
+    expect(texts.some((x) => x === "PROPOSED-DIRECT")).toBe(false);
+    // a staged rule does not load at any threshold; the threshold widens the memories only
+    await sync(token, "global", { ops: [put(row("R51", "STAGE-THREE rule", { tags: ["stage:3"] })), put(row("M51", "STAGE-THREE memory", { tags: ["stage:3"] }))] });
+    expect(mempmIn(await text(token)).P.map((e) => `${e[0]} ${e[2]}`)).not.toContain("R51 STAGE-THREE rule");
+    expect(mempmIn(await text(token, { stage: 3 })).P.map((e) => `${e[0]} ${e[2]}`)).not.toContain("R51 STAGE-THREE rule");
+    expect(mempmIn(await text(token, { stage: 3 })).M.map((e) => e[2])).toContain("STAGE-THREE memory");
+    expect(mempmIn(await text(token)).M.map((e) => e[2])).not.toContain("STAGE-THREE memory");
     expect((await tool(token, "session_start", { stage: 10 })).isError).toBe(true);
     expect((await tool(token, "session_start", { stage: -1 })).isError).toBe(true);
-    expect((await tool(token, "session_start", { stage: 3 })).text).toContain("STAGE-THREE");
+    expect((await tool(token, "session_start", { stage: 3 })).text).toContain("STAGE-THREE memory");
   });
 
   it("refuses any edit of a stored stage:0 record from REST, MCP and a non-delete sync, with or without base_rev", async () => {
