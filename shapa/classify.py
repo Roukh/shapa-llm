@@ -30,8 +30,11 @@ off, stdin closed), in batches of :data:`MODEL_BATCH` until none is left, at mos
 :data:`MODEL_TOTAL_S` seconds a wiki and run (measured: see the constants). Each record is asked once until its text changes: a
 record the model answered with no action is remembered on this device (the derived index, keyed by the record's uid and a hash of
 its text), so every run takes records not yet asked and the loop ends with a stated count of records the model cannot place
-(``model.unplaceable``: they stay unscoped, and ``scope_load --unscoped`` lists them). A call that fails, or whose answer is no JSON
-object, judges nothing and remembers nothing; what a run did not reach is ``model.remaining``, and the next run takes it. The prompt names the fixed action list and the repo's real services and folders and holds the records
+(``model.unplaceable``: they stay unscoped, and ``scope_load --unscoped`` lists them). Only a record the answer holds an entry for
+(an object with an ``action``, null or a name) was judged: a call that fails or times out, an answer that is no JSON object, one that
+holds no entry for any asked record, and a record the answer leaves out, judge nothing and remember nothing, so they are asked again
+(``model.failed``, ``model.codes`` and ``model.unjudged`` count them; a memory written before :data:`MEMO_VERSION` is not trusted).
+What a run did not reach is ``model.remaining``, and the next run takes it. The prompt names the fixed action list and the repo's real services and folders and holds the records
 as data; the answer is JSON, validated against those lists, and anything else leaves the record unclear. The pass needs the CLI
 (skipped with a report line when it is absent, with ``--no-model`` or ``SHAPA_CLASSIFY_MODEL=0``); nothing else here needs it.
 
@@ -118,7 +121,8 @@ class Report:
     unclear: list[Unclear] = field(default_factory=list)
     refused: list[dict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
-    model: dict = field(default_factory=lambda: {"asked": 0, "assigned": 0, "calls": 0, "remaining": 0, "unplaceable": 0})
+    model: dict = field(default_factory=lambda: {"asked": 0, "assigned": 0, "calls": 0, "remaining": 0, "unplaceable": 0,
+                                                 "failed": 0, "unjudged": 0, "remembered": 0, "codes": []})
 
     def as_dict(self) -> dict:
         return {"wiki": self.wiki, "scanned": self.scanned, "model": self.model, "notes": self.notes,
@@ -427,10 +431,11 @@ def _model_prompt(batch: list[Item], services: list[str], folders: list[str]) ->
     return "\n".join(lines)
 
 
-def _parse_answer(raw: str, asked: set[str], services: list[str], folders: list[str]) -> dict[str, list[str]] | None:
-    """The tags the answer is allowed to add, by record id: only an asked id, an action from the fixed list, a service and a folder
-    from the project's own lists. Anything else is dropped; an answer with no valid action gives nothing. ``None`` when the answer
-    is no JSON object at all (a failed or garbled call): that judges no record."""
+def _parse_answer(raw: str, asked: set[str], services: list[str], folders: list[str]) -> tuple[dict[str, list[str]], set[str]] | None:
+    """``(tags, judged)``: the tags the answer is allowed to add, by record id (only an asked id, an action from the fixed list, a
+    service and a folder from the project's own lists; anything else is dropped), and the asked ids the answer JUDGED, those it holds an
+    object with an ``action`` key for, null meaning "none clearly fits". A record the answer leaves out, or answers with anything but
+    such an object, is not judged. ``None`` when the answer is no JSON object at all (a failed or garbled call)."""
     text = str(raw or "")
     start = text.find("{")
     if start < 0:
@@ -442,9 +447,9 @@ def _parse_answer(raw: str, asked: set[str], services: list[str], folders: list[
     if not isinstance(data, dict):
         return None
     out: dict[str, list[str]] = {}
-    for rid, ans in data.items():
-        if rid not in asked or not isinstance(ans, dict):
-            continue
+    judged = {rid for rid, ans in data.items() if rid in asked and isinstance(ans, dict) and "action" in ans}
+    for rid in judged:
+        ans = data[rid]
         action = ans.get("action")
         if not isinstance(action, str) or action not in db.ACTIONS:
             continue
@@ -455,11 +460,17 @@ def _parse_answer(raw: str, asked: set[str], services: list[str], folders: list[
         if isinstance(fol, str) and fol in folders:
             add.append(db.FOLDER_PREFIX + fol)
         out[rid] = add
-    return out
+    return out, judged
+
+
+#: The mark of the memory of what the model judged unclear. A memory written before explicit judgments (every record of an answer the
+#: pass could not read counted as judged) carries no version, so it matches nothing: a fresh call placed 12 of the 12 records of a
+#: live wiki that it held as unclear.
+MEMO_VERSION = "j309"
 
 
 def _rev(it: Item) -> str:
-    return hashlib.sha1(it.text.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"{MEMO_VERSION}:" + hashlib.sha1(it.text.encode("utf-8", errors="replace")).hexdigest()[:12]
 
 
 _MEMO_SQL = "CREATE TABLE IF NOT EXISTS c_model (id TEXT PRIMARY KEY, rev TEXT NOT NULL, ts REAL NOT NULL)"
@@ -546,7 +557,7 @@ def _model_pass(conn, label, checkout, rep: Report, left: list[Item], runner, *,
     if problem:
         rep.notes.append(f"the model pass could not read what it asked before ({problem}): records may be asked again")
     todo = [it for it in left if it.id not in seen]
-    rep.model["unplaceable"] = len(left) - len(todo)
+    rep.model["unplaceable"] = rep.model["remembered"] = len(left) - len(todo)
     if not todo:
         return
     if dry_run:  # a plan with counts: no call, no remembered answer, nothing written (the next real run does both)
@@ -563,19 +574,30 @@ def _model_pass(conn, label, checkout, rep: Report, left: list[Item], runner, *,
         if time.monotonic() - started > MODEL_TOTAL_S:
             rep.notes.append(f"model pass stopped after {MODEL_TOTAL_S} s: the next run takes the rest")
             break
+        rep.model["calls"] += 1
         try:
             raw = runner(_model_prompt(batch, services, folders), MODEL_CALL_S)
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:  # a failed call judges nothing and remembers nothing
+            rep.model["failed"] += 1
+            rep.model["codes"].append(_code_of(exc))
             rep.notes.append(f"model pass stopped: {type(exc).__name__}: {str(exc)[:100]}")
             break
-        rep.model["calls"] += 1
-        answers = _parse_answer(raw, {it.id for it in batch}, services, folders)
-        if answers is None:  # no JSON object: a failed or garbled call judges nothing, so these are asked again next run
+        rep.model["codes"].append("ok")
+        parsed = _parse_answer(raw, {it.id for it in batch}, services, folders)
+        if parsed is None:  # no JSON object: a garbled call judges nothing, so these are asked again next run
+            rep.model["unjudged"] += len(batch)
             rep.notes.append(f"model pass: a call of {len(batch)} records gave no readable answer; they are asked again next run")
             continue
-        rep.model["asked"] += len(batch)
-        judged += batch
-        for it in batch:
+        answers, said = parsed
+        if not said:  # JSON, but no judgment of any record asked: an error object, a wrong shape; never read as "unclear"
+            rep.model["unjudged"] += len(batch)
+            rep.notes.append(f"model pass: a call of {len(batch)} records gave no judgment of any of them; they are asked again next run")
+            continue
+        batch_judged = [it for it in batch if it.id in said]
+        rep.model["unjudged"] += len(batch) - len(batch_judged)
+        rep.model["asked"] += len(batch_judged)
+        judged += batch_judged
+        for it in batch_judged:
             add = [t for t in answers.get(it.id, []) if t not in it.tags]
             have = db.scope_tags_of(it.tags)
             add = [t for t in add if not (t.startswith(db.SERVICE_PREFIX) and have["service"]) and not (t.startswith(db.FOLDER_PREFIX) and have["folder"])]
@@ -598,6 +620,23 @@ def _model_pass(conn, label, checkout, rep: Report, left: list[Item], runner, *,
             rep.notes.append(f"the model pass could not remember what it judged unclear ({problem}): they may be asked again")
     rep.model["unplaceable"] += len(unplaced)
     rep.model["remaining"] = len(todo) - len(judged)
+
+
+class CallFailed(subprocess.SubprocessError):
+    """The model CLI ran and answered nothing: *code* is its exit status."""
+
+    def __init__(self, code: int):
+        super().__init__(f"claude exited {code}")
+        self.code = code
+
+
+def _code_of(exc: BaseException) -> str:
+    """How a failed call reads in the report: its exit status, ``timeout``, or the kind of error."""
+    if isinstance(exc, CallFailed):
+        return f"exit {exc.code}"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "timeout"
+    return type(exc).__name__
 
 
 #: The environment the model call gets: the names the CLI needs to start, find its own login and reach the network, and nothing
@@ -625,7 +664,7 @@ def claude_runner(prompt: str, timeout: int = MODEL_CALL_S) -> str:
         r = subprocess.run(["claude", "-p", *MODEL_FLAGS, "--", prompt], capture_output=True, text=True, timeout=timeout,
                            stdin=subprocess.DEVNULL, cwd=scratch, env=model_env())
         if r.returncode != 0:  # a refused, rate-limited or crashed call answered nothing: it must not read as "left unclear"
-            raise subprocess.SubprocessError(f"claude exited {r.returncode}")
+            raise CallFailed(r.returncode)
         return r.stdout or ""
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -657,6 +696,23 @@ def classify_wiki(path, *, dry_run: bool = False, label: str | None = None, vect
     return rep
 
 
+def model_summary(rep: Report) -> str:
+    """What the model pass really did, in one line: the calls made, how many answered and how many failed (with their exit codes), the
+    records it judged and placed; or why no call was made at all (every record already judged unclear by an earlier call). Empty
+    when there was nothing for it to do."""
+    m = rep.model
+    if m["calls"]:
+        codes = f" ({', '.join(m['codes'])})" if m["codes"] else ""
+        answered = m["calls"] - m["failed"]
+        unjudged = f"; {m['unjudged']} not judged, asked again next run" if m["unjudged"] else ""
+        return (f"model pass: {m['calls']} call(s), {answered} answered, {m['failed']} failed{codes}; judged {m['asked']}, "
+                f"placed {m['assigned']}{unjudged}")
+    if m["remembered"]:
+        return (f"model pass: no model call was made: {m['remembered']} record(s) were judged unclear by an earlier call and are asked "
+                f"again only when their text changes")
+    return ""
+
+
 def render(rep: Report, *, unclear_shown: int = 12) -> list[str]:
     lines = [f"{c.wiki} {c.id} +{' +'.join(c.added)}  ({c.why})  {c.text}" for c in rep.changes]
     lines += [f"{rep.wiki} {r['id']} refused: {r['reason']}" for r in rep.refused]
@@ -665,8 +721,9 @@ def render(rep: Report, *, unclear_shown: int = 12) -> list[str]:
     if len(rep.unclear) > unclear_shown:
         lines.append(f"{rep.wiki} ... and {len(rep.unclear) - unclear_shown} more unclear (all of them with --json)")
     lines += [f"{rep.wiki}: {n}" for n in rep.notes]
-    if rep.model["calls"]:
-        lines.append(f"{rep.wiki}: model pass asked {rep.model['asked']} in {rep.model['calls']} call(s), assigned {rep.model['assigned']}")
+    summary = model_summary(rep)
+    if summary:
+        lines.append(f"{rep.wiki}: {summary}")
     if rep.model["remaining"]:
         lines.append(f"{rep.wiki}: {rep.model['remaining']} record(s) not reached by the model pass: the next run takes them")
     elif rep.model["unplaceable"]:
