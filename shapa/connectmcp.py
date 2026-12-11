@@ -183,7 +183,8 @@ def claude_wire(ctx: Ctx, report: Report) -> None:
         wanted = [s.url] if s.url else command(ctx, s)
         current = rc == 0 and all(w in out for w in wanted)
         if current:
-            _record(ctx, "claude-code", [s.name])
+            if s.name in mine:  # one registered before connect ran (by hand, or by the old installer) is the operator's: never recorded, never removed
+                _record(ctx, "claude-code", [s.name])
             continue
         if rc == 0 and s.name not in mine:
             report.notes.append(f"MCP server {s.name} is already registered with a command of your own: kept")
@@ -289,6 +290,8 @@ def json_wire(ctx: Ctx, hid: str, path: Path, key: str, report: Report) -> None:
         if have is not None and have != entry and s.name not in mine:
             report.notes.append(f"MCP server {s.name} in {path.name} is your own entry: kept")
             continue
+        if have == entry and s.name not in mine:
+            continue  # there before connect ran: the operator's, so never recorded and never removed
         if have != entry:
             data.setdefault(key, {})[s.name] = entry
         wrote.append(s.name)

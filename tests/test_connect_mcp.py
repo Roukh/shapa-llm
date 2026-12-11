@@ -183,6 +183,28 @@ def test_claude_without_its_cli_says_how_to_register_by_hand(on):
     assert status == 0 and any("claude CLI is not on PATH" in n for n in reports[0].notes)
 
 
+def test_claude_uninstall_keeps_a_server_that_was_registered_before_connect_ran(on):
+    reg = claude_stub(on)
+    before = '{"type": "stdio", "command": "shapa", "args": ["mcp"]}'  # what the old installer registered
+    reg.write_text(f"shapa {before}\n")
+    go("claude-code")
+    connect.run(opts("claude-code", uninstall=True))
+    assert reg.read_text() == f"shapa {before}\n"
+
+
+def test_an_mcp_entry_that_was_there_before_connect_ran_survives_an_uninstall_of_an_edited_file(on):
+    on.opencode.mkdir(parents=True)
+    entry = {"type": "local", "command": ["shapa", "mcp"]}  # exactly what connect would write, but the operator's
+    path = on.opencode / "opencode.json"
+    path.write_text(json.dumps({"mcp": {"shapa": entry}}))
+    go("opencode")
+    data = read(path)
+    data["theme"] = "dark"  # an edit since: the uninstall takes shapa's entries out of the file instead of restoring it whole
+    path.write_text(json.dumps(data))
+    connect.run(opts("opencode", uninstall=True))
+    assert read(path)["mcp"]["shapa"] == entry and read(path)["theme"] == "dark"
+
+
 def test_claude_uninstall_removes_the_server_it_registered(on):
     reg = claude_stub(on)
     go("claude-code")
