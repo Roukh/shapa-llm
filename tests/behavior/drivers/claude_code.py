@@ -6,7 +6,7 @@ prompt stays. What a normal shapa install adds is then wired back explicitly, fr
 
 - hooks: the ones ``install.sh`` writes (SessionStart bootstrap and ledger hook-start and commit
   catch-up, UserPromptSubmit fetch and correction and serial, PostToolUse(Bash) ledger hook-posttool,
-  Stop capture and maintain, SubagentStop capture, SessionEnd commit), pointed at the sandbox launcher;
+  Stop capture, SubagentStop capture, SessionEnd commit), pointed at the sandbox launcher;
 - the ``shapa`` MCP server (``shapa mcp``) from the sandbox launcher;
 - shapa's own system prompt (core plus the Claude Code adapter, `shapa harness` append mode), added with
   ``--append-system-prompt-file``.
