@@ -414,14 +414,15 @@ def _atomic_write(path: Path, data: bytes, like: Path | None = None) -> None:
 
 
 @contextlib.contextmanager
-def _lock(dry: bool):
-    """One harness command at a time: concurrent installs queue instead of interleaving."""
+def _lock(dry: bool, name: str = "harness.lock"):
+    """One harness command at a time: concurrent installs queue instead of interleaving. ``shapa connect`` takes
+    its own lock (``connect.lock``) because it calls this module's install while it holds it."""
     if dry or fcntl is None:
         yield
         return
     home = shapa_home()
     home.mkdir(parents=True, exist_ok=True)
-    fh = open(home / "harness.lock", "a+")  # noqa: SIM115
+    fh = open(home / name, "a+")  # noqa: SIM115
     deadline = time.monotonic() + LOCK_WAIT
     try:
         while True:
@@ -430,8 +431,8 @@ def _lock(dry: bool):
                 break
             except OSError:
                 if time.monotonic() > deadline:
-                    raise HarnessError("another `shapa harness` command holds the lock",
-                                       f"retry, or remove {home / 'harness.lock'} if none is running") from None
+                    raise HarnessError(f"another `shapa {name.split('.')[0]}` command holds the lock",
+                                       f"retry, or remove {home / name} if none is running") from None
                 time.sleep(0.05)
         yield
     finally:
