@@ -31,10 +31,14 @@ export interface Session {
   stage0: string;
   /** The `scope_load` calls of this session, each as the JSON of its arguments (newest last, at most MAX_SCOPES). */
   scopes: string[];
+  /** The stage-0 rules (`wiki/id@rev`) already carried by deliveries that were cut, while `stage0` is not yet the current digest. */
+  carried: string[];
 }
 
 /** Distinct scope_load calls kept per session: bounded, so a bot that walks a whole tree cannot grow the row without limit. */
 export const MAX_SCOPES = 8;
+/** Stage-0 refs kept as carried: past the session start's own list maximum (instructions.ts `MEMPM_MAX.P`), so the row stays small. */
+const MAX_CARRIED = 130;
 
 type Row = Record<string, SqlStorageValue>;
 
@@ -43,9 +47,12 @@ export class Sessions {
 
   /** The device's live session, or null (none, or idle past SESSION_IDLE_MS). */
   live(device: string, now: number): Session | null {
-    const r: Row | undefined = this.sql.exec(`SELECT session, started, matched, last, stage0, scopes FROM device_sessions WHERE device = ?`, device).toArray()[0];
+    const r: Row | undefined = this.sql.exec(`SELECT session, started, matched, last, stage0, scopes, carried FROM device_sessions WHERE device = ?`, device).toArray()[0];
     if (!r) return null;
-    const s: Session = { id: String(r["session"]), started: Number(r["started"]), matched: Number(r["matched"]), last: Number(r["last"]), stage0: String(r["stage0"]), scopes: JSON.parse(String(r["scopes"])) as string[] };
+    const s: Session = {
+      id: String(r["session"]), started: Number(r["started"]), matched: Number(r["matched"]), last: Number(r["last"]), stage0: String(r["stage0"]),
+      scopes: JSON.parse(String(r["scopes"])) as string[], carried: JSON.parse(String(r["carried"])) as string[],
+    };
     return now - s.last > SESSION_IDLE_MS ? null : s;
   }
 
@@ -62,10 +69,10 @@ export class Sessions {
    *  that is still live carry over (a compaction loses the bot's context, not its work; a new task clears them, `forgetScopes`); those of
    *  one gone idle do not. */
   open(device: string, now: number): Session {
-    const s: Session = { id: randomHex(4), started: now, matched: 0, last: now, stage0: "", scopes: [] };
+    const s: Session = { id: randomHex(4), started: now, matched: 0, last: now, stage0: "", scopes: [], carried: [] };
     this.sql.exec(
       `INSERT INTO device_sessions (device, session, started, matched, last) VALUES (?, ?, ?, 0, ?)
-       ON CONFLICT (device) DO UPDATE SET session = excluded.session, started = excluded.started, matched = 0, last = excluded.last, stage0 = '',
+       ON CONFLICT (device) DO UPDATE SET session = excluded.session, started = excluded.started, matched = 0, last = excluded.last, stage0 = '', carried = '[]',
          scopes = CASE WHEN excluded.last - device_sessions.last > ? THEN '[]' ELSE device_sessions.scopes END`,
       device, s.id, now, now, SESSION_IDLE_MS,
     );
@@ -79,9 +86,15 @@ export class Sessions {
     return { ...s, matched: now, last: now };
   }
 
-  /** The stage-0 rules were handed to this session: remember which, so the next call owes nothing until they change. */
+  /** All the stage-0 rules were handed to this session: remember which, so the next call owes nothing until they change. */
   delivered(device: string, digest: string): void {
-    this.sql.exec(`UPDATE device_sessions SET stage0 = ? WHERE device = ?`, digest, device);
+    this.sql.exec(`UPDATE device_sessions SET stage0 = ?, carried = '[]' WHERE device = ?`, digest, device);
+  }
+
+  /** A delivery that left stage-0 rules out: the session is NOT current. Remember the rules it carried (`wiki/id@rev`, the newest MAX_CARRIED),
+   *  so the next call offers only the rest. */
+  carriedSome(device: string, refs: string[]): void {
+    this.sql.exec(`UPDATE device_sessions SET carried = ? WHERE device = ?`, JSON.stringify(refs.slice(-MAX_CARRIED)), device);
   }
 
   /** A `scope_load` call of this session (its arguments as JSON), kept once each, the newest MAX_SCOPES. A session starts one when it has none. */

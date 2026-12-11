@@ -5,9 +5,11 @@
 // Runs with the skill gate on, like the deployed Worker (vitest.config.ts): the session is the gate's.
 
 import { runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import instructionsSrc from "../src/instructions.ts?raw";
+import { Repo } from "../src/repo.js";
 import { SESSION_IDLE_MS } from "../src/sessions.js";
-import { OWNER, call, env, freshKey, get, mintAll, put, rec, row, send, sync, wiki } from "./helpers.js";
+import { OWNER, TS, call, del, env, freshKey, get, mintAll, put, rec, row, send, sync, wiki } from "./helpers.js";
 import { rpc, tool } from "./mcp-helpers.js";
 
 const sql = <T>(fn: (s: SqlStorage) => T) => runInDurableObject(env.STORE.getByName("main"), (_i, state) => fn(state.storage.sql));
@@ -20,10 +22,16 @@ async function baseline(name = "grok-bot") {
   expect(r.status).toBe(201);
   return { id: r.body.id as string, token: r.body.token as string };
 }
+/** The tests share one store, so each starts from an empty baseline: every stage-0 rule an earlier test made is deleted. */
+async function clearStageZero(token: string) {
+  const left = await sql((s) => s.exec(`SELECT id FROM record_tags WHERE wiki = 'global' AND tag = 'stage:0' AND kind = 'R'`).toArray().map((r) => String(r["id"])));
+  if (left.length) expect((await sync(token, "global", { ops: left.map((id) => del(id, TS, "2026-06-01T00:00:00Z")) })).status).toBe(200);
+}
 /** The operator's device and the global wiki holding one stage-0 rule, A. */
 async function world() {
   const operator = await mintAll(`operator-${++n}`);
   await wiki(operator.token, "global", "global");
+  await clearStageZero(operator.token);
   const ids = { a: `R${7700 + n * 10}`, b: `R${7700 + n * 10 + 1}` };
   await sync(operator.token, "global", { ops: [put(row(ids.a, RULE_A, { tags: ["stage:0"] }))] });
   return { operator, ids };
@@ -216,5 +224,146 @@ describe("bot freshness: break-it", () => {
     });
     expect(countOf(await res.text(), "RELOAD (rules)")).toBe(1);
     void rpc;
+  });
+});
+
+// A full baseline: the 6,000-character budget the Reach contract names, as 36 rules of 150 characters. The freshness block has room for
+// all of them, and a delivery that was cut is never marked delivered (B1).
+const FILLER = "keep the stated scope and report each change with its file and line number so the operator can check the work quickly and fully. ";
+const longRule = (k: number, i: number) => `Baseline rule ${k}-${String(i).padStart(2, "0")}: ${FILLER}`.slice(0, 150).trimEnd();
+const FULL = 36;
+async function fullWorld() {
+  const operator = await mintAll(`operator-${++n}`);
+  await wiki(operator.token, "global", "global");
+  await clearStageZero(operator.token);
+  const k = n;
+  const texts: string[] = [];
+  const ops: unknown[] = [];
+  for (let i = 0; i < FULL; i++) {
+    texts.push(longRule(k, i));
+    ops.push(put(row(`R${9000 + k * 100 + i}`, texts[i]!, { tags: ["stage:0"] })));
+  }
+  expect((await sync(operator.token, "global", { ops })).status).toBe(200);
+  return { operator, texts, k };
+}
+/** How many times each rule text appears across the given texts. */
+const tally = (texts: string[], from: string[]) => texts.map((t) => from.reduce((c, f) => c + countOf(f, t), 0));
+/** Read until a call carries nothing (at most 6 calls); the blocks it carried. */
+async function drain(token: string): Promise<string[]> {
+  const got: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const b = freshOf(await read(token));
+    if (b === undefined) return got;
+    got.push(b);
+  }
+  throw new Error("still carrying blocks after 6 calls");
+}
+
+describe("bot freshness: a cut delivery is never marked delivered (B1)", () => {
+  it("a bot's first calls carry a full 6,000-character baseline, every block under the 8,000-character hook cap, every rule once", async () => {
+    const { texts } = await fullWorld();
+    const bot = await baseline();
+    const got = await drain(bot.token);
+    expect(got.length).toBeGreaterThan(0);
+    for (const b of got) expect(b.length).toBeLessThanOrEqual(8000);
+    expect(got[0]).toMatch(/^RELOAD \(start\)/);
+    // the first block carries most of it (the rest follows on the next call), and nothing is carried twice
+    expect(texts.filter((t) => got[0]!.includes(t)).length).toBeGreaterThan(FULL / 2);
+    if (got.length > 1) expect(got[1]).toMatch(/^RELOAD \(rest\)/);
+    expect(tally(texts, got)).toEqual(texts.map(() => 1));
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+  });
+
+  it("a session_start with a small budget is cut, stays owed, and the next call carries every rule once", async () => {
+    const { texts } = await fullWorld();
+    const bot = await baseline();
+    const s = await start(bot.token, { budget: 2000 });
+    expect(s.text).toContain("MEMPM CUT");
+    const rest = await drain(bot.token);
+    expect(rest.length).toBeGreaterThan(0);
+    expect(tally(texts, [s.text, ...rest])).toEqual(texts.map(() => 1));
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+  });
+
+  it("an asked reload cut at its lean budget stays owed, and every rule still reaches the bot once", async () => {
+    const { texts } = await fullWorld();
+    const bot = await baseline();
+    const s = await start(bot.token, { reload: true, trigger: "task", text: "a new task" });
+    expect(s.text).toContain("MEMPM CUT");
+    const rest = await drain(bot.token);
+    expect(tally(texts, [s.text, ...rest])).toEqual(texts.map(() => 1));
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+  });
+
+  it("a session_start that carried some rules leaves only the others owed, and repeats none", async () => {
+    const { texts } = await fullWorld();
+    const bot = await baseline();
+    const s = await start(bot.token, { budget: 4500 });
+    expect(s.text).toContain("MEMPM CUT");
+    const carried = texts.filter((t) => s.text.includes(t));
+    expect(carried.length).toBeGreaterThan(0);
+    expect(carried.length).toBeLessThan(texts.length);
+    const rest = await drain(bot.token);
+    expect(tally(texts, [s.text, ...rest])).toEqual(texts.map(() => 1)); // all of them, none twice
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+  });
+
+  it("a session_start that fits is delivered: the next call carries nothing", async () => {
+    await fullWorld();
+    const bot = await baseline();
+    const s = await start(bot.token);
+    expect(s.text).not.toContain("MEMPM CUT");
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+  });
+});
+
+describe("bot freshness: the server's own deliveries are logged (D1)", () => {
+  const events = (device: string) => sql((s) => s.exec(`SELECT detail FROM device_events WHERE device = ? AND event = 'reload' ORDER BY id`, device).toArray().map((r) => String(r["detail"])));
+
+  it("logs a start and a rules delivery as reload events naming the rules and their revisions", async () => {
+    const { operator, ids } = await world();
+    const bot = await baseline();
+    await read(bot.token);
+    await changeStageZero(operator, ids.b);
+    await read(bot.token);
+    const log = await events(bot.id);
+    expect(log).toHaveLength(2);
+    expect(log[0]).toMatch(/ start wiki - 1 rules: global\/R\d+@\d+$/);
+    expect(log[1]).toMatch(/ rules wiki - 2 rules: global\/R\d+@\d+ global\/R\d+@\d+$/);
+  });
+
+  it("logs nothing for a call that carries nothing", async () => {
+    await world();
+    const bot = await baseline();
+    await start(bot.token);
+    await read(bot.token);
+    expect(await events(bot.id)).toEqual([]);
+  });
+});
+
+describe("bot freshness: one view per call (D2)", () => {
+  it("a baseline read builds one baseline view, with the delivery owed or not", async () => {
+    const { operator, ids } = await world();
+    const bot = await baseline();
+    const views = async (f: () => Promise<unknown>) => {
+      const spy = vi.spyOn(Repo.prototype, "view");
+      try {
+        await f();
+        return spy.mock.calls.filter((c) => c[0] === "baseline").length;
+      } finally {
+        spy.mockRestore();
+      }
+    };
+    expect(await views(() => read(bot.token))).toBe(1); // owed (a first call)
+    expect(await views(() => read(bot.token))).toBe(1); // owed nothing
+    await changeStageZero(operator, ids.b);
+    expect(await views(() => read(bot.token))).toBe(1); // owed again
+    expect(await views(() => start(bot.token))).toBe(1);
+  });
+});
+
+describe("bot freshness: one stage-0 predicate (D6)", () => {
+  it("the digest and the rule count share one WHERE", () => {
+    expect(countOf(instructionsSrc, "tag = 'stage:0' AND kind = 'R'")).toBe(1);
   });
 });

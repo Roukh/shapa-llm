@@ -75,7 +75,7 @@ const DDL: string[] = [
   // The skill gate (sessions.ts): one row per agent device, the session the SERVER made for it and when skill_match last ran in it.
   `CREATE TABLE IF NOT EXISTS device_sessions (
      device TEXT PRIMARY KEY, session TEXT NOT NULL, started INTEGER NOT NULL, matched INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL,
-     stage0 TEXT NOT NULL DEFAULT '', scopes TEXT NOT NULL DEFAULT '[]') WITHOUT ROWID`,
+     stage0 TEXT NOT NULL DEFAULT '', scopes TEXT NOT NULL DEFAULT '[]', carried TEXT NOT NULL DEFAULT '[]') WITHOUT ROWID`,
   // Hashes of refresh tokens the provider accepted once: presenting one again is a replay (index.ts).
   `CREATE TABLE IF NOT EXISTS refresh_seen (hash TEXT PRIMARY KEY, device TEXT NOT NULL, ts INTEGER NOT NULL) WITHOUT ROWID`,
   // The relation index: tags and links are the relations. Kept in step by Repo.save (every write path)
@@ -126,6 +126,8 @@ const COLUMNS: string[] = [
   // Bot freshness (sessions.ts): the stage-0 digest last delivered to the session, and the scope_load calls it made.
   `ALTER TABLE device_sessions ADD COLUMN stage0 TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE device_sessions ADD COLUMN scopes TEXT NOT NULL DEFAULT '[]'`,
+  // The stage-0 rules (`wiki/id@rev`) a delivery that was cut carried, so the rest is offered without repeating them.
+  `ALTER TABLE device_sessions ADD COLUMN carried TEXT NOT NULL DEFAULT '[]'`,
 ];
 /** Meta key: set once the devices stored before verification existed were graded (see `gradeOnce`). */
 export const VERIFY_KEY = "verify_v1";
