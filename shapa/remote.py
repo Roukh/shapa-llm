@@ -209,18 +209,25 @@ def _global_store() -> str:
         return "local"
 
 
-def cmd_mcp(args) -> int:
-    """The hosted MCP's URL, for an installer: printed only while logged in with ``global_store = hosted``
-    (exit 1 and no output otherwise, so a default install wires nothing). The token never appears here: a
-    harness reads it from the environment variable it names."""
+def hosted_mcp_url() -> str | None:
+    """The hosted MCP's URL while logged in with ``global_store = hosted``, else ``None``. The token never appears
+    here: a harness reads it from the environment variable it names."""
     creds = syncstate.load_credentials()
     if creds is None or _global_store() != "hosted":
-        return 1
+        return None
     try:
-        url = check_url(creds.url)  # a stored URL is re-checked: it goes into a harness config next to a token variable
+        return f"{check_url(creds.url)}/mcp"  # a stored URL is re-checked: it goes into a harness config next to a token variable
     except RemoteError:
+        return None
+
+
+def cmd_mcp(args) -> int:
+    """The hosted MCP's URL, for an installer: printed only while logged in with ``global_store = hosted``
+    (exit 1 and no output otherwise, so a default install wires nothing)."""
+    url = hosted_mcp_url()
+    if url is None:
         return 1
-    print(f"{url}/mcp")
+    print(url)
     return 0
 
 

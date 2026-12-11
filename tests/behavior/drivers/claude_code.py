@@ -4,9 +4,9 @@ What makes the session "blank": ``--safe-mode`` drops every customization of the
 config (its CLAUDE.md, skills, plugins, hooks, MCP servers, agents); the default Claude Code system
 prompt stays. What a normal shapa install adds is then wired back explicitly, from the sandbox only:
 
-- hooks: the ones ``install.sh`` writes (SessionStart bootstrap and ledger hook-start and commit
-  catch-up, UserPromptSubmit fetch and correction and serial, PostToolUse(Bash) ledger hook-posttool,
-  Stop capture, SubagentStop capture, SessionEnd commit), pointed at the sandbox launcher;
+- hooks: the ones ``shapa connect`` writes (``connectclaude.table``: the sync and session start, the ledger,
+  commit and prompt hooks, capture at Stop and SubagentStop, the SessionEnd commit), pointed at the sandbox
+  launcher;
 - the ``shapa`` MCP server (``shapa mcp``) from the sandbox launcher;
 - shapa's own system prompt (core plus the Claude Code adapter, `shapa harness` append mode), added with
   ``--append-system-prompt-file``.
@@ -49,9 +49,10 @@ def claude_available() -> str | None:
 
 def hook_settings(sb: Sandbox, enabled: bool = True, extra: dict[str, list[str]] | None = None,
                   guard: bool = False, gates: bool = False) -> dict:
-    """The hooks `install.sh` writes, with the sandbox launcher as the shapa command. ``guard`` adds the guard hooks
-    (`shapa hook pretool` before every tool, `shapa hook posttool` after an MCP tool), set to block on failure.
-    ``gates`` adds the session gates (`shapa hook subagent-start|subagent-stop|stop`), which the sandbox policy turns on.
+    """The hooks `shapa connect` writes (``connectclaude.table``, the one table), with the sandbox launcher as the shapa
+    command. ``guard`` adds the guard hooks (`shapa hook pretool` before every tool, `shapa hook posttool` after an MCP
+    tool), set to block on failure. ``gates`` adds the session gates (`shapa hook subagent-start|subagent-stop|stop`),
+    which the sandbox policy turns on and the policy compile writes beside the guard.
     *extra* adds shapa commands per event (``{"SessionStart": ["lifecycle prune --session-start"]}``), run with the
     harness config directory pointed at the sandbox so a housekeeping hook never reaches the machine's own."""
     if not enabled:
@@ -61,18 +62,13 @@ def hook_settings(sb: Sandbox, enabled: bool = True, extra: dict[str, list[str]]
     def h(cmd: str, matcher: str = "") -> dict:
         return {"matcher": matcher, "hooks": [{"type": "command", "command": cmd, "timeout": 60}]}
 
-    guard_hooks = {
-        "PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": f"{s} hook pretool --harness claude",
-                                                  "timeout": 10}]}],
-        "PostToolUse": [{"matcher": "mcp__.*", "hooks": [{"type": "command", "command": f"{s} hook posttool --harness claude",
-                                                          "timeout": 10}]}],
-    } if guard else {}
-    hooks = _install_hooks(s, h)
-    if gates:
+    hooks = connect_hooks(s, guard)
+    if gates:  # the session gates are the policy compile's, written only while a gate is on
         for event, name in (("SubagentStart", "subagent-start"), ("SubagentStop", "subagent-stop"), ("Stop", "stop")):
             hooks[event] = [h(f"{s} hook {name} --harness claude"), *hooks.get(event, [])]
-    for event, entries in guard_hooks.items():
-        hooks[event] = [*entries, *hooks.get(event, [])]
+    if guard:  # the pre-tool guard is the policy compile's, not the table's
+        hooks["PreToolUse"] = [{"matcher": "", "hooks": [{"type": "command", "command": f"{s} hook pretool --harness claude",
+                                                         "timeout": 10}]}, *hooks.get("PreToolUse", [])]
     for event, commands in (extra or {}).items():
         hooks.setdefault(event, []).extend(h(shlex.join(hook_argv(sb, c))) for c in commands)
     return {"hooks": hooks}
@@ -91,16 +87,17 @@ def hook_argv(sb: Sandbox, sub: str) -> list[str]:
             f"CLAUDE_CONFIG_DIR={sb.root}/harness-config", str(sb.launcher), *sub.split()]
 
 
-def _install_hooks(s: str, h) -> dict:
-    return {
-        "SessionStart": [h(f"{s} bootstrap"), h(f"{s} ledger hook-start"), h(f"{s} commit --hook")],
-        "UserPromptSubmit": [h(f"{s} fetch"), h(f"{s} correction"), h(f"{s} serial --hook"), h(f"{s} reload --hook")],
-        "SubagentStart": [h(f"{s} reload --hook")],
-        "PostToolUse": [h(f"{s} ledger hook-posttool", "Bash")],
-        "Stop": [h(f"{s} capture")],
-        "SubagentStop": [h(f"{s} capture")],
-        "SessionEnd": [h(f"{s} commit --hook")],
-    }
+def connect_hooks(s: str, guard: bool) -> dict:
+    """The session hooks of ``connectclaude.table`` with *s* as the shapa command. The lifecycle housekeeping is left
+    out: a session adds it through ``extra`` with the harness config directory pointed at the sandbox."""
+    sys.path.insert(0, str(REPO))
+    from shapa import connect, connectclaude, connecthooks  # noqa: PLC0415 - the checkout under test
+
+    specs = [sp for sp in connectclaude.table(connect.Ctx(connect.Opts()), guard) if " lifecycle " not in f" {sp.command} "]
+    hooks: dict = {}
+    connecthooks.add(hooks, specs)
+    connecthooks.retarget(hooks, s)
+    return hooks
 
 
 def mcp_settings(sb: Sandbox, files_server: bool = False) -> dict:

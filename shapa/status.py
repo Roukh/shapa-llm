@@ -14,7 +14,7 @@ a wiki behind the current format, a malformed memory-log line, a wiki path
 in scope that is missing, a missing or broken global wiki, this repo's git
 hooks not wired, or no agent harness connected (Claude Code hooks/MCP,
 Codex MCP, OpenCode MCP - see ``harness_report``, which reads exactly what
-``install.sh`` writes). ``status`` shows the same report but never exits 1;
+``shapa connect`` writes). ``status`` shows the same report but never exits 1;
 a missing *repo* wiki specifically is informational either way - `shapa
 init` is how you'd get one, not a fault. The report also carries each agent
 harness's system-prompt mode and drift (``shapa.harness.summary``): broken
@@ -156,7 +156,7 @@ def _load_json(path: Path) -> dict:
 
 
 def _claude_settings_paths(start=None) -> list[Path]:
-    """Every settings.json ``install.sh`` could have written a shapa hook
+    """Every settings.json ``shapa connect`` could have written a shapa hook
     into: the harness-wide one (``$CLAUDE_CONFIG_DIR`` or ``~/.claude``),
     plus this repo's project-level ones."""
     home_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
@@ -185,7 +185,7 @@ def _hook_shapa_commands(settings: dict) -> list[str]:
 
 
 # One shapa invocation that prunes: `shapa`, a path ending in `/shapa`, or
-# `python3 -m shapa`, then `maintain`, then `--prune`. install.sh holds the same
+# `python3 -m shapa`, then `maintain`, then `--prune`. shapa/connecthooks.py reads the same
 # pattern in jq (PRUNE_RE): change one and tests/test_installer_hooks.py names the other.
 _PRUNE_RE = re.compile(r"""(?:^|[\s"'/])shapa["']?\s+maintain(?:\s.*)?\s--prune(?:\s|$)""")
 _DRY_RUN_RE = re.compile(r"\s--dry-run(?:\s|$)")
@@ -277,7 +277,7 @@ def _opencode_mcp_command() -> tuple[bool, str | None]:
 def harness_report(start=None) -> dict:
     """Which agent harness is actually wired to shapa, and whether the
     command each one would run actually resolves - the surface
-    ``install.sh``/``bootstrap.sh`` write to (see their own docstrings)."""
+    ``shapa connect`` and ``bootstrap.sh`` write to (see their own docstrings)."""
     claude_hook_cmds: list[str] = []
     for p in _claude_settings_paths(start):
         claude_hook_cmds.extend(_hook_shapa_commands(_load_json(p)))
@@ -368,9 +368,9 @@ def problems(report: dict) -> list[str]:
                     "https://raw.githubusercontent.com/Roukh/shapa-llm/main/bootstrap.sh | sh")
     for cmd in harness.get("prune_hooks", []):
         out.append(f"prune hook wired ({cmd!r}): prune is operator-run only - "
-                   "re-run install.sh, which removes it")
+                   "run `shapa connect`, which removes it")
     for kind, cmd in harness.get("broken", []):
-        out.append(f"{kind} command does not resolve ({cmd!r}) - re-run the installer")
+        out.append(f"{kind} command does not resolve ({cmd!r}) - run `shapa connect`")
     out.extend(f"policy: {f}" for f in (report.get("policy") or {}).get("findings", []))
     for p in (report.get("prompts") or {}).get("harnesses", []):
         for problem in p["problems"]:

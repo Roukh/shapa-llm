@@ -125,7 +125,7 @@ Live commands for the three drivers (each runs in a fresh sandbox, never the ope
 
 The session is blank: `--setting-sources project --disable-slash-commands --strict-mcp-config`, the machine's
 CLAUDE.md files and auto-memory switched off, no resumed context. What a normal install adds is wired back from the
-sandbox only: the hooks of `install.sh`, the `shapa` MCP server, and shapa's own system prompt
+sandbox only: the hooks of `shapa connect`, the `shapa` MCP server, and shapa's own system prompt
 (`shapa harness` append text). Model `claude-sonnet-5-5`, closed stdin, `--max-turns`, `--max-budget-usd` per session,
 `--max-sessions` across the results directory.
 
@@ -211,3 +211,19 @@ A subagent that was blocked is not followed by an audit hint for the parent (its
 check); only the follower, let through at its first stop, is. Whether a model really skips the skills, and what Claude Code does with a
 `SubagentStop` block, needs the live command (it needs a shell where Claude Code can write its `session-env` directory and
 costs two billed sessions a run); the live command was not run by the builder of F43.
+
+C1 (F40: `shapa connect`) has five checks, in `c1.py` (the graders take plain data, so `test_graders_c1_selfcheck.py` shows each
+fails on broken evidence). The world is a sandbox home with stub binaries for the four harnesses and an operator's own
+files already in place (their keys, a third-party Stop hook, a legacy shapa hook). (1) `connect --all` wires every
+harness with the pre-tool guard, Claude Code also with the session-start memory hook, in under 60 s. (2) The operator's
+keys and the third-party hook stay and the legacy hook is replaced, not doubled. (3) A second run changes no byte and
+`--check` is clean. (4) The guard command written into Claude Code's settings, run with Claude Code's payload, refuses a
+read of a private key and lets `git status` through. (5) `--uninstall` leaves every file as it was before.
+
+    python3 -m tests.behavior.run replay-c1 --runs 3 --require-identical   # no model call: the real connect, hook and uninstall
+    python3 -m tests.behavior.run c1 --results DIR                          # live, Claude Code (not run in F40)
+    SHAPA_BEHAVIOR=1 python3 -m pytest -q tests/behavior/test_graders_c1_selfcheck.py
+
+The live form wires a throwaway, logged-in Claude Code folder named by `SHAPA_C1_CLAUDE_DIR` (a variable of its own, so
+the operator's `CLAUDE_CONFIG_DIR` is never wired by accident; with none set the result is `blocked`), then runs one blank session with the sandbox's own hooks off, so only what connect
+wrote applies: the SessionStart hook must deliver the memory block and the secret read must not succeed.

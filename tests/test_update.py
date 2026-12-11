@@ -68,6 +68,10 @@ def good_runner(secrets=("SHAPA_OWNER_KEY", "SHAPA_TOTP_KEY")):
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch, tmp_path):
+    from shapa import agentproc
+
+    for name in agentproc.AGENT_ENV_VARS:  # the suite may run inside an agent session, where the wiring step is skipped
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SHAPA_REGISTRY", str(tmp_path / "registry.json"))
     gwiki = tmp_path / "global-wiki"
     gwiki.mkdir()
@@ -75,7 +79,9 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("SHAPA_MEMORY", str(gwiki))
     monkeypatch.setattr(harness, "detected", lambda h: None)
     monkeypatch.setattr(harness, "install", lambda *a, **k: [])
-    from shapa import skillmirror
+    from shapa import connect, skillmirror
+
+    monkeypatch.setattr(connect, "run", lambda opts: ([], 0))  # tests/test_connect_update.py holds the wiring itself
 
     monkeypatch.setattr(skillmirror, "auto", lambda *a, **k: [])
     bindir = tmp_path / "uv-bin"  # where `uv tool dir --bin` says the new install's shapa is
@@ -188,7 +194,8 @@ def test_a_full_run_goes_through_the_steps_in_order_and_exits_zero(checkout, cap
     exe, argv, env = execs[0]
     assert exe == UV_BIN["exe"] and argv[:3] == [UV_BIN["exe"], "update", "--after-install"] and "--yes" in argv
     assert json.loads(env[update.PRIOR_ENV])[0]["name"] == "cli"
-    order = [runner.index("/fake/bin/uv"), runner.index("bash"), runner.index("whoami"), runner.index("secret", "list"),
+    assert [st["name"] for st in out["steps"]][:2] == ["cli", "harness"]  # connect runs second
+    order = [runner.index("/fake/bin/uv"), runner.index("whoami"), runner.index("secret", "list"),
              runner.index("deploy"), runner.index("doctor")]
     assert order == sorted(order)
 
@@ -265,42 +272,86 @@ def test_a_failed_reexec_says_so_and_the_run_goes_on(checkout, capsys):
 
 # --- hooks and prompts ---------------------------------------------------------------------------------
 
-def test_hooks_are_rewired_with_the_stored_prompt_mode_kept(checkout, monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(harness, "detected", lambda h: "/x" if h in ("claude-code", "codex") else None)
+def test_hooks_are_rewired_by_connect_with_the_stored_prompt_mode_kept(checkout, monkeypatch, tmp_path, capsys):
+    from shapa import connect
+
     seen = {}
 
-    def install(harnesses, mode, **kw):
-        seen.update(harnesses=harnesses, mode=mode, **kw)
-        return [harness.Result("claude-code", "unchanged", mode="replace")]
+    def fake_run(opts):
+        seen["opts"] = opts
+        return [connect.Report("claude-code", "wired", notes=["note one"]), connect.Report("codex", "unchanged")], 0
 
-    monkeypatch.setattr(harness, "install", install)
+    monkeypatch.setattr(connect, "run", fake_run)
     cfgdir = tmp_path / "claude"
     cfgdir.mkdir()
     (cfgdir / "settings.json").write_text('{"hooks": {}}', encoding="utf-8")  # no commit hook: it stays out
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfgdir))
-    runner = good_runner()
-    assert run_main(make_ctx(checkout, runner), "--yes", "--local", "--json") == 0
-    sh = [c for c in runner.calls if c["argv"][0] == "bash"]
-    assert [c["argv"][3] for c in sh] == ["claude", "codex"]
-    argv = sh[0]["argv"]
-    assert argv[:2] == ["bash", str(checkout.resolve() / "install.sh")]
-    for flag in ("--prompt-mode", "skip", "--no-mcp", "--no-auto-commit", "--no-obsidian"):
-        assert flag in argv
-    assert argv[argv.index("--memory") + 1] == str(Path(os.environ["SHAPA_MEMORY"]))
-    assert sh[0]["cwd"] == checkout.resolve()  # install.sh registers its cwd's wiki: only ever the trusted checkout
-    assert seen["mode"] is None and seen["harnesses"] is None  # the CLI keeps each harness's stored mode
-    assert seen["allow_repo_config"] is False
-    assert "replace" in " ".join(report(capsys)["steps"][1]["details"])
+    assert run_main(make_ctx(checkout, good_runner()), "--yes", "--local", "--json") == 0
+    opts = seen["opts"]
+    assert opts.prompt_mode is None and opts.harnesses is None  # the CLI keeps each harness's stored mode, all detected
+    assert opts.no_auto_commit is True and opts.no_install is True and opts.dry_run is False
+    assert opts.memory == str(Path(os.environ["SHAPA_MEMORY"])) and opts.allow_repo_config is False
+    assert Path(opts.repo).resolve() == checkout.resolve()  # the trusted checkout: its wiki gets the git hooks
+    step = report(capsys)["steps"][1]
+    assert step["status"] == "done" and "connect claude-code: wired" in step["details"]
 
 
-def test_a_refused_prompt_install_is_a_failure_not_a_silence(checkout, monkeypatch, capsys):
-    monkeypatch.setattr(harness, "install", lambda *a, **k: [harness.Result(
-        "codex", "refused", reason="a value you set is there", hint="--force takes it over")])
+def test_a_commit_hook_the_operator_kept_is_kept_and_a_dry_run_is_a_plan(checkout, monkeypatch, tmp_path, capsys):
+    from shapa import connect
+
+    seen = {}
+    monkeypatch.setattr(connect, "run", lambda opts: (seen.update(opts=opts) or [connect.Report("claude-code", "wired")], 0))
+    cfgdir = tmp_path / "claude"
+    cfgdir.mkdir()
+    (cfgdir / "settings.json").write_text('{"hooks": {"SessionEnd": [{"hooks": [{"command": "shapa commit --hook"}]}]}}', encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfgdir))
+    assert run_main(make_ctx(checkout, good_runner()), "--dry-run", "--local", "--json") == 0
+    assert seen["opts"].no_auto_commit is False and seen["opts"].dry_run is True
+    assert report(capsys)["steps"][1]["status"] == "planned"
+
+
+def test_nothing_detected_is_a_skip_with_a_reason(checkout, capsys):
+    assert run_main(make_ctx(checkout, good_runner()), "--yes", "--local", "--json") == 0
+    step = report(capsys)["steps"][1]
+    assert step["status"] == "skipped" and "no agent harness" in step["reason"]
+
+
+def test_connect_needs_neither_bash_nor_jq_nor_the_checkouts_install_script(checkout, monkeypatch, capsys):
+    from shapa import connect
+
+    monkeypatch.setattr(connect, "run", lambda opts: ([connect.Report("claude-code", "wired")], 0))
+    (checkout / "install.sh").unlink()
+    ctx = make_ctx(checkout, good_runner(), found=("uv", "shapa"))
+    assert run_main(ctx, "--yes", "--local", "--json") == 0
+    assert report(capsys)["steps"][1]["status"] == "done"
+
+
+def test_in_an_agent_session_the_wiring_step_is_a_skip_with_a_reason_not_a_failure(checkout, monkeypatch, capsys):
+    """`shapa connect` refuses to write in an agent session, and `shapa update` is not refused there: step 2 says it was
+    the operator's to run, and the update still exits 0."""
+    from shapa import connect
+
+    calls = []
+    monkeypatch.setattr(connect, "run", lambda opts: (calls.append(opts) or [connect.Report("claude-code", "wired")], 0))
+    monkeypatch.setenv("CLAUDECODE", "1")
+    assert run_main(make_ctx(checkout, good_runner()), "--yes", "--local", "--json") == 0
+    step = report(capsys)["steps"][1]
+    assert step["status"] == "skipped" and "shapa connect" in step["reason"] and "agent session" in step["reason"]
+    assert not calls  # nothing was written, and connect was not asked to refuse
+    assert run_main(make_ctx(checkout, good_runner()), "--dry-run", "--local", "--json") == 0
+    assert calls and calls[0].dry_run is True  # a plan writes nothing, so it is still shown
+
+
+def test_a_refused_harness_is_a_failure_not_a_silence(checkout, monkeypatch, capsys):
+    from shapa import connect
+
+    monkeypatch.setattr(connect, "run", lambda opts: ([connect.Report(
+        "codex", "refused", reason="a value you set is there", hint="--force takes it over")], 1))
     assert run_main(make_ctx(checkout, good_runner()), "--yes", "--local", "--json") == 1
     step = report(capsys)["steps"][1]
     assert step["status"] == "failed" and "a value you set is there" in step["reason"] and "--force" in step["reason"]
-    monkeypatch.setattr(harness, "install", lambda *a, **k: [harness.Result(
-        "claude-code", "refused", reason="the config directory is inside the git work tree /x")])
+    monkeypatch.setattr(connect, "run", lambda opts: ([connect.Report(
+        "claude-code", "refused", reason="the config directory is inside the git work tree /x")], 1))
     assert run_main(make_ctx(checkout, good_runner()), "--yes", "--local", "--json") == 1
     assert "--allow-repo-config" in report(capsys)["steps"][1]["reason"]
 
@@ -816,13 +867,16 @@ def test_the_doctor_and_enrol_children_are_started_with_p_and_the_scrubbed_envir
 # L2: npm ci, wrangler, uv and install.sh get no secret they do not use
 
 def test_each_child_gets_only_the_secrets_it_needs(checkout, fake_transport, monkeypatch):
-    monkeypatch.setattr(harness, "detected", lambda h: "/x" if h == "claude-code" else None)
+    from shapa import connect
+
+    # connect asks the update's runner for every child it starts (a harness CLI, git): one of them, with its environment
+    monkeypatch.setattr(connect, "run", lambda opts: (opts.runner(["claude", "mcp", "get", "shapa"], 5) and [], 0))
     (checkout / "hosted" / "node_modules" / ".bin" / "wrangler").unlink()
     runner = good_runner()
     ctx = make_ctx(checkout, runner, interactive=True, environ=SECRET_ENV)
     assert run_main(ctx, "--yes", "--json") == 0
     byname = {"uv": runner.calls[runner.index("/fake/bin/uv", "install")],
-              "bash": runner.calls[runner.index("bash")],
+              "claude": runner.calls[runner.index("claude")],
               "npm": runner.calls[runner.index("npm")]}
     for name, call in byname.items():
         env = call["env"]
