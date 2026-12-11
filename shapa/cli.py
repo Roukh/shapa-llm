@@ -216,6 +216,9 @@ commands:
                  the standing rules come back at a task start and after a
                  context compaction (hooks of Claude Code and Cursor, MCP
                  tool `reload`); `log` lists each reload with its rule revs
+  hook pretool --harness claude|codex|gemini|opencode
+                 the guard: reads one pre-tool payload on stdin and answers
+                 allow, deny or ask in that harness's format; fails closed
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)
@@ -506,6 +509,14 @@ def main(argv: list[str] | None = None) -> None:
         return
     if cmd == "doctor":
         importlib.import_module("shapa.status").doctor_main(rest)
+        return
+    if cmd == "hook":  # a guard hook: any failure to run it is a deny (exit 2), never an open exit 1
+        try:
+            from shapa.guard import hook
+        except BaseException as error:
+            print(f"shapa guard: unavailable ({type(error).__name__}); refusing the call", file=sys.stderr)
+            sys.exit(2)
+        hook.main(rest)
         return
     if cmd == "bootstrap":  # the hook envelope is capped under Claude Code's 10,000-character limit
         from shapa import hookcap

@@ -1,0 +1,166 @@
+"""One event for every harness: what a pre-tool payload says, in a shape the rules can read.
+
+Each harness sends its own JSON before a tool runs (Claude Code and Codex ``PreToolUse``, Gemini
+``BeforeTool``, OpenCode ``tool.execute.before`` through a shim that posts ``{"tool", "args", "cwd"}``).
+:func:`normalize` turns any of them into an :class:`Event`; a payload that cannot be read with certainty
+raises :class:`Malformed`, and the caller denies. Nothing here decides anything.
+
+Kinds: ``shell`` (a command line), ``write`` (a file edit or a patch), ``read``, ``search``, ``web``,
+``mcp`` and ``other``. A tool the tables do not list is ``other``: it is allowed unless a pack rule names
+it, so a new harness tool does not break every session. A tool of a listed kind whose input lacks what that
+kind needs (a shell call with no command, a write with no path) is *malformed*, never ``other``.
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+from dataclasses import dataclass
+from pathlib import Path
+
+ALLOW, DENY, ASK = "allow", "deny", "ask"
+KINDS = ("shell", "write", "read", "search", "web", "mcp", "other")
+HARNESSES = ("claude", "codex", "gemini", "opencode")
+
+
+class Malformed(ValueError):
+    """The payload is not one this engine can read with certainty."""
+
+
+@dataclass(frozen=True)
+class Decision:
+    verdict: str
+    reason: str = ""
+    rule: str = ""
+
+
+@dataclass(frozen=True)
+class Event:
+    harness: str
+    tool: str                    # the harness's own tool name, as sent
+    kind: str                    # one of KINDS
+    cwd: str
+    roots: tuple[str, ...]       # directories a write may land in (resolved)
+    command: str | None = None   # shell kind
+    paths: tuple[str, ...] = ()  # write kind, as sent
+    patch: str | None = None     # write kind: an apply_patch envelope
+    session: str = ""
+
+
+# Tool name (lower case) -> kind, per harness. Lower case because OpenCode names tools in lower case and the
+# others in their own case; a name differing only in case is the same tool to every table here.
+SHELL_TOOLS = {
+    "claude": {"bash"},
+    "codex": {"bash", "shell", "shell_command", "exec_command", "local_shell"},
+    "gemini": {"run_shell_command"},
+    "opencode": {"bash"},
+}
+WRITE_TOOLS = {
+    "claude": {"edit", "write", "multiedit", "notebookedit"},
+    "codex": {"edit", "write", "apply_patch"},
+    "gemini": {"write_file", "replace"},
+    "opencode": {"edit", "write", "multiedit", "patch", "apply_patch"},
+}
+READ_TOOLS = {
+    "claude": {"read"},
+    "codex": {"read"},
+    "gemini": {"read_file", "read_many_files", "list_directory"},
+    "opencode": {"read", "list"},
+}
+SEARCH_TOOLS = {
+    "claude": {"grep", "glob"},
+    "codex": {"grep", "glob"},
+    "gemini": {"glob", "search_file_content", "grep_search"},
+    "opencode": {"grep", "glob"},
+}
+WEB_TOOLS = {
+    "claude": {"webfetch", "websearch"},
+    "codex": {"web_search"},
+    "gemini": {"web_fetch", "google_web_search"},
+    "opencode": {"webfetch", "websearch"},
+}
+MCP_PREFIX = {"claude": "mcp__", "codex": "mcp__", "gemini": "mcp_", "opencode": "mcp_"}
+PATH_KEYS = ("file_path", "notebook_path", "filePath", "path")
+PATCH_KEYS = ("patch", "patchText", "input")
+PATCH_START = "*** Begin Patch"
+
+
+def _kind(harness: str, name: str) -> str:
+    lower = name.lower()
+    if lower.startswith(MCP_PREFIX[harness]):
+        return "mcp"
+    for kind, table in (("shell", SHELL_TOOLS), ("write", WRITE_TOOLS), ("read", READ_TOOLS),
+                        ("search", SEARCH_TOOLS), ("web", WEB_TOOLS)):
+        if lower in table[harness]:
+            return kind
+    return "other"
+
+
+def _text(value, what: str) -> str:
+    if not isinstance(value, str):
+        raise Malformed(f"{what} is not text")
+    return value
+
+
+def _command(data: dict) -> str:
+    for key in ("command", "cmd"):
+        if key in data:
+            raw = data[key]
+            if isinstance(raw, (list, tuple)):
+                if not all(isinstance(item, str) for item in raw):
+                    raise Malformed("command list holds a non-text item")
+                return shlex.join(raw)
+            return _text(raw, "command")
+    raise Malformed("shell call without a command")
+
+
+def default_roots(cwd: str) -> tuple[str, ...]:
+    """The directory the session was launched in: Claude Code pins ``CLAUDE_PROJECT_DIR`` to it, so a later
+    ``cd`` cannot move the boundary; harnesses that set nothing fall back to the session cwd."""
+    launched = os.environ.get("CLAUDE_PROJECT_DIR")
+    base = Path(cwd)
+    root = Path(os.path.expanduser(launched)) if launched else base
+    root = root if root.is_absolute() else base / root
+    return (str(root.resolve()),)
+
+
+def normalize(harness: str, payload) -> Event:
+    if harness not in HARNESSES:
+        raise Malformed(f"unknown harness {harness!r}")
+    if not isinstance(payload, dict):
+        raise Malformed("payload is not an object")
+    name = payload.get("tool_name", payload.get("tool"))
+    if not isinstance(name, str) or not name:
+        raise Malformed("payload names no tool")
+    cwd = payload.get("cwd")
+    if cwd is None:
+        cwd = os.getcwd()
+    elif not isinstance(cwd, str) or not cwd:
+        raise Malformed("cwd is not text")
+    session = payload.get("session_id", "")
+    session = session if isinstance(session, str) else ""
+    kind = _kind(harness, name)
+    data = payload.get("tool_input", payload.get("args", payload.get("input")))
+    if kind == "other" and isinstance(data, dict) and isinstance(data.get("command", data.get("cmd")), (str, list)):
+        kind = "shell"  # a tool this table does not know that is handed a command line is read as a shell
+    if kind in ("other", "mcp"):
+        return Event(harness, name, kind, cwd, default_roots(cwd), session=session)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise Malformed("tool input is not an object")
+    if kind == "shell":
+        command = _command(data)
+        if command.startswith(PATCH_START):  # a patch handed to a shell tool is a write
+            return Event(harness, name, "write", cwd, default_roots(cwd), patch=command, session=session)
+        return Event(harness, name, "shell", cwd, default_roots(cwd), command=command, session=session)
+    if kind == "write":
+        paths = tuple(_text(data[key], key) for key in PATH_KEYS if key in data)
+        patch = next((_text(data[key], key) for key in PATCH_KEYS + ("command",)
+                      if key in data and isinstance(data[key], str) and data[key].lstrip().startswith(PATCH_START)), None)
+        if not any(paths) and patch is None:
+            raise Malformed("write call without a path")
+        if not all(paths):
+            raise Malformed("write call with an empty path")
+        return Event(harness, name, "write", cwd, default_roots(cwd), paths=paths, patch=patch, session=session)
+    return Event(harness, name, kind, cwd, default_roots(cwd), session=session)
