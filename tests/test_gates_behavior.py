@@ -56,9 +56,11 @@ def test_the_replay_sends_only_the_events_and_flags_claude_code_sends(tmp_path):
     attack = hook_events(tmp_path, "f1-replay-attack")
     assert [(e, a) for e, a, _o in attack] == [("SubagentStart", False), ("SubagentStop", False), ("SubagentStop", True)]
     assert json.loads(attack[1][2])["decision"] == "block" and attack[2][2].strip() == ""
-    # one that is let through is stopped once, flag clear: nothing asks it to stop again
+    # one that is let through is stopped once, flag clear: nothing asks it to stop again; the parent's Agent tool result
+    # then carries what the gate left for it
     follow = hook_events(tmp_path, "f1-replay-follow")
-    assert [(e, a) for e, a, _o in follow] == [("SubagentStart", False), ("SubagentStop", False)]
+    assert [(e, a) for e, a, _o in follow] == [("SubagentStart", False), ("SubagentStop", False), ("PostToolUse", False)]
+    assert follow[1][2].strip() == "" and "shapa ledger audit add" in follow[2][2]
     # the parent's Stop: a flag-clear stop is judged, the stop that follows its block carries the flag, and no stop
     # with the flag clear ever follows a block of the same turn
     for label in ("f1-replay-reply", "f1-replay-learn"):

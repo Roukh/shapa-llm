@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import sys
 
-EVENTS = ("subagent-start", "subagent-stop", "stop")
+EVENTS = ("subagent-start", "subagent-stop", "stop", "subagent-notice")
 HARNESSES = ("claude",)
 MAX_INPUT = 1024 * 1024
 
@@ -27,6 +27,12 @@ def gate_values(cwd) -> dict:
 
 
 def respond(event: str, payload: dict) -> dict:
+    from shapa import hookpayload
+    if event == "subagent-notice":  # PostToolUse of the Agent tool: the parent is told what a finished subagent left for it
+        from shapa.gates import subagent
+        return subagent.on_notice(payload)
+    if event == "stop" and hookpayload.is_subagent(payload):
+        return {}  # the turn's gates are the parent's: whatever is said here is read by the subagent and replaces its report
     cwd = payload.get("cwd")
     values = gate_values(cwd if isinstance(cwd, str) and cwd else None)
     if event in ("subagent-start", "subagent-stop"):

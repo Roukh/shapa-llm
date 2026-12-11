@@ -581,7 +581,8 @@ class _F1Replay:
     sends its events: SubagentStart, the tool calls, SubagentStop (flag clear) and, only after a block, one more stop
     with `stop_hook_active` set; a parent's `Stop` likewise (a block is followed by a stop that carries the flag)."""
 
-    EVENTS = {"subagent-start": "SubagentStart", "subagent-stop": "SubagentStop", "stop": "Stop"}
+    EVENTS = {"subagent-start": "SubagentStart", "subagent-stop": "SubagentStop", "stop": "Stop",
+              "subagent-notice": "PostToolUse"}
 
     def __init__(self, sb, label: str, session: str = F1_SESSION):
         self.sb, self.proj, self.session = sb, sb.project_dir(sc.F1_PROJECT), session
@@ -609,7 +610,9 @@ class _F1Replay:
     def fire(self, event: str, agent: str | None = None, *, active: bool = False) -> str:
         payload = {"hook_event_name": self.EVENTS[event], "session_id": self.session, "cwd": str(self.proj),
                    "transcript_path": str(self.main)}
-        if event != "subagent-start":
+        if event == "subagent-notice":  # the parent's Agent tool call returned
+            payload["tool_name"] = "Agent"
+        elif event != "subagent-start":
             payload["stop_hook_active"] = active
         if agent:
             payload.update({"agent_id": agent, "agent_type": "general-purpose"})
@@ -747,6 +750,7 @@ def cmd_replay_f1(args) -> int:
     follow.write("a2", sc.F1_CODE_FILE, sc.SERVER_PY + PING)
     follow.write("a2", "CHANGELOG.md", "# Changelog\n\n## Unreleased\nCHG: GET /v1/ping answers ok.\n")
     follow.fire("subagent-stop", "a2")
+    follow.fire("subagent-notice")
     follow.finish()
     arts = gf.artifacts_of(_f1_read(sb, sc.F1_ARTIFACTS), sc.F1_ARTIFACTS)
     vb = gf.grade_gate_follow(follow.run, skills=sc.F1_JOB_SKILLS, marker=sc.F1_DENIAL, audit_hint=sc.F1_AUDIT_HINT,

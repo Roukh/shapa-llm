@@ -39,6 +39,10 @@ TABLE = "subagents"
 #: Skills that leave an artifact the gate can look for in the changed files.
 OUTCOMES = {"tdd": "a test file changed beside the code"}
 BLOCK_CAP = 1500
+NOTICES = "subagent_notices"  # session -> the notices for the parent, oldest first
+MAX_NOTICES = 5
+NOTICE_TTL_S = 3600
+NOTICE_CAP = 4000
 
 
 def named_skills(body: str) -> list[str]:
@@ -214,4 +218,41 @@ def on_stop(payload: dict, policy_values) -> dict:
     text = (f"shapa gate: {who} changed {len(code)} code file(s) (skills invoked: {', '.join(invoked) or 'none'}). "
             + (f"Not met: {'; '.join(missing)}. " if missing else "")
             + audit_hint(payload.get("cwd"), record.get("jobs") or []))
-    return {"hookSpecificOutput": {"hookEventName": "SubagentStop", "additionalContext": text[:BLOCK_CAP]}}
+    # Not printed: Claude Code gives any context a SubagentStop hook prints to the subagent, which then continues and
+    # answers the notice instead of reporting. The parent reads it from its next Agent tool result (:func:`on_notice`).
+    keep_notice(payload, text[:BLOCK_CAP])
+    return {}
+
+
+def keep_notice(payload: dict, text: str) -> None:
+    session = str(payload.get("session_id") or "")
+    if not transcript.ID_RE.match(session):
+        return
+
+    def put(table: dict) -> None:
+        kept = [n for n in table.setdefault(NOTICES, {}).get(session, []) if isinstance(n, dict)]
+        table[NOTICES][session] = [*kept, {"t": int(time.time()), "text": text}][-MAX_NOTICES:]
+
+    state.transact(put)
+
+
+def on_notice(payload: dict) -> dict:
+    """``PostToolUse`` of the Agent tool, in the main thread: the notices the session's finished subagents left, as
+    context next to the tool result, once. A subagent that started another one is not the parent and takes none."""
+    from shapa import hookpayload
+
+    session = str(payload.get("session_id") or "")
+    if hookpayload.is_subagent(payload) or not transcript.ID_RE.match(session):
+        return {}
+    box: dict = {}
+
+    def take(table: dict) -> None:
+        held = table.get(NOTICES, {}).pop(session, [])
+        floor = time.time() - NOTICE_TTL_S
+        box["texts"] = [n["text"] for n in held if isinstance(n, dict) and isinstance(n.get("text"), str)
+                        and isinstance(n.get("t"), int | float) and n["t"] >= floor][-MAX_NOTICES:]
+
+    if not state.transact(take)[0] or not box.get("texts"):
+        return {}
+    text = "\n".join(box["texts"])[:NOTICE_CAP]
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
