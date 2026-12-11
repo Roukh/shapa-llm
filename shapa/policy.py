@@ -252,7 +252,7 @@ def spec_for(key: str) -> Spec | None:
 _SECRETS = (".env", ".env.*", "**/.env", "**/.env.*", ".dev.vars", "~/.aws", "~/.ssh", "~/.shapa/remote.token*")
 #: Every pack shipped in ``shapa/assets/policy`` (a test holds this list equal to the folder): the guard loads only
 #: the packs the policy names, so a preset that left one out would switch its rules off.
-_PACKS = ("cli", "core", "git", "protect", "secrets", "shapa_policy", "shell", "web")
+_PACKS = ("cli", "core", "git", "orchestrator", "protect", "secrets", "shapa_policy", "shell", "web")
 #: The session gates (shapa/gates) are the operator's choice, not a preset's: every preset leaves them off, and
 #: ``[gates]`` in the global file turns them on (a lower layer may only turn one on, never off).
 _GATES_OFF = {"gates.skills": "off", "gates.always_skills": (), "gates.learn": "off", "gates.reply": "off"}

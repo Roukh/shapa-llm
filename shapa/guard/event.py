@@ -56,6 +56,7 @@ class Event:
     web: dict | None = None      # web and mcp kinds: the tool's input, as sent
     texts: tuple[str, ...] = ()  # write kind: the text it writes (a file's content, a replacement, an edit's parts)
     policy: object = field(default=None, compare=False, repr=False)  # the effective policy of the session
+    agent: str = ""              # the subagent's id when the hook fires inside one (Claude Code's ``agent_id``), "" in the main session
 
 
 # Tool name (lower case) -> kind, per harness. Lower case because OpenCode names tools in lower case and the
@@ -244,8 +245,10 @@ def normalize(harness: str, payload) -> Event:
     """The event a payload describes, with the roots a write may land in and the files no write may touch."""
     event = _normalize(harness, payload)
     effective = policymod.load(event.roots[0])
+    agent = payload.get("agent_id") if isinstance(payload, dict) else None
     return dataclasses.replace(event, roots=scope.write_roots(event.roots, effective),
-                               protected=scope.protected_paths(), policy=effective)
+                               protected=scope.protected_paths(), policy=effective,
+                               agent=agent[:80] if isinstance(agent, str) else "")
 
 
 def _normalize(harness: str, payload) -> Event:

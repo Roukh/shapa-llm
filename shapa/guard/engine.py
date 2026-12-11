@@ -17,7 +17,7 @@ import fnmatch
 
 from shapa import policy as policymod
 from shapa import policypacks as packmod
-from shapa.guard import files, protect, scope, web
+from shapa.guard import files, orchestrator, protect, scope, web
 from shapa.guard.event import ALLOW, DENY, MCP_PREFIX, Decision, Event
 from shapa.guard.facts import Budget, DeadlineExceeded, Fact, inside
 
@@ -82,6 +82,7 @@ def _evaluate(event: Event, loaded: packmod.PackSet, budget: Budget, effective=N
         event = dataclasses.replace(event, protected=tuple(dict.fromkeys((*event.protected, *extra))))
     analyzer = ANALYZERS.get(event.kind)
     found = analyzer(event, budget) if analyzer else []
+    found = [*found, *orchestrator.analyze(event, found, budget)]
     winner = None
     for rule in loaded.rules:
         budget.check()

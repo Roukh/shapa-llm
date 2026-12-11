@@ -1,0 +1,26 @@
+# The orchestrator rule (F46). The main session plans, dispatches and checks; the build work is done by subagents, one per
+# service folder. While a subagent of the session runs, the main session may not write a code file. How the main session is told
+# from a subagent, and what "while" means: shapa/guard/orchestrator.py. Format: shapa/policypacks.py.
+#
+#   orchestrator_plan   repo-relative globs the main session may write at any time: planning and notes files, the wiki, the
+#                       harnesses' own folders. `*` stays inside a folder, `**` crosses folders. A private pack cannot
+#                       replace this table; relax the rule itself with [guard.severity] "orchestrator.code-edit" in the policy.
+
+[pack]
+name = "orchestrator"
+version = 1
+
+[tables.orchestrator_plan]
+globs = [
+  ".shapa/**", "shapa/**.md", ".claude/**", ".codex/**", ".opencode/**", ".gemini/**", ".cursor/**",
+  "**/*.md", "**/*.mdx", "**/*.txt", "**/*.rst",
+  "docs/**", "doc/**", "plans/**", ".plans/**", "notes/**",
+  "**/PLAN*", "**/TODO*", "**/NOTES*", "**/ROADMAP*",
+]
+
+[[rule]]
+id = "orchestrator.code-edit"
+kind = ["write", "shell"]
+fact = "agent.main_edit"
+decision = "deny"
+reason = "This is the main session, and {agents} subagent(s) of it are working: it plans, dispatches and checks, and the code is edited by a subagent. Hand {path} to the subagent of its service folder (a task with a line `service: NAME`). Planning files, shapa commands and read-only git stay allowed. The operator relaxes this with [guard.severity] \"orchestrator.code-edit\" in shapa.toml."
