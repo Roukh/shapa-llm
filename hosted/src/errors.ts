@@ -18,7 +18,8 @@ export class ApiError extends Error {
 }
 
 export type Out<T> =
-  | { ok: true; value: T }
+  /** `fresh`: text the MCP layer appends to the tool's result as a block of its own (the stage-0 rules a bot session is owed, store.ts). */
+  | { ok: true; value: T; fresh?: string }
   | { ok: false; code: ErrorCode; message: string; extra?: Record<string, unknown>; headers?: Record<string, string> };
 
 export function fail(code: ErrorCode, message: string, extra?: Record<string, unknown>): never {

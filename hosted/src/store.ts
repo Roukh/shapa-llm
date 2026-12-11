@@ -18,7 +18,7 @@ import type { ReqMeta } from "./meta.js";
 import { TOTP_DAILY_FAIL_CAP, TOTP_LOCK_STEPS_MS, TOTP_SEED_FAIL_LIMIT, TOTP_STRIKE_DECAY_MS, base32, cleanCode, matchStep, newSeed, openSeed, sealSeed, totpKeyConfigured } from "./totp.js";
 import { DAY_MS, LAPSED_MESSAGE, PLACE_MESSAGE, PURGE_AFTER_DAYS, REFRESH_MAX_AGE_S, reverifyDays } from "./verify.js";
 import * as focus from "./focus.js";
-import { composeInstructions, type ReloadTrigger } from "./instructions.js";
+import { FRESH_BUDGET, composeInstructions, stageZeroDigest, type Composed, type ReloadTrigger } from "./instructions.js";
 import * as skills from "./skills.js";
 import * as workflows from "./workflows.js";
 import * as scopeload from "./scopeload.js";
@@ -55,6 +55,10 @@ const NO_META: ReqMeta = { ip: "unknown", country: "", asn: "", ua: "" };
 /** The key the second factor's failure run is counted under, across every address (an address is never this). */
 const SEED_KEY = "totp:seed";
 const placeOf = (m: ReqMeta): string => (m.country || m.asn ? `${m.country}|${m.asn}` : "");
+/** What an operation tells `act` beyond its answer: a `session_start`'s composed text, so `act` can account for what it carried (J319). */
+interface ActNote {
+  composed?: Composed;
+}
 
 /** What the first transaction of a code check counted, so the check can take it back. */
 interface Counted {
@@ -236,7 +240,7 @@ export class ShapaStore extends DurableObject<Env> {
 
   /** One operation as one device, in one transaction, through that device's view of the store. `op` is the tool this store
    *  method is when no MCP tool named it: what a profile's tool lists are matched against. */
-  private act<T>(cred: Cred, op: string, about: string, fn: (repo: Repo, d: Device) => T, cost = 1): Out<T> {
+  private act<T>(cred: Cred, op: string, about: string, fn: (repo: Repo, d: Device, note: ActNote) => T, cost = 1): Out<T> {
     const tool = cred.tool !== undefined && TOOL_NAMES.includes(cred.tool) ? cred.tool : op;
     const meta = cred.meta ?? NO_META;
     const g = this.ctx.storage.transactionSync((): Admit | Extract<Gate, { ok: false }> => {
@@ -248,19 +252,62 @@ export class ShapaStore extends DurableObject<Env> {
     });
     if (!g.ok) return { ok: false, code: g.code, message: g.message, ...(g.headers ? { headers: g.headers } : {}) };
     const d = g.d;
-    const out = this.tx(() => fn(this.root.view(d.reach).restrict(profileKinds(d.profile), d.profile?.name ?? ""), d));
+    const repo = this.root.view(d.reach).restrict(profileKinds(d.profile), d.profile?.name ?? "");
+    const note: ActNote = {};
+    const out = this.tx(() => fn(repo, d, note));
     // The call is logged once it has ended, apart from its own transaction: a refusal rolls that back, and the log line must stay.
     // The same step moves the skill gate: a session_start begins a new session, a skill_match that succeeded marks the session matched.
+    // And the bot's freshness (J319): a session_start hands over the stage-0 rules itself, so the session is marked delivered; any other
+    // MCP call from a session owed the rules (changed, new or idle) carries them, once.
+    let fresh: string | undefined;
     this.ctx.storage.transactionSync(() => {
       let session = g.session;
       if (g.gated && out.ok) {
         const now = Date.now();
-        if (tool === "session_start") session = this.sessions.open(d.id, now).id;
-        else if (tool === "skill_match") session = this.sessions.matched(d.id, now).id;
+        if (tool === "session_start") {
+          session = this.sessions.open(d.id, now).id;
+          // The start is the delivery, but only the part of it that was not cut: a cut start leaves the rest owed.
+          if (note.composed) this.settle(d.id, stageZeroDigest(repo), [], note.composed);
+        } else {
+          if (tool === "skill_match") session = this.sessions.matched(d.id, now).id;
+          // Only an MCP call can carry the block (a REST reply has nowhere to put it), so only one may spend it.
+          if (cred.tool !== undefined && TOOL_NAMES.includes(cred.tool)) fresh = this.owedStageZero(repo, d, now, meta);
+        }
       }
       this.calls.add({ device: d.id, tool, wiki: about, outcome: out.ok ? "ok" : "error", ...(out.ok ? {} : { code: out.code, detail: out.message }), ...(session ? { session } : {}) }, meta);
     });
-    return out;
+    return out.ok && fresh !== undefined ? { ...out, fresh } : out;
+  }
+
+  /** The reload text when this device's session holds an older stage-0 digest than the store's (stage 0 changed, no rules handed over yet, the
+   *  session went idle and is a new one, or the last delivery was cut), through the view `act` made; else undefined. The session is marked
+   *  delivered only when nothing was left out: a cut delivery stays owed and the next call carries the rest, never a rule it already carried.
+   *  One indexed read per call. A re-delivery inside a live session touches neither its skill match nor its scopes: the block names the
+   *  scope_load calls to redo. */
+  private owedStageZero(repo: Repo, d: Device, now: number, meta: ReqMeta): string | undefined {
+    const digest = stageZeroDigest(repo);
+    const live = this.sessions.live(d.id, now);
+    const s = live ?? this.sessions.open(d.id, now);
+    if (s.stage0 === digest) return undefined;
+    const why = live ? (s.carried.length ? "rest" : "rules") : "start";
+    const r = run(() => composeInstructions(repo, d, { budget: FRESH_BUDGET, reload: why, gate: true, scopes: s.scopes, skip: new Set(s.carried) }));
+    if (!r.ok) return undefined; // a device that cannot read is owed nothing it could be shown
+    this.settle(d.id, digest, s.carried, r.value);
+    this.logReload(d, meta, why, "", r.value);
+    return r.value.text;
+  }
+
+  /** Account for a delivery: all of stage 0 is held (mark the digest), or part of it is and the carried rules are kept for the rest. */
+  private settle(device: string, digest: string, before: string[], out: Composed): void {
+    if (out.cut === 0) this.sessions.delivered(device, digest);
+    else this.sessions.carriedSome(device, [...before, ...out.loaded]);
+  }
+
+  /** One reload event for the owner (`shapa remote events`): which device, why, and every rule it carried with its revision. A device that
+   *  reloads in a loop logs the first RELOAD_LOG_PER_MINUTE lines of each minute, so it cannot fill the log. */
+  private logReload(d: Device, meta: ReqMeta, why: string, wiki: string, out: Composed): void {
+    if (this.events.countRecent(d.id, "reload", 60_000) >= RELOAD_LOG_PER_MINUTE) return;
+    this.events.add("reload", d.id, meta, `${d.name} ${why} wiki ${wiki || "-"} ${out.loaded.length} rules: ${out.loaded.join(" ")}`);
   }
 
   // --- identity and devices -----------------------------------------------------------------
@@ -705,13 +752,15 @@ export class ShapaStore extends DurableObject<Env> {
   // --- read -----------------------------------------------------------------------------------
 
   instructions(cred: Cred, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string }): Out<{ text: string }> {
-    return this.act(cred, "session_start", opts.wiki ?? "", (repo, d) => {
-      const out = composeInstructions(repo, d, { ...opts, gate: this.gateOn(d) });
-      // Each reload is logged for the owner (`shapa remote events`): which device, why, and every rule it loaded with its revision.
-      // A device that reloads in a loop logs the first RELOAD_LOG_PER_MINUTE lines of each minute, so it cannot fill the log.
-      if (opts.reload && this.events.countRecent(d.id, "reload", 60_000) < RELOAD_LOG_PER_MINUTE) {
-        this.events.add("reload", d.id, cred.meta ?? NO_META, `${d.name} ${opts.reload} wiki ${opts.wiki ?? "-"} ${out.loaded.length} rules: ${out.loaded.join(" ")}`);
-      }
+    return this.act(cred, "session_start", opts.wiki ?? "", (repo, d, note) => {
+      // A reload names the scope_load calls the session made: after a compaction (the bot lost its context, not its work) those it must redo,
+      // for a new task none. Any start but a compaction begins the next task's scopes afresh.
+      const gated = this.gateOn(d);
+      if (gated && opts.reload !== "compact") this.sessions.forgetScopes(d.id);
+      const scopes = gated && opts.reload ? (this.sessions.live(d.id, Date.now())?.scopes ?? []) : undefined;
+      const out = composeInstructions(repo, d, { ...opts, gate: gated, ...(scopes ? { scopes } : {}) });
+      note.composed = out;
+      if (opts.reload) this.logReload(d, cred.meta ?? NO_META, opts.reload, opts.wiki ?? "", out);
       return { text: out.text };
     });
   }
@@ -752,7 +801,12 @@ export class ShapaStore extends DurableObject<Env> {
 
   /** The records tagged for an action, service or folder, in full, one page at a time. Every device, through its own view. */
   scopeLoad(cred: Cred, wiki: string | undefined, scopes: scopeload.Scopes, page = 1): Out<scopeload.ScopeLoad> {
-    return this.act(cred, "scope_load", wiki ?? "", (repo, d) => scopeload.loadScope(repo, d, wiki, scopes, page));
+    return this.act(cred, "scope_load", wiki ?? "", (repo, d) => {
+      const out = scopeload.loadScope(repo, d, wiki, scopes, page);
+      // The session remembers the call, so a re-delivery after a compaction can name it (sessions.ts).
+      if (this.gateOn(d)) this.sessions.noteScope(d.id, Date.now(), scopeload.scopeCall(wiki, scopes));
+      return out;
+    });
   }
 
   workflows(cred: Cred, wiki: string): Out<workflows.WorkflowSummary[]> {
