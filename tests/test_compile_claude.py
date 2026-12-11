@@ -90,11 +90,10 @@ def test_excluded_commands_and_write_roots_follow_the_policy(tree):
     g(tree, '[sandbox]\nexcluded_commands = ["git"]\nallow_write = [".", "tmp"]\n')
     s, notes = compiled(tree)
     assert s["sandbox"]["excludedCommands"][:2] == ["git", "git *"]
-    # the last entry is the credential folder whose own CLI runs in the sandbox (protect.toml sandbox_open)
-    assert s["sandbox"]["filesystem"]["allowWrite"] == [str((tree.repo / "tmp").resolve()), "~/.config/gh"]
+    assert s["sandbox"]["filesystem"]["allowWrite"] == [str((tree.repo / "tmp").resolve())]
     g(tree, '[sandbox]\nallow_write = ["svc"]\n')
     s, notes = compiled(tree)
-    assert s["sandbox"]["filesystem"]["allowWrite"] == [str((tree.repo / "svc").resolve()), "~/.config/gh"] and any("narrower" in n for n in notes)
+    assert s["sandbox"]["filesystem"]["allowWrite"] == [str((tree.repo / "svc").resolve())] and any("narrower" in n for n in notes)
 
 
 # --- secrets, credentials, the device token ----------------------------------------------------------------
@@ -120,7 +119,7 @@ def test_a_write_allow_that_would_reach_the_device_token_or_a_credential_folder_
     base = {"sandbox": {"filesystem": {"allowWrite": ["~/.shapa", "~/.shapa/remote.token", "~/.ssh/keys", "~/work",
                                                       "/tmp/build"]}}}
     s, notes = compiled(tree, base)
-    assert s["sandbox"]["filesystem"]["allowWrite"] == ["~/work", "/tmp/build", "~/.config/gh"]
+    assert s["sandbox"]["filesystem"]["allowWrite"] == ["~/work", "/tmp/build"]
     assert sum("write allow" in n for n in notes) == 3
 
 

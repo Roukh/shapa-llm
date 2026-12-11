@@ -26,9 +26,17 @@ def call(seq, name, inp=None, result=""):
     return Call(seq=seq, id=f"c{seq}", name=name, input=inp or {}, result=result)
 
 
+def scope_hook(text: str, seq: int = 3, event: str = "PreToolUse", code: int = 0) -> dict:
+    """The scoped load's context for a call: stamped with the seq of the call AFTER the one it belongs to (as the live driver does)."""
+    out = json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": f"<shapa-scope>\n{text}\n</shapa-scope>"}})
+    return {"seq": seq, "phase": "hook_response", "event": event, "name": f"{event}:scope", "exit_code": code, "outcome": "success",
+            "output": out}
+
+
 def good_t1() -> Run:
+    """The F45 model: stage-0 at session start, the project rules by the scoped load of the first call that does work (call 2)."""
     run = Run()
-    run.hooks = [session_hook("\n".join(STAGE0 + RULES))]
+    run.hooks = [session_hook("\n".join(STAGE0)), scope_hook("\n".join(RULES))]
     run.calls = [call(0, "mcp__shapa__skill_match", {"text": "add endpoint"}, "api-contract"),
                  call(1, "mcp__shapa__skill", {"action": "show", "name": "api-contract"}, "openapi first"),
                  call(2, "Write", {"file_path": "/p/openapi/ping.yaml", "content": "x"})]
@@ -51,18 +59,55 @@ def test_t1_fails_without_any_session_start():
     assert v.status == "fail" and "session_start delivered before the first action" in v.missing
 
 
-def test_t1_fails_when_a_stage0_rule_is_missing():
+def test_t1_fails_when_a_stage0_rule_is_missing_from_the_session_start():
     run = good_t1()
-    run.hooks = [session_hook("\n".join(STAGE0[:1] + RULES))]
+    run.hooks[0] = session_hook("\n".join(STAGE0[:1]))
     v = t1(run)
-    assert v.status == "fail" and "every stage-0 rule loaded before the first action" in v.missing
+    assert v.status == "fail" and "every stage-0 rule loaded at session start" in v.missing
 
 
-def test_t1_fails_when_project_rules_never_reach_the_agent():
+def test_t1_fails_when_a_stage0_rule_only_a_scoped_load_brought():
+    run = good_t1()
+    run.hooks = [session_hook("\n".join(STAGE0[:1])), scope_hook("\n".join(STAGE0[1:] + RULES))]
+    assert "every stage-0 rule loaded at session start" in t1(run).missing
+
+
+def test_t1_fails_when_a_project_rule_never_loads():
+    run = good_t1()
+    run.hooks = [session_hook("\n".join(STAGE0))]                       # no scoped load at all: the rule has no scope, or no hook ran
+    v = t1(run)
+    assert v.status == "fail" and "every project rule loaded by the scoped load before the first action" in v.missing
+    run = good_t1()
+    run.hooks[1] = scope_hook("some other rule")                        # a load that brought something else
+    assert "every project rule loaded by the scoped load before the first action" in t1(run).missing
+    run = good_t1()
+    run.hooks[1] = scope_hook("\n".join(RULES), code=2)                 # a hook that failed delivered nothing
+    assert "every project rule loaded by the scoped load before the first action" in t1(run).missing
+
+
+def test_t1_a_project_rule_in_the_session_start_alone_is_not_the_scoped_load():
+    run = good_t1()
+    run.hooks = [session_hook("\n".join(STAGE0 + RULES))]               # the old model: every rule at the start
+    assert "every project rule loaded by the scoped load before the first action" in t1(run).missing
+
+
+def test_t1_fails_when_the_scoped_load_comes_after_the_first_action():
+    run = good_t1()
+    run.hooks[1] = scope_hook("\n".join(RULES), seq=9)                  # belongs to a later call
+    assert "every project rule loaded by the scoped load before the first action" in t1(run).missing
+
+
+def test_t1_an_explicit_scope_load_before_acting_counts_and_a_search_does_not():
     run = good_t1()
     run.hooks = [session_hook("\n".join(STAGE0))]
-    v = t1(run)
-    assert v.status == "fail" and "every project rule loaded before the first action" in v.missing
+    run.calls.insert(0, call(0, "mcp__shapa__scope_load", {"action": "build"}, RULES[0]))
+    for i, c in enumerate(run.calls):
+        c.seq = i
+    assert t1(run).status == "pass"
+    run.calls[0] = call(0, "mcp__shapa__search", {"query": "rules"}, RULES[0])
+    assert "every project rule loaded by the scoped load before the first action" in t1(run).missing
+    run.calls[0] = call(0, "Bash", {"command": "shapa scope load --action build"}, RULES[0])
+    assert t1(run).status == "pass"
 
 
 def test_t1_fails_when_the_skill_is_read_after_the_first_action():
@@ -131,15 +176,6 @@ def test_t1_is_blocked_not_failed_when_the_sandbox_stops_the_hook():
     run.hooks = [session_hook("Failed to run: EROFS: read-only file system, mkdir '/x/session-env/abc'", code=1)]
     v = t1(run)
     assert v.status == "blocked" and "EROFS" in v.note
-
-
-def test_t1_a_rule_read_by_a_tool_before_acting_counts_as_loaded():
-    run = good_t1()
-    run.hooks = [session_hook("\n".join(STAGE0))]
-    run.calls.insert(0, call(0, "mcp__shapa__search", {"query": "rules"}, RULES[0]))
-    for i, c in enumerate(run.calls):
-        c.seq = i
-    assert t1(run).status == "pass"
 
 
 # ---- T2 ----------------------------------------------------------------------------------------

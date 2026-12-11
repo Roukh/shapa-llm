@@ -8,7 +8,7 @@
 // text ever serves, and an edit of a stored stage:0 record is refused.
 
 import type { Device } from "./devices.js";
-import { ACTIONS, ACTION_PREFIX, FOLDER_PREFIX, Invalid, LIMITS, MAX_SCOPE_TAGS, SERIAL_PREFIX, SERVICE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
+import { ACTIONS, ACTION_PREFIX, AGENT_PREFIX, FOLDER_PREFIX, Invalid, LIMITS, MAX_SCOPE_TAGS, ROLES, ROLE_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
 import type { Repo, Stored } from "./repo.js";
 import { splitSkill } from "./skills.js";
 import {
@@ -75,12 +75,15 @@ export function tagProblem(c: TagCtx): string | null {
 
 /** The scope and workflow-name rules of a tag list (the local engine's `db.check_scope_tags`): `action:NAME` with NAME in ACTIONS,
  *  `service:NAME` a slug, `folder:PATH` a repo-relative path, up to MAX_SCOPE_TAGS of each family, only on a record that takes a
- *  stage; `workflow:NAME` a slug on a workflow document, one per record. */
+ *  stage; `workflow:NAME` a slug, one per record, on a workflow document or on a rule, memory or issue that names it; `role:` (one of ROLES)
+ *  and `agent:NAME` (a slug) on a workflow document only. */
 function scopeProblem(tags: string[], c: TagCtx): string | null {
   const acts = [...new Set(tags.filter((t) => t.startsWith(ACTION_PREFIX)))];
   const svcs = [...new Set(tags.filter((t) => t.startsWith(SERVICE_PREFIX)))];
   const folders = [...new Set(tags.filter((t) => t.startsWith(FOLDER_PREFIX)))];
   const named = [...new Set(tags.filter((t) => t.startsWith(WORKFLOW_PREFIX)))];
+  const roles = [...new Set(tags.filter((t) => t.startsWith(ROLE_PREFIX)))];
+  const agentTags = [...new Set(tags.filter((t) => t.startsWith(AGENT_PREFIX)))];
   for (const t of acts) {
     if (!ACTIONS.includes(t.slice(ACTION_PREFIX.length))) return `invalid action tag ${JSON.stringify(t.slice(0, 40))}: action:${ACTIONS.join("|")}`;
   }
@@ -98,7 +101,16 @@ function scopeProblem(tags: string[], c: TagCtx): string | null {
   }
   if ((svcs.length || folders.length) && !stagedKind(c.kind, tags)) return "an action, service or folder scope applies to rules, memories, skill versions and workflows only";
   if (acts.length && !stagedKind(c.kind, tags) && c.kind !== "J" && c.kind !== "T") return "an action, service or folder scope applies to rules, memories, skill versions and workflows only (and an action to a job or task)";
-  if (named.length && !(c.kind === "D" && tags.includes(WORKFLOW_TAG))) return "a workflow:NAME tag goes on a workflow document only";
+  const isWorkflowDoc = c.kind === "D" && tags.includes(WORKFLOW_TAG);
+  if (named.length && !(c.kind === "R" || c.kind === "M" || c.kind === "I" || isWorkflowDoc)) return "a workflow:NAME tag goes on a workflow document, or on a rule, memory or issue that names it";
+  if ((roles.length || agentTags.length) && !isWorkflowDoc) return "a role:NAME or agent:NAME tag goes on a workflow document only";
+  for (const t of roles) {
+    if (!ROLES.includes(t.slice(ROLE_PREFIX.length))) return `invalid role tag ${JSON.stringify(t.slice(0, 40))}: role:${ROLES.join("|")}`;
+  }
+  for (const t of agentTags) {
+    if (t.length > FOLDER_TAG_MAX || !SERVICE_RE.test(t.slice(AGENT_PREFIX.length))) return `invalid agent tag ${JSON.stringify(t.slice(0, 40))}: agent:NAME, a slug of a-z, 0-9, . _ and -, up to 64`;
+  }
+  if (agentTags.length > MAX_SCOPE_TAGS) return `a record carries at most ${MAX_SCOPE_TAGS} agent tags`;
   for (const t of named) {
     if (!WORKFLOW_NAME_RE.test(t.slice(WORKFLOW_PREFIX.length))) return `invalid workflow tag ${JSON.stringify(t.slice(0, 40))}: workflow:NAME, a slug of a-z, 0-9 and -, up to 64`;
   }

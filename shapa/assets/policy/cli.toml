@@ -10,21 +10,26 @@ version = 1
 [tables.cli_gh]
 names = ["gh"]
 value_options = ["-R", "--repo", "-h", "--hostname", "-u", "--user"]
+refuse_expansion = true
 deny = [
   { words = ["auth", "token"], why = "prints a GitHub token" },
   { words = ["auth", "git-credential"], why = "prints a GitHub token over the credential protocol" },
   { words = ["auth", "status"], has_option = ["-t", "--show-token"], why = "prints a GitHub token" },
   { words = ["secret", "set"], has_option = ["-b", "--body"], why = "puts a secret value in argv; pipe it from a file the operator wrote instead" },
-  # The sandbox lets gh read and rewrite its own config folder, so what gh does with that folder is held here: gh runs
-  # `pager`, `editor` and `browser` from config.yml as programs, `http_unix_socket` sends its token traffic to a socket the
-  # caller names, and the login verbs move, mint or drop the token. The operator runs these.
+  # gh may run outside the sandbox (the operator lists it in sandbox.excluded_commands), so this table is what stands in
+  # front of it: gh runs `pager`, `editor` and `browser` from config.yml and every alias that starts with `!` as programs,
+  # `http_unix_socket` sends its token traffic to a socket the caller names, and the login verbs move, mint or drop the
+  # token. `auth switch` stays open: it only chooses among the accounts the operator logged in.
   { words = ["config", "set"], why = "plants a pager, editor, browser or socket that gh later runs or sends its token to" },
   { words = ["auth", "login"], why = "stores a token for gh; the operator logs in" },
   { words = ["auth", "refresh"], why = "changes the scopes of the stored gh token; the operator refreshes it" },
   { words = ["auth", "logout"], why = "drops the stored gh login; the operator logs out" },
   { words = ["auth", "setup-git"], why = "makes gh git's credential helper, a program that is handed the token" },
   { words = ["extension", "install"], why = "an extension is a program the command brings and gh runs" },
+  { words = ["extensions", "install"], why = "an extension is a program the command brings and gh runs" },
   { words = ["ext", "install"], why = "an extension is a program the command brings and gh runs" },
+  { words = ["alias", "set"], why = "an alias that starts with ! is a shell command gh runs later under another name" },
+  { words = ["alias", "import"], why = "an alias that starts with ! is a shell command gh runs later under another name" },
 ]
 
 # Vercel CLI: both forms write the project's secrets into a local file.

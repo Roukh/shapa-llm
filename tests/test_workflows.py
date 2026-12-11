@@ -35,7 +35,7 @@ def test_a_new_workflow_is_version_one_and_active(g):
     assert (v.name, v.version, v.status) == ("release", 1, "active")
     assert tags(g, v.doc_id) == {"workflow", "workflow:release", "v:1", "status:active"}
     assert workflow.get(g, "release").body == BODY
-    assert workflow.summaries(g) == [{"name": "release", "active": 1, "pending": [], "versions": 1, "steps": 3, "scopes": {"action": [], "service": [], "folder": []}}]
+    assert workflow.summaries(g) == [{"name": "release", "active": 1, "pending": [], "versions": 1, "steps": 3, "scopes": {"action": [], "service": [], "folder": []}, "roles": [], "agents": []}]
 
 
 @pytest.mark.parametrize("body", ["", "   ", "no checklist here", "- plain bullet\n- another", "[ ] no bullet", "- [] empty box"])

@@ -183,7 +183,7 @@ def _allow_drift(p: policymod.Policy, loaded, fix: str) -> list[str]:
         plan = policycompile.plan(p, "claude")
     except policycompile.CompileError:
         return []
-    protected = (*plan.token_homes, *plan.hidden_homes)
+    protected = (*plan.token_homes, *plan.credential_homes)
     found = []
     for entry in dict.fromkeys(e for e in _union(loaded, "sandbox", "filesystem", "allowWrite") if isinstance(e, str)):
         why = _allow_problem(entry, protected, plan.root)
@@ -247,9 +247,19 @@ def _excluded_drift(p: policymod.Policy, want_sb: dict, loaded) -> list[str]:
             "unless the sandbox is required)"]
 
 
+def _gh_state(loaded) -> dict:
+    """Whether gh runs outside Claude Code's sandbox (an excluded command, as the operator's policy lists it), whether
+    the sandbox is on, and whether a shapa pre-tool hook stands in front of every call either way."""
+    excluded = [e for e in _union(loaded, "sandbox", "excludedCommands") if isinstance(e, str) and e.split()]
+    return {"excluded": any(e.split()[0].rsplit("/", 1)[-1] == "gh" for e in excluded),
+            "sandbox": _effective(loaded, "sandbox", "enabled") is True,
+            "guard_hook": bool(_shapa_pretool(loaded))}
+
+
 def report(start=None) -> dict:
-    """``{"findings": [...]}``; never raises."""
+    """``{"findings": [...], "gh": {...} | None}``; never raises."""
     findings: list[str] = []
+    gh = None
     try:
         p = policymod.load(start)
         loaded_by: dict[str, list[tuple[Path, dict]]] = {}
@@ -264,10 +274,15 @@ def report(start=None) -> dict:
             findings += _hook_faults(harness, loaded)
         claude = loaded_by.get("claude", [])
         opted_in = p.configured or any("hook pretool" in c for _, s in claude for _, c in _commands(s))
+        if claude:
+            gh = _gh_state(claude)
+            if gh["excluded"] and not gh["guard_hook"]:
+                findings.append("gh runs outside the sandbox (it is an excluded command) and no guard hook is wired in "
+                                "Claude Code's settings: nothing stands in front of it; run `shapa policy compile claude --out FILE`")
         if claude and opted_in:
             findings += _claude_drift(p, claude)
         elif p.failed_closed and opted_in:
             findings.append(f"the policy failed closed: {'; '.join(p.problems)[:400]}")
     except Exception as exc:  # the doctor must still answer
         findings.append(f"the policy audit failed ({type(exc).__name__})")
-    return {"findings": findings}
+    return {"findings": findings, "gh": gh}

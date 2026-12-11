@@ -209,3 +209,56 @@ def test_a_repo_config_with_only_a_type_is_no_opt_in(box):
     box.claude.write_text(json.dumps({"model": "sonnet"}), encoding="utf-8")
     assert policy.load(box.repo).configured is False
     assert findings(box) == []
+
+
+# --- gh and the sandbox (J307) ----------------------------------------------------------------------------------
+
+def exclude_gh(box):
+    (box.global_wiki / "shapa.toml").write_text('preset = "standard"\n[sandbox]\nexcluded_commands = ["gh"]\n', encoding="utf-8")
+
+
+def gh_line(box):
+    lines = [l for l in status.render(status.gather(box.repo, load_model=False), doctor=True).splitlines() if l.startswith("gh:")]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def test_the_doctor_says_gh_is_excluded_from_the_sandbox_and_the_guard_hook_is_wired(box):
+    exclude_gh(box)
+    compile_into(box)
+    assert policydoctor.report(box.repo)["gh"] == {"excluded": True, "sandbox": True, "guard_hook": True}
+    assert gh_line(box) == "gh: runs outside the sandbox (excluded); the guard hook is wired"
+    assert not [p for p in status.problems(status.gather(box.repo, load_model=False)) if "gh runs outside" in p]
+
+
+def test_the_doctor_says_gh_runs_inside_the_sandbox_when_nobody_excluded_it(box):
+    compile_into(box)
+    assert policydoctor.report(box.repo)["gh"] == {"excluded": False, "sandbox": True, "guard_hook": True}
+    assert gh_line(box) == "gh: runs inside the sandbox, which hides its login folder; the guard hook is wired"
+    assert findings(box) == []  # not excluding gh is the default, never a fault
+
+
+def test_an_excluded_gh_with_no_guard_hook_wired_is_a_problem(box):
+    exclude_gh(box)
+    s = compile_into(box)
+    del s["hooks"]["PreToolUse"]
+    box.claude.write_text(json.dumps(s), encoding="utf-8")
+    assert policydoctor.report(box.repo)["gh"]["guard_hook"] is False
+    assert gh_line(box) == "gh: runs outside the sandbox (excluded); the guard hook is NOT wired"
+    assert [p for p in status.problems(status.gather(box.repo, load_model=False)) if "gh runs outside the sandbox" in p and "no guard" in p]
+
+
+def test_a_gh_exclusion_the_operator_wrote_in_the_settings_by_hand_is_seen_too(box):
+    s = compile_into(box)
+    s["sandbox"]["excludedCommands"] = ["/usr/bin/gh *"]
+    box.claude.write_text(json.dumps(s), encoding="utf-8")
+    assert policydoctor.report(box.repo)["gh"]["excluded"] is True
+
+
+def test_with_no_claude_settings_the_doctor_has_nothing_to_say_about_gh(wikis, monkeypatch, tmp_path):
+    home = tmp_path / "h"
+    (home / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+    monkeypatch.chdir(wikis.repo)
+    assert policydoctor.report(wikis.repo).get("gh") is None

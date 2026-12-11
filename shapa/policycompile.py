@@ -9,14 +9,8 @@ What is shapa's and what is the operator's. A compiler manages only what the pol
 survive), the sandbox switches the policy sets, and the entries it adds to the lists it owns (``permissions.deny``,
 ``permissions.allow``, ``sandbox.filesystem.denyRead``: the operator's entries stay first, ours are appended).
 Everything else is left as it was. A compile only ever adds restrictions: an ``off`` policy removes shapa's hook
-and touches nothing else. The one thing a compile takes away from the operator's file is a sandbox write allow that
-would reach the shapa device token or a credential folder, with a note. One exception: a credential folder whose own
-CLI runs inside the sandbox (``sandbox_open`` in the pack: ``~/.config/gh``) is denied to the harness's file tools only
-and is readable to sandboxed commands, because gh as an excluded command would run outside the sandbox's network and
-write limits (and its aliases and extensions are programs), where the guard alone would hold it. The files in it that
-gh runs programs from or keeps its token in (``sandbox_readonly``: config.yml, hosts.yml) are never writable, by the
-sandbox or the Edit tool; the guard keeps every program but gh from naming the folder and gh from changing its login or
-config (``secrets.toml``, ``cli.toml``).
+and touches nothing else. The one thing a compile takes away from the operator's file is a sandbox write or read allow
+that would reach the shapa device token or a credential folder, with a note.
 
 The lists of secret files, credential folders, the device token and the policy and harness settings files come from
 the public pack ``protect`` (``shapa/assets/policy/protect.toml``); this module names none of them. Those files are
@@ -77,7 +71,6 @@ class Plan:
     deny_read: tuple[str, ...]          # sandbox: globs and paths hidden from commands
     secret_globs: tuple[str, ...]       # workspace globs
     credential_homes: tuple[str, ...]   # home folders and files
-    open_homes: tuple[str, ...]         # those a sandboxed command may still read and write (the tools are denied)
     token_homes: tuple[str, ...]        # the device token
     settings_files: tuple[str, ...]     # the policy's and the harnesses' own files, relative
     own_paths: tuple[str, ...]          # the files below as harness path rules (Edit)
@@ -91,11 +84,6 @@ class Plan:
     deny_tools: tuple[str, ...]
     protect: bool                       # the pack's lists apply (a policy that is off asks for nothing)
     notes: list
-
-    @property
-    def hidden_homes(self) -> tuple[str, ...]:
-        """The credential homes a sandboxed command can neither read nor be given a write allow to."""
-        return tuple(h for h in self.credential_homes if h not in self.open_homes)
 
 
 def _home_form(path: str, home_prefix: str) -> str:
@@ -126,11 +114,6 @@ def _own(tables: dict) -> tuple[tuple[str, ...], tuple[str, ...]]:
     files = [os.path.join(_absolute(str(config.global_root())), "shapa.toml"), _absolute(str(config.CONFIG_FILE))]
     for table in ("shapa_home", "home_settings"):
         files += [_absolute(f) for f in tables.get(table, {}).get("files", ())]
-    # files inside a folder the sandbox leaves open to its own CLI (gh): readable there, never writable
-    creds = tables.get("credential_dirs", {})
-    opened = [_absolute(h) for h in creds.get("sandbox_open", ())]
-    files += [a for a in (_absolute(f) for f in creds.get("sandbox_readonly", ()))
-              if any(a.startswith(o + os.sep) for o in opened)]
     claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
     if claude_dir:
         files += [os.path.join(_absolute(claude_dir), n) for n in ("settings.json", "settings.local.json")]
@@ -152,7 +135,6 @@ def plan(policy: policymod.Policy, device: str) -> Plan:
         tables = policypacks.load(["protect"], strict=True).tables
         secret = tuple(tables["secret_files"]["globs"])
         creds = tuple(tables["credential_dirs"]["home"])
-        opened = tuple(h for h in tables["credential_dirs"].get("sandbox_open", ()) if h in creds)
         token = tuple(tables["device_token"]["home"])
         files = tuple(tables["harness_settings"]["files"])
         own_files, own_dirs = _own(tables)
@@ -166,7 +148,7 @@ def plan(policy: policymod.Policy, device: str) -> Plan:
         guard=guard, fail_closed=policy.get("hooks.fail") == "closed", sandbox=sandbox,
         required=bool(policy.get("sandbox.required")), network=policy.get("sandbox.network"),
         roots=policy.get("sandbox.allow_write"), root=policy.root or os.getcwd(), deny_read=policy.get("sandbox.deny_read"),
-        secret_globs=secret, credential_homes=creds, open_homes=opened, token_homes=token, settings_files=files,
+        secret_globs=secret, credential_homes=creds, token_homes=token, settings_files=files,
         own_paths=(*(_edit_path(f) for f in own_files), *(_edit_path(d) + "/**" for d in own_dirs)),
         own_files=own_files, own_dirs=own_dirs, git_files=git_files, git_dirs=git_dirs,
         excluded=policy.get("sandbox.excluded_commands"), mcp_allow=policy.get("mcp.allow"),
@@ -414,35 +396,32 @@ def claude(policy: policymod.Policy, base=None, device: str = "claude",
         fs = sb.setdefault("filesystem", {})
         if not isinstance(fs, dict):
             raise CompileError("the settings key sandbox.filesystem is not an object")
-        read = [*p.deny_read, *(p.secret_globs if p.protect else ()), *p.hidden_homes, *p.token_homes]
-        denied = _list(fs, "denyRead", "sandbox.filesystem")
-        _add(denied, read)
-        for home in p.open_homes if p.protect else ():
-            # an entry an earlier compile wrote for a folder that is open now: it would hide the folder from its own CLI
-            stale = [e for e in denied if isinstance(e, str) and e.rstrip("/") in (home, f"{home}/**")]
-            for entry in stale:
-                denied.remove(entry)
-                notes.append(f"lifted the sandbox denyRead {entry!r}: the CLI that owns {home} runs in the sandbox "
-                             "and the Read tool is still denied it")
-        if p.protect:
-            _add(_list(fs, "allowRead", "sandbox.filesystem"), p.open_homes)
+        read = [*p.deny_read, *(p.secret_globs if p.protect else ()), *p.credential_homes, *p.token_homes]
+        _add(_list(fs, "denyRead", "sandbox.filesystem"), read)
         if p.protect:
             _add(_list(fs, "denyWrite", "sandbox.filesystem"), write_denies(p))
         extra = _resolved_roots(p)
         if extra:
             _add(_list(fs, "allowWrite", "sandbox.filesystem"), extra)
-        if p.protect:  # the CLI rewrites its own files (`gh auth switch`); the tools are denied above
-            _add(_list(fs, "allowWrite", "sandbox.filesystem"), p.open_homes)
         if "." not in p.roots:
             notes.append("sandbox.allow_write narrower than the workspace is added as write allows only: the "
                          "sandbox cannot take away the workspace, the guard holds the narrowing")
-        protected = (*p.token_homes, *p.hidden_homes)
+        protected = (*p.token_homes, *p.credential_homes)
         allows = _list(fs, "allowWrite", "sandbox.filesystem")
         for item in [a for a in allows if isinstance(a, str) and _reaches(a, protected, p.root)]:
             allows.remove(item)
             notes.append(f"dropped the write allow {item!r}: it reaches the device token or a credential folder")
         if not allows:
             fs.pop("allowWrite")
+        # a read allow beats the denyRead above for what it names: one that reaches a credential folder (gh's token
+        # file lives in ~/.config/gh) would let a sandboxed command read it
+        reads = fs.get("allowRead")
+        if isinstance(reads, list):
+            for item in [a for a in reads if isinstance(a, str) and _reaches(a, protected, p.root)]:
+                reads.remove(item)
+                notes.append(f"dropped the read allow {item!r}: it reaches the device token or a credential folder")
+            if not reads:
+                fs.pop("allowRead")
         if not fs:
             sb.pop("filesystem")
         if p.network == "none":

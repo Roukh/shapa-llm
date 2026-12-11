@@ -89,9 +89,15 @@ def test_gh_verbs_that_plant_a_program_or_touch_the_login_are_operator_actions(w
         "gh auth token", "gh auth status --show-token", "gh auth status -t",
         "gh extension install owner/gh-x", "gh extension install https://example.com/x", "gh ext install owner/gh-x",
         "timeout 5 gh config set pager x", "sudo gh auth login",
+        "gh auth status -at", "gh auth status -ta", "gh auth status -a -t",
+        "gh extensions install owner/gh-x", "gh $(echo auth) token", "gh `echo auth` token", "gh auth $(echo token)",
+        "gh $SUB token", "gh ${SUB} login", "S=auth; gh $S token", "gh $(printf 'config') set pager x",
+        "gh alias set co '!cat x'", "gh alias import aliases.yml", "gh -R o/r alias set x y",
     ], allowed=[
         "gh config get pager", "gh config list", "gh auth status", "gh auth switch --user someone", "gh pr view 1", "gh pr create --fill",
         "gh extension list", "gh config set --help", "gh auth login --help", "echo gh config set pager x",
+        "gh auth status -a", "gh auth status -ht github.com", "gh auth switch --user $U", "gh alias list",
+        "gh pr create --title $T --body-file b.md", "gh api repos/$O/issues", "gh -R $R pr view 1", "gh issue comment 5 --body $B",
     ])
 
 

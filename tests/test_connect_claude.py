@@ -372,61 +372,64 @@ def test_connect_wires_each_stop_hook_to_the_event_it_answers_and_none_of_them_t
     assert on.snapshot() == first
 
 
-# --- gh keeps working inside the sandbox (J307) ------------------------------------------------------------------
+# --- gh runs outside the sandbox, behind the guard (J307) ----------------------------------------------------------
 
 GH = "~/.config/gh"
 
 
-def test_gh_stays_usable_in_the_sandbox_while_the_tools_still_cannot_open_its_token_file(on):
-    """The gh config folder holds the token file the CLI itself reads and rewrites (`auth switch`, `pr create`): a sandbox
-    that hides it breaks every gh call. It is read and written by sandboxed commands (the guard still refuses a shell
-    that names hosts.yml), and denied to the Read tool; gh is not an excluded command, so it keeps the sandbox's network
-    and write limits."""
+def test_no_sandboxed_command_and_no_tool_reads_or_writes_the_gh_config_folder(on):
+    """The folder holds the token file. gh is not a sandbox exception of the compile's own making: the sandbox hides the
+    folder like every other credential folder, so a sandboxed process can neither read nor rewrite it."""
     go()
     s = on.settings()
     fs = s["sandbox"]["filesystem"]
-    assert f"Read({GH})" in s["permissions"]["deny"] and f"Read({GH}/**)" in s["permissions"]["deny"]
-    assert GH not in fs["denyRead"] and GH in fs["allowRead"] and GH in fs["allowWrite"]
-    assert "~/.ssh" in fs["denyRead"] and "~/.ssh" not in fs.get("allowRead", [])  # the other credential folders stay hidden
-    assert not [e for e in s["sandbox"].get("excludedCommands", []) if e == "gh" or e.startswith("gh ")]
-
-
-def test_the_gh_folder_is_open_to_sandboxed_commands_but_its_two_files_are_never_writable(on):
-    """gh runs the pager, editor and browser named in config.yml as programs and sends its token traffic to the
-    socket it names, and an unsandboxed gh later does so: a sandboxed command must read the folder (gh itself does)
-    but never rewrite config.yml or hosts.yml, by the sandbox or by the Edit tool."""
-    go()
-    s = on.settings()
-    fs = s["sandbox"]["filesystem"]
-    for name in ("config.yml", "hosts.yml"):
-        assert f"{GH}/{name}" in fs["denyWrite"], name
-        assert f"Edit({GH}/{name})" in s["permissions"]["deny"], name
-    assert GH in fs["allowWrite"]  # the rest of the folder (gh's cache and lock files) stays writable
+    assert GH in fs["denyRead"] and f"Read({GH})" in s["permissions"]["deny"] and f"Read({GH}/**)" in s["permissions"]["deny"]
+    for key in ("allowRead", "allowWrite"):
+        assert not [e for e in fs.get(key, []) if "config/gh" in e], key
     first = on.snapshot()
     go()
     assert on.snapshot() == first
 
 
-def test_an_operators_own_gh_write_allow_survives_and_a_stale_gh_read_deny_of_an_earlier_compile_is_lifted(on):
-    seed(on, {"sandbox": {"filesystem": {"allowWrite": [GH, "~/work"], "denyRead": [GH, "~/.ssh", "~/mine"]}}})
+def test_the_compile_never_excludes_gh_on_its_own(on):
+    go()
+    assert not [e for e in on.settings()["sandbox"].get("excludedCommands", []) if e.split(" ")[0] == "gh"]
+
+
+def test_an_allow_that_opens_the_gh_folder_is_dropped_whoever_wrote_it_and_the_rest_stays(on):
+    """An allowWrite or allowRead naming the folder (the operator's, or one an earlier compile wrote) would let a sandboxed
+    command at the token file: both go, with a note, and an unrelated allow stays."""
+    seed(on, {"sandbox": {"filesystem": {"allowWrite": [GH, "~/work"], "allowRead": [GH, "~/books"], "denyRead": ["~/mine"]}}})
     reports, _ = go()
     fs = on.settings()["sandbox"]["filesystem"]
-    assert GH in fs["allowWrite"] and "~/work" in fs["allowWrite"]
-    assert GH not in fs["denyRead"] and "~/mine" in fs["denyRead"] and "~/.ssh" in fs["denyRead"]
-    assert any("gh" in n and "denyRead" in n for n in reports[0].notes)
+    assert fs["allowWrite"] == ["~/work"] and fs["allowRead"] == ["~/books"]
+    assert GH in fs["denyRead"] and "~/mine" in fs["denyRead"]
+    assert any("config/gh" in n and "read allow" in n for n in reports[0].notes)
+    assert any("config/gh" in n and "write allow" in n for n in reports[0].notes)
     first = on.snapshot()
     go()
-    assert on.snapshot() == first  # a second run changes nothing
+    assert on.snapshot() == first
 
 
-def test_a_write_allow_for_a_folder_above_the_gh_config_is_not_taken_for_a_credential_reach(on):
-    seed(on, {"sandbox": {"filesystem": {"allowWrite": ["~/.config"]}}})
+def test_gh_is_excluded_from_the_sandbox_only_when_the_operators_policy_lists_it_and_the_guard_stays_in_front(on):
+    policy(on, '[sandbox]\nexcluded_commands = ["gh"]\n')
     go()
-    assert "~/.config" in on.settings()["sandbox"]["filesystem"]["allowWrite"]
+    s = on.settings()
+    assert [e for e in s["sandbox"]["excludedCommands"] if e in ("gh", "gh *")] == ["gh", "gh *"]
+    [guard] = [h for g in s["hooks"]["PreToolUse"] for h in g["hooks"] if "hook pretool" in h["command"]]
+    assert guard["command"] == "shapa hook pretool --harness claude"
+    assert GH in s["sandbox"]["filesystem"]["denyRead"]  # excluded commands run outside the sandbox; the folder stays hidden inside it
+    first = on.snapshot()
+    go()
+    assert on.snapshot() == first
 
 
-def test_a_write_allow_for_another_credential_folder_is_still_dropped(on):
-    seed(on, {"sandbox": {"filesystem": {"allowWrite": ["~/.ssh", "~/.aws"]}}})
-    reports, _ = go()
-    fs = on.settings()["sandbox"]["filesystem"]
-    assert "~/.ssh" not in fs.get("allowWrite", []) and "~/.aws" not in fs.get("allowWrite", [])
+def test_the_operators_one_line_policy_set_is_what_makes_connect_exclude_gh(on, monkeypatch):
+    """`shapa policy set sandbox.excluded_commands gh --layer global`, then `shapa connect --harness claude-code`."""
+    from shapa import policycmd
+
+    monkeypatch.setattr(policycmd, "refuse_unless_operator", lambda: None)  # the terminal check is the operator's own line
+    policy(on, 'preset = "standard"\n')
+    policycmd.set_value("sandbox.excluded_commands", "gh", layer="global", cwd=on.shapa)
+    go()
+    assert [e for e in on.settings()["sandbox"]["excludedCommands"] if e in ("gh", "gh *")] == ["gh", "gh *"]

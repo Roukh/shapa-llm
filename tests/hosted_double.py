@@ -81,6 +81,10 @@ class HostedDouble:
         self.call_queries = []  # the query of every /admin/calls request
         self.last_query = {}
         self.node_keys = set()  # wikis a repo node of the hierarchy names: removed only with force=1
+        self.single_use_codes = False  # when set, a one-time code is accepted once, as the Worker does
+        self.used_codes = set()
+        self.batch_bodies = []  # the bodies the batch wiki removal was sent
+        self.merge_bodies = []  # the bodies the wiki merge was sent
 
     # -- transport ---------------------------------------------------------------------
     def transport(self, method, url, headers, body, timeout):
@@ -126,6 +130,34 @@ class HostedDouble:
             return self.sync(m.group(1), device, json.loads(body or b"{}"))
         return 404, self.err("not_found", path)
 
+    def merge_pair(self, src, into, dry_run):
+        """The merge of the contract in miniature: by uid, copied / duplicate / conflict; then the copy goes."""
+        base = {"src": src, "into": into, "dry_run": dry_run}
+        if src == "global" or into == "global":
+            return {**base, "status": "refused", "message": "the global wiki is never merged"}
+        if src not in self.wikis or into not in self.wikis:
+            return {**base, "status": "not_found", "message": f"no wiki {src if src not in self.wikis else into}"}
+        totals = {"copied": 0, "duplicate": 0, "conflict": 0, "tombstoned": 0}
+        counts = {}
+        dst = self.wikis[into]
+        held = {r.get("uid"): r for r in dst.records.values()}
+        for rec in list(self.wikis[src].records.values()):
+            if rec.get("deleted"):
+                continue
+            there = held.get(rec.get("uid"))
+            verdict = "copied" if there is None else "duplicate" if there.get("data") == rec.get("data") else "conflict"
+            totals[verdict] += 1
+            kind = {"M": "memory", "R": "rule", "J": "job"}.get(rec["id"][0], "record")
+            counts.setdefault(kind, {"copied": 0, "duplicate": 0, "conflict": 0, "tombstoned": 0})[verdict] += 1
+            if verdict == "copied" and not dry_run:
+                dst.records[rec["id"] if rec["id"] not in dst.records else dst.fresh_id(rec["id"][0])] = rec
+        out = {**base, "status": "dry_run" if dry_run else "merged", "counts": counts, "totals": totals, "relabelled": 0,
+               "refused": [], "refused_total": 0, "conflict_documents": []}
+        if not dry_run:
+            gone = self.wikis.pop(src)
+            out["removed"] = {"records": sum(1 for r in gone.records.values() if not r.get("deleted")), "node": src in self.node_keys}
+        return out
+
     @staticmethod
     def err(code, message):
         return {"error": {"code": code, "message": message}}
@@ -142,18 +174,42 @@ class HostedDouble:
         self.codes_seen.append(code)
         if not code:
             return 401, self.err("unauthorized", "a one-time code is required (header x-shapa-totp)")
-        if code != TOTP_CODE:
+        if code != TOTP_CODE or (self.single_use_codes and code in self.used_codes):
             return 401, self.err("unauthorized", "wrong or already used code")
+        self.used_codes.add(code)
         return None
 
     def admin(self, method, path, body, headers=None):
         headers = headers or {}
         if (path == "/admin/devices" and method == "POST") or path == "/admin/revoke-all" \
                 or re.fullmatch(r"/admin/devices/[^/]+/(reverify|profile)", path) \
-                or (method == "DELETE" and path.startswith("/admin/wikis/")):
+                or (method == "DELETE" and path.startswith("/admin/wikis/")) \
+                or (method == "POST" and path in ("/admin/wikis/remove", "/admin/wikis/merge")):
             refused = self.step_up(headers)
             if refused:
                 return refused
+        if path == "/admin/wikis/remove" and method == "POST":
+            sent = json.loads(body or b"{}")
+            self.batch_bodies.append(sent)
+            results = []
+            for key in sent.get("keys", []):
+                if key == "global":
+                    results.append({"key": key, "status": "refused", "records": 0, "node": False,
+                                    "message": "the global wiki is never removed"})
+                elif key not in self.wikis:
+                    results.append({"key": key, "status": "not_found", "records": 0, "node": False, "message": f"no wiki {key}"})
+                elif key in self.node_keys and not sent.get("force"):
+                    results.append({"key": key, "status": "refused", "records": 0, "node": False,
+                                    "message": f"wiki {key} is named by a repo node of the hierarchy: removing it takes force=1"})
+                else:
+                    gone = self.wikis.pop(key)
+                    results.append({"key": key, "status": "removed", "node": key in self.node_keys,
+                                    "records": sum(1 for r in gone.records.values() if not r.get("deleted"))})
+            return 200, {"results": results}
+        if path == "/admin/wikis/merge" and method == "POST":
+            sent = json.loads(body or b"{}")
+            self.merge_bodies.append(sent)
+            return 200, {"results": [self.merge_pair(p["src"], p["into"], bool(sent.get("dry_run"))) for p in sent.get("pairs", [])]}
         m = re.fullmatch(r"/admin/wikis/([^/]+)", path)
         if m and method == "DELETE":
             key = m.group(1)

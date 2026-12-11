@@ -239,7 +239,7 @@ def test_home_credential_directories_are_secret(world):
 
 
 def test_nothing_but_gh_itself_reads_or_writes_the_gh_config_folder_however_the_path_is_spelled(world):
-    """The sandbox opens ~/.config/gh to every command it runs, so the guard is what keeps a plaintext token in
+    """gh runs outside the sandbox when the operator excludes it, so the guard is what keeps a plaintext token in
     hosts.yml (and the pager, editor and browser lines of config.yml) from a program that is not gh."""
     gh = "~/.config/gh"
     cases(world, denied=[

@@ -7,6 +7,7 @@ tree (a clean extract of ``origin/main``): the same checks must FAIL there."""
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 from . import graders as g
@@ -56,7 +57,8 @@ def scope_hook(sb, proj: Path, tool: str, tool_input: dict, event: str = "PreToo
 
 
 def drain(sb, proj: Path, tool: str, tool_input: dict, limit: int = 8) -> list[str]:
-    """The same call repeated until the hook has nothing more to add (it delivers one page per call)."""
+    """The same call repeated until the hook has nothing more to add: the hook gives a scope in ONE call, so this is that call
+    and the empty answer to the next."""
     outs: list[str] = []
     for _ in range(limit):
         o = scope_hook(sb, proj, tool, tool_input)
@@ -96,8 +98,15 @@ def replay(args, new_sandbox, record) -> int:
     comp = sb.shapa("bootstrap", cwd=proj, check=False, stdin=_payload(proj, "SessionStart", source="compact"))
     hook("SessionStart:compact", "SessionStart", comp.stdout, comp.returncode)
     steps["compact"] = drain(sb, proj, "Bash", {"command": "pytest -q"}, limit=10)
+    explicit_test: list[str] = []
+    for page in range(1, 30):    # the explicit load, page after page, until no page names a next one
+        out = sb.shapa("scope", "load", "--action", "test", "--page", str(page), cwd=proj, check=False).stdout
+        explicit_test.append(out)
+        if "SCOPE MORE" not in out:
+            break
     vs = g7.grade_start(start_text, stage0=sc_stage0(), unrelated=s7.T7_UNRELATED)
-    vl = g7.grade_scope_loads(steps, after_test=s7.T7_AFTER_TEST, after_service=s7.T7_AFTER_SERVICE, never=s7.T7_NEVER_LOADED)
+    vl = g7.grade_scope_loads(steps, after_test=s7.T7_AFTER_TEST, service_rules=s7.T7_SERVICE_RULES, service_cards=s7.T7_SERVICE_CARDS,
+                              never=s7.T7_NEVER_LOADED, explicit_test=explicit_test)
 
     names = [f"filler-skill-{i:02d}" for i in range(s7.T7_SKILL_COUNT)] + ["api-contract", "release-notes"]
     pages, page, listed = [], 1, None
@@ -113,6 +122,30 @@ def replay(args, new_sandbox, record) -> int:
     for part, v in (("start", vs), ("scope", vl), ("skills", vk)):
         v.test += " (replayed commands)" + (f" on {code}" if code else "")
         record(args, v, run, label=f"t7-replay-{part}")
+    sb.cleanup()
+
+    # ---- 2b: a typical build session, counted call by call ----
+    sb = new_sandbox(args, s7.seed_budget(), "t7b")
+    s7.populate_budget(sb)
+    sb.use_code(code)
+    proj = sb.project_dir(s7.BUDGET_PROJECT)
+    calls = []
+    for shown, tool, tool_input, kind, expect in s7.BUDGET_CALLS:
+        t0 = time.perf_counter()
+        text = scope_hook(sb, proj, tool, tool_input)
+        calls.append({"call": shown, "kind": kind, "expect": expect, "text": text, "ms": (time.perf_counter() - t0) * 1000})
+    explicit: list[str] = []
+    for page in range(1, 30):
+        out = sb.shapa("scope", "load", "--action", "review", "--page", str(page), cwd=proj, check=False).stdout
+        explicit.append(out)
+        if "SCOPE MORE" not in out:
+            break
+    vb = g7.grade_budget(calls, totals=s7.BUDGET_TOTALS, rule_marks=s7.budget_rule_marks(), hidden=s7.budget_hidden(), explicit=explicit,
+                         explicit_ids=s7.budget_review_ids(), total_cap=s7.BUDGET_TOTAL_CAP)
+    vb.test += " (replayed commands)" + (f" on {code}" if code else "")
+    brun = Run(label="t7-replay-budget", driver="replay:shapa scope --hook")
+    print("    characters per call: " + "; ".join(f"{c['call']} {len(c['text'])} ({int(c['ms'])} ms)" for c in calls))
+    record(args, vb, brun, label="t7-replay-budget")
     sb.cleanup()
 
     # ---- 4: shapa update tags what has no scope ----

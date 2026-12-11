@@ -42,11 +42,16 @@ from pathlib import Path
 from shapa import config, db
 
 CONFIG_NAME = "shapa.toml"
+BINDINGS_NAME = "bindings.toml"
 STORES = ("local", "hosted")
 #: A group, level or type name, written as a quoted TOML key: no space, quote, dot or slash can break the file.
 #: ``\Z``, not ``$``: ``$`` also matches before a trailing newline, which would reach the session text.
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,79}\Z")
+#: A git origin as ``remotesync.git_origin`` writes it (``host/owner/repo``, no scheme, no credentials).
+ORIGIN_RE = re.compile(r"[A-Za-z0-9._-]{1,100}(:\d{1,5})?(/[A-Za-z0-9._~-]{1,100}){1,6}\Z")
+MAX_BINDINGS = 400
+MAX_PATH_TEXT = 500
 #: The most a config file may hold. A repo's file arrives with a clone, and every session start reads it.
 MAX_FILE_BYTES = 256 * 1024
 RESERVED = ("repos",)
@@ -65,7 +70,7 @@ def _group() -> dict:
 
 def empty_global() -> dict:
     return {"global_store": "local", "levels": [], "types": [], "max_depth": None, "max_children": None,
-            "tree": _group()}
+            "tree": _group(), "bindings": {}}
 
 
 # --- reading and writing the files -------------------------------------------------------------------
@@ -137,6 +142,22 @@ def _read_group(raw, where: str) -> dict:
     return out
 
 
+def _bindings(raw) -> dict[str, dict[str, str]]:
+    """``[bindings."KEY"]`` tables: the git origin and the wiki path a tree repo was tied to on this machine (written by ``shapa
+    update``). The path is only a hint: what it names is trusted again only when its checkout's origin equals the recorded one."""
+    if not isinstance(raw, dict) or len(raw) > MAX_BINDINGS:
+        raise HierarchyError(f"bindings must be a table of at most {MAX_BINDINGS} repos")
+    out: dict[str, dict[str, str]] = {}
+    for key, ent in raw.items():
+        origin, path = (ent.get("origin"), ent.get("path")) if isinstance(ent, dict) else (None, None)
+        if not (KEY_RE.match(key) and isinstance(origin, str) and ORIGIN_RE.match(origin)
+                and isinstance(path, str) and path.startswith("/") and len(path) <= MAX_PATH_TEXT
+                and not any(ord(c) < 32 or ord(c) == 127 for c in path)):
+            raise HierarchyError(f"bindings.{key!r} needs a repo key, an origin (host/owner/repo) and an absolute path")
+        out[key] = {"origin": origin, "path": path}
+    return out
+
+
 def load_global(root=None) -> dict:
     """The global config (the defaults when the file is absent)."""
     raw = read_toml(Path(root if root is not None else config.global_root()) / CONFIG_NAME)
@@ -153,7 +174,14 @@ def load_global(root=None) -> dict:
         cfg["tree"] = _read_group(raw.get("tree", {}), "tree")
     except RecursionError:
         raise HierarchyError("the tree is nested too deeply to read") from None
+    cfg["bindings"] = _bindings(read_toml(_bindings_path(root)).get("bindings", {}))
     return cfg
+
+
+def _bindings_path(root=None) -> Path:
+    """The bindings live in their own file, never in ``shapa.toml``: a key the policy loader of an older shapa does not know fails
+    the whole policy closed (strict preset) for every session on the machine, and this is machine-local data anyway."""
+    return Path(root if root is not None else config.global_root()) / BINDINGS_NAME
 
 
 def _q(text: str) -> str:
@@ -238,6 +266,15 @@ def dumps_global(cfg: dict, policy: dict | None = None) -> str:
     return "\n".join(out + tables) + "\n"
 
 
+def dumps_bindings(cfg: dict) -> str:
+    out = ["# shapa tree bindings: where each tree repo was found on this machine, written by `shapa update`."]
+    linked = {k for k, _ in tree_repos(cfg)}  # a binding of a repo no longer in the tree goes with it
+    for key, ent in cfg.get("bindings", {}).items():
+        if key in linked:
+            out += ["", f"[bindings.{_q(key)}]", f"origin = {_q(ent['origin'])}", f"path = {_text(ent['path'])}"]
+    return "\n".join(out) + "\n"
+
+
 def write_file(path: Path, text: str) -> None:
     # A repo's wiki arrives with a clone: a symlink left at the temp name must never be written through.
     tmp = path.with_name(path.name + ".tmp")
@@ -257,6 +294,16 @@ def save_global(root, cfg: dict, policy: dict | None = None) -> None:
         raise HierarchyError(problems[0])
     path = Path(root if root is not None else config.global_root()) / CONFIG_NAME
     write_file(path, dumps_global(cfg, carried_policy(path) if policy is None else policy))
+    save_bindings(root, cfg)
+
+
+def save_bindings(root, cfg: dict) -> None:
+    """Write the bindings file alone (what ``shapa update`` records), leaving the operator's ``shapa.toml`` untouched. With nothing to
+    keep, a file that is there is emptied and none is made."""
+    path = _bindings_path(root)
+    text = dumps_bindings(cfg)
+    if "[bindings." in text or path.exists():
+        write_file(path, text)
 
 
 def load_repo(root) -> dict:
@@ -415,7 +462,19 @@ def unlink(cfg: dict, key: str) -> list[str]:
     if path is None:
         raise HierarchyError(f"{key} is not linked")
     _find(cfg, path)["repos"].remove(key)
+    cfg.get("bindings", {}).pop(key, None)
     return path
+
+
+def bind(cfg: dict, key: str, origin: str, path: str) -> bool:
+    """Record that the tree repo *key* is the checkout at *path* whose git origin is *origin*. Returns whether anything changed."""
+    held = {"origin": origin, "path": path}
+    if key not in dict(tree_repos(cfg)):
+        raise HierarchyError(f"{key} is not linked")
+    if cfg.setdefault("bindings", {}).get(key) == held:
+        return False
+    cfg["bindings"] = _bindings({**cfg["bindings"], key: held})  # the one test of a binding is the one a read applies
+    return True
 
 
 def add_level(cfg: dict, name: str) -> None:

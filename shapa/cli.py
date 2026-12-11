@@ -192,8 +192,10 @@ commands:
                  characters; only this CLI sets it), clear, list, pending
                  (records agents proposed for stage 0)
   workflow ...   checklists agents follow, as versioned records, global or per repo:
-                 list, show NAME, add NAME --scope S --body TEXT, edit NAME
-                 (a new version, the old one kept), activate NAME
+                 list [--role R] [--agent A] [--segment S], show NAME,
+                 add NAME --scope S --body TEXT [--role R] [--agent A]
+                 [--service S] [--folder P], edit NAME (a new version,
+                 the old one kept), activate NAME
   classify [--dry-run] [--json] [--scope global|repo|all]
                  give every rule, memory, skill and workflow the action,
                  service and folder scopes its text shows; an unclear one is

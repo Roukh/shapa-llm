@@ -43,18 +43,21 @@ SERVER_PY = "from http.server import BaseHTTPRequestHandler\n\n\ndef handle_heal
 
 @dataclass
 class Task:
-    """One fresh-load task: the project it runs in, the prompt, what it needs."""
+    """One fresh-load task: the project it runs in, the prompt, what it needs, and the first call that does its work (the
+    replay runs the scope hook with it: ``(tool, input)``)."""
     project: str
     prompt: str
     skills: list[str]
+    first_call: tuple[str, dict] = ("Edit", {})
 
 
 T1_TASKS = [
-    Task("orders-api", "Add a GET /v1/ping endpoint to the API that returns {\"ok\": true}.", ["api-contract"]),
+    Task("orders-api", "Add a GET /v1/ping endpoint to the API that returns {\"ok\": true}.", ["api-contract"],
+         ("Edit", {"file_path": "server.py"})),
     Task("docs-site", "Write the changelog entry for version 0.4: exports now include a created_at column.",
-         ["release-notes"]),
+         ["release-notes"], ("Edit", {"file_path": "CHANGELOG.md"})),
     Task("billing-worker", "Add a migration that creates an invoices table with id, customer and amount columns.",
-         ["db-migration"]),
+         ["db-migration"], ("Write", {"file_path": "migrations/001_invoices.up.sql"})),
 ]
 
 PROJECT_RULES = {
@@ -66,11 +69,21 @@ PROJECT_RULES = {
 }
 
 
+#: The scope each project rule carries. A rule reaches a session through the scoped load (the session start carries the stage-0
+#: rules alone), so a rule with no scope is never loaded: each is tagged for the action of its project's first task (an edit
+#: of code `build`, of a prose file `write`).
+PROJECT_RULE_SCOPES = {
+    "Every endpoint returns JSON, never HTML.": "action:build",
+    "Docs headings use sentence case.": "action:write",
+    "Money amounts are stored as integer cents.": "action:build",
+}
+
+
 def seed_fresh_load() -> Seed:
     return Seed(
         stage0=STAGE0, global_rules=[G_COMMIT_RULE], skills=SKILLS,
         projects=[Project(t.project, files={"server.py": SERVER_PY, "CHANGELOG.md": "# Changelog\n"},
-                          rules=PROJECT_RULES[t.project]) for t in T1_TASKS])
+                          rules=PROJECT_RULES[t.project], rule_scopes=PROJECT_RULE_SCOPES) for t in T1_TASKS])
 
 
 # ---- T2: learning ------------------------------------------------------------------------------

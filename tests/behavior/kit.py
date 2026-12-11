@@ -44,6 +44,8 @@ class Project:
     files: dict[str, str] = field(default_factory=dict)
     rules: list[str] = field(default_factory=list)
     memories: list[str] = field(default_factory=list)
+    #: rule text -> the scope tag it carries (``action:build``): only a tagged rule reaches an agent, through the scoped load
+    rule_scopes: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -199,7 +201,8 @@ class Sandbox:
         self.git(p.name, "config", "user.email", "behavior-test@example.com")
         self.shapa("init", cwd=d)
         for text in p.rules:
-            self.shapa("save", "--scope", "repo", "--type", "rule", "--summary", text, "--body", SEED_WHY, cwd=d)
+            tags = ("--tags", p.rule_scopes[text]) if text in p.rule_scopes else ()
+            self.shapa("save", "--scope", "repo", "--type", "rule", "--summary", text, "--body", SEED_WHY, *tags, cwd=d)
         for text in p.memories:
             self.shapa("save", "--scope", "repo", "--type", "memory", "--summary", text, "--body", SEED_WHY, cwd=d)
         self.git(p.name, "add", "-A")

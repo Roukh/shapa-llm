@@ -218,6 +218,32 @@ def register(paths, via: str) -> list[str]:
         return []
 
 
+#: How a wiki got into the registry that only the operator does: ``shapa init``, ``upgrade``, an import, or ``shapa update --trust``.
+#: A session that merely opened a repo is ``bootstrap`` or ``fetch`` and proves nothing.
+OPERATOR_VIA = ("init", "upgrade", "import-memri", "trust")
+
+
+def trust(paths) -> list[str]:
+    """The operator's word for the wikis among *paths*: a wiki the registry lacks is added, and one a session merely opened is marked
+    ``via: trust``; an entry the operator already made (``init``, ``upgrade``, an import, an earlier ``trust``) is left as it is.
+    Returns the paths changed. Never raises: a registry that cannot be written changes nothing."""
+    targets = {_resolve(getattr(p, "path", p)) for p in paths if is_wiki(getattr(p, "path", p))}
+
+    def mutate(wikis):
+        changed = []
+        for t in sorted(targets):
+            if wikis.get(t, {}).get("via") in OPERATOR_VIA:
+                continue
+            wikis[t] = {**wikis.get(t, {}), "added": wikis.get(t, {}).get("added") or _now(), "via": "trust"}
+            changed.append(t)
+        return changed
+
+    try:
+        return _update(mutate) if targets else []
+    except Exception:
+        return []
+
+
 def unregister(paths) -> list[str]:
     """Drop *paths* from the registry. Returns the paths actually removed."""
     targets = {_resolve(p) for p in paths}

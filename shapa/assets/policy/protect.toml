@@ -90,15 +90,6 @@ globs = [".env", ".env.*", "**/.env", "**/.env.*", ".dev.vars", "**/.dev.vars", 
 # Folders and files of the home directory that hold credentials.
 [tables.credential_dirs]
 home = ["~/.ssh", "~/.aws", "~/.kube", "~/.gnupg", "~/.netrc", "~/.npmrc", "~/.config/gh"]
-# The folders of `home` whose own CLI runs inside the sandbox and reads and rewrites them (gh: `auth switch`,
-# `pr create`): the sandbox leaves them readable and writable (but see `sandbox_readonly`), and only the harness's file
-# tools are denied them. The guard (secrets.toml, cli.toml) refuses every shell command that names the folder except gh
-# itself, and a program started from the sandbox keeps its network and write limits, which an excluded command would not.
-sandbox_open = ["~/.config/gh"]
-# The files inside a `sandbox_open` folder that no sandboxed command and no edit tool may write: gh runs the pager, editor
-# and browser that config.yml names as programs and sends its token traffic to the socket it names, and an unsandboxed gh
-# later does so; hosts.yml holds the token. Reading stays open (gh itself reads them) and the guard holds who may name them.
-sandbox_readonly = ["~/.config/gh/config.yml", "~/.config/gh/hosts.yml"]
 
 # shapa's own login: read-denied in a sandbox, never named in a write allow. The sync client reads it outside
 # the sandbox; a sandboxed agent session asks `shapa remote status` instead.

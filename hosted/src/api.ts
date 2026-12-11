@@ -141,6 +141,8 @@ export function registerV1(app: App): void {
           service: z.string().max(700).optional().openapi({ description: "Comma separated service names." }),
           folder: z.string().max(1000).optional().openapi({ description: "Comma separated repo-relative folders." }),
           unscoped: z.enum(["1", "true"]).optional().openapi({ description: "The records that carry no scope tag." }),
+          role: z.enum(["orchestrator", "subagent"]).optional().openapi({ description: "The role loading: a workflow bound to a role loads only for it." }),
+          agent: z.string().max(64).optional().openapi({ description: "The agent loading: a workflow bound to an agent loads only for it." }),
           page: z.coerce.number().int().min(1).max(10_000).optional(),
         }),
       },
@@ -149,17 +151,24 @@ export function registerV1(app: App): void {
     async (c) => {
       const q = c.req.valid("query");
       const list = (v?: string): string[] => (v ? v.split(",").map((x) => x.trim()).filter(Boolean).slice(0, 8) : []);
-      return c.json(await unwrap(store(c.env).scopeLoad(cred(c), c.req.valid("param").wiki, { actions: list(q.action), services: list(q.service), folders: list(q.folder), unscoped: q.unscoped !== undefined }, q.page ?? 1)) as never, 200);
+      return c.json(await unwrap(store(c.env).scopeLoad(cred(c), c.req.valid("param").wiki, { actions: list(q.action), services: list(q.service), folders: list(q.folder), unscoped: q.unscoped !== undefined, role: q.role, agent: q.agent }, q.page ?? 1)) as never, 200);
     },
   );
 
   app.openapi(
     createRoute({
       method: "get", path: "/v1/wikis/{wiki}/workflows", tags: tag, security, summary: "The wiki's workflows (checklists): the active and pending versions of each",
-      request: { params: z.object({ wiki: wikiParam }) },
+      request: {
+        params: z.object({ wiki: wikiParam }),
+        query: z.object({
+          role: z.enum(["orchestrator", "subagent"]).optional().openapi({ description: "Only workflows for this role (and those bound to no role)." }),
+          agent: z.string().max(64).optional().openapi({ description: "Only workflows for this agent (and those bound to no agent)." }),
+          segment: z.string().max(80).optional().openapi({ description: "Only workflows in this segment: global, repo, service:NAME or folder:PATH." }),
+        }),
+      },
       responses: { 200: body(z.object({ workflows: z.array(WorkflowSummary) }), "Workflows"), 404: err("No such wiki"), ...errors },
     }),
-    async (c) => c.json({ workflows: await unwrap(store(c.env).workflows(cred(c), c.req.valid("param").wiki)) }, 200),
+    async (c) => c.json({ workflows: await unwrap(store(c.env).workflows(cred(c), c.req.valid("param").wiki, c.req.valid("query"))) }, 200),
   );
 
   app.openapi(
