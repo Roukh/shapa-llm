@@ -554,6 +554,11 @@ def tool_skill(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
                 conn.close()
         if action == "show" and not out:
             return {"error": f"no skill {args.get('name')!r} in any wiki in scope"}
+        if action == "list":
+            try:
+                return skills.list_page(out, args.get("page", 1))
+            except ValueError as exc:
+                return {"error": str(exc)}
         return {"skills": out}
     # Activation is the operator's: `shapa skill activate` on the command line, never an MCP
     # tool, so an agent cannot put into use a version it (or a lesson it filed) wrote.
@@ -1148,7 +1153,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "skill",
         "description": (
-            "Skills stored as versioned records, global or per repo. action `list` (default) "
+            "Skills stored as versioned records, global or per repo. action `list` (default, every skill in pages of about 30,000 characters: the answer gives total, page, pages and the call for the next) "
             "and `show` {name, version?} read them; `add` {name, description, body} and "
             "`update` {name, body} write a PENDING version (they need `scope`). Nothing here "
             "activates a version: the operator does, with `shapa skill activate`."
@@ -1160,6 +1165,7 @@ TOOLS: list[dict[str, Any]] = [
                 "scope": {"type": "string", "enum": ["global", "repo"]},
                 "name": {"type": "string"}, "description": {"type": "string"},
                 "body": {"type": "string"}, "version": {"type": "integer"},
+                "page": {"type": "integer", "minimum": 1},
                 "root": {"type": "string"},
             },
         },

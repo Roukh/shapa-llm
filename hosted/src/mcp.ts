@@ -124,14 +124,14 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     "skills",
     {
       title: "List skills",
-      description: "The skills stored in a wiki (default `global`): name, description, the active version and the pending ones.",
-      inputSchema: z.object({ wiki: wikiKey.default("global") }),
+      description: "The skills stored in a wiki (default `global`): name, description, the active version and the pending ones. Every skill is listed, a page of about 30,000 characters at a time: the answer gives `total`, `page`, `pages` and, while more follows, `next` naming the call; ask for `page` 2 and on.",
+      inputSchema: z.object({ wiki: wikiKey.default("global"), page: z.number().int().min(1).default(1).describe("Which page of the list (1 first).") }),
       annotations: READ,
     },
-    ({ wiki }) =>
+    ({ wiki, page }) =>
       guarded(async () => {
-        const list = await unwrap(s.skills(cred, wiki));
-        return list.length ? json(list) : text("No skills.");
+        const list = await unwrap(s.skillsPage(cred, wiki, page));
+        return list.total ? json(list) : text("No skills.");
       }),
   );
 

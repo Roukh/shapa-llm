@@ -167,7 +167,7 @@ describe("reach: what a baseline device reads", () => {
       expect((await tool(c.token, "tasks", {})).text, c.name).toContain("VISIBLE-GLOBAL-TASK");
       expect((await tool(c.token, "search", { query: "VISIBLE-NOTE", wiki: s.w })).text, c.name).toContain(s.visible.note);
       expect((await tool(c.token, "get", { id: s.visible.note, wiki: s.w })).text, c.name).toContain("VISIBLE-NOTE");
-      expect(JSON.parse((await tool(c.token, "skills", { wiki: "global" })).text).map((x: { name: string }) => x.name), c.name).toContain("visible-skill");
+      expect(JSON.parse((await tool(c.token, "skills", { wiki: "global" })).text).skills.map((x: { name: string }) => x.name), c.name).toContain("visible-skill");
       expect(JSON.parse((await tool(c.token, "skill", { name: "visible-skill", wiki: "global" })).text).body, c.name).toContain("VISIBLE-SKILLBODY");
       expect((await tool(c.token, "skill", { name: "hidden-skill", wiki: s.w })).isError, c.name).toBe(true);
     }

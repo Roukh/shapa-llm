@@ -234,3 +234,43 @@ def test_a_skill_survives_a_sync_round_trip_as_a_plain_document(wikis):
     assert len(wire) == 1 and "skill:tdd" in wire[0]["tags"] and "status:active" in wire[0]["tags"]
     json.dumps(wire)
     c.close()
+
+
+# --- the listing returns every skill, a page at a time (F45 J280) -----------------------------------------
+
+def _many(conn, n, width=900):
+    for i in range(n):
+        skills.add_version(conn, f"skill-{i:03d}", f"d{i} " + "word " * (width // 5), "body", new=True, active=True)
+
+
+def test_the_mcp_list_pages_by_size_and_every_skill_is_on_exactly_one_page(wikis):
+    c = wikis.conn(wikis.global_wiki)
+    _many(c, 120)
+    c.close()
+    first = mcp.tool_skill({"action": "list"}, str(wikis.repo))
+    assert first["total"] == 120 and first["page"] == 1 and first["pages"] > 1 and first["next"]
+    assert len(json.dumps(first)) < skills.LIST_PAGE_CHARS + 2000           # a page fits what a client will read
+    seen = [s["name"] for s in first["skills"]]
+    for p in range(2, first["pages"] + 1):
+        nxt = mcp.tool_skill({"action": "list", "page": p}, str(wikis.repo))
+        assert nxt["page"] == p and nxt["total"] == 120
+        assert ("next" in nxt) == (p < first["pages"])
+        seen += [s["name"] for s in nxt["skills"]]
+    assert seen == sorted(seen) and len(seen) == len(set(seen)) == 120      # none cut, none twice
+    assert "page 2" in first["next"]                                        # says how to page
+
+
+def test_a_short_list_is_one_page_and_a_page_past_the_end_is_an_error(wikis):
+    c = wikis.conn(wikis.global_wiki)
+    _many(c, 3, width=40)
+    c.close()
+    r = mcp.tool_skill({"action": "list"}, str(wikis.repo))
+    assert (r["total"], r["page"], r["pages"]) == (3, 1, 1) and "next" not in r and len(r["skills"]) == 3
+    for bad in (0, -1, 2, "x", "²", "9" * 5000, True, None, 1.5):
+        assert "error" in mcp.tool_skill({"action": "list", "page": bad}, str(wikis.repo)), bad
+
+
+def test_a_single_entry_larger_than_a_page_is_still_listed(wikis):
+    pages = skills.paginate([{"name": f"s{i}", "description": "x" * 50} for i in range(3)], chars=10)
+    assert [len(p) for p in pages] == [1, 1, 1]
+    assert skills.paginate([], chars=10) == [[]]

@@ -460,3 +460,9 @@ def test_no_request_field_can_set_a_device_verification():
     for p in sorted(SRC.glob("*.ts")):
         text = p.read_text(encoding="utf-8")
         assert "props.verified" not in text and "props?.verified" not in text and "body.verified" not in text
+
+
+def test_the_skill_list_page_size_matches_the_worker():
+    from shapa import skills
+
+    assert _number("LIST_PAGE_CHARS") == skills.LIST_PAGE_CHARS

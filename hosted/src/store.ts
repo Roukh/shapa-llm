@@ -513,6 +513,11 @@ export class ShapaStore extends DurableObject<Env> {
     return this.act(cred, (repo, d) => skills.listSkills(repo, d, wiki));
   }
 
+  /** The skills of a wiki as one page of a size-bounded listing (the MCP `skills` tool). */
+  skillsPage(cred: Cred, wiki: string, page: number): Out<skills.SkillPage> {
+    return this.act(cred, (repo, d) => skills.listPage(skills.listSkills(repo, d, wiki), page));
+  }
+
   skill(cred: Cred, wiki: string, name: string, version?: number): Out<skills.SkillVersion> {
     return this.act(cred, (repo, d) => skills.getSkill(repo, d, wiki, name, version));
   }
