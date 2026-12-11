@@ -10,7 +10,8 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { type AuditEvent, Events } from "./audit.js";
-import { type CallRow, Calls } from "./calls.js";
+import { type CallOutcome, type CallRow, Calls } from "./calls.js";
+import { Sessions } from "./sessions.js";
 import { type Device, Devices, type Reach, needWiki, scopesCoherent, validDeviceName, validScopes, validWikis, wikiAllowed } from "./devices.js";
 import { ApiError, type ErrorCode, fail, run, type Out } from "./errors.js";
 import type { ReqMeta } from "./meta.js";
@@ -27,7 +28,7 @@ import { type Filed, fileCorrection } from "./corrections.js";
 import * as projectApi from "./projectapi.js";
 import * as tagApi from "./tagapi.js";
 import * as tasks from "./tasks.js";
-import { denyBaseline } from "./reach.js";
+import { denyBaseline, isAgent } from "./reach.js";
 import { type Profile, TOOL_NAMES, fromSpec, isWriteTool, narrowWikis, profileKinds, toolAllowed } from "./profiles.js";
 import { type CreateIn, type Kind, type PatchIn, type RecordWire, type Scope, type SyncResponseOut, nowIso } from "./records.js";
 import { Repo } from "./repo.js";
@@ -65,6 +66,13 @@ interface Counted {
 }
 
 type Gate = { ok: true; d: Device } | { ok: false; code: ErrorCode; message: string; headers?: Record<string, string> };
+/** What `admit` decides: the device as the call may use it (with the session the skill gate holds for it), or the refusal and how the call log words it. */
+type Admit = { ok: true; d: Device; session: string; gated: boolean } | { ok: false; code: ErrorCode; message: string; outcome: CallOutcome; headers?: Record<string, string>; session?: string };
+
+/** The one write tool the skill gate never holds back: a correction is the operator's words and must always reach the learning loop. */
+const GATE_EXEMPT_TOOL = "correction";
+export const SKILL_GATE_REFUSAL =
+  "skill gate: writes wait until `skill_match` has run in this session. Call `skill_match` with the task you are about to do, read the skills it returns, then retry. A new `session_start` begins a new session and needs its own `skill_match`.";
 
 /** A device as listed to the owner: the row plus when its verification runs out. */
 export type DeviceListing = Device & { verify_expires: string | null };
@@ -79,6 +87,7 @@ export class ShapaStore extends DurableObject<Env> {
   private readonly devices: Devices;
   private readonly events: Events;
   private readonly calls: Calls;
+  private readonly sessions: Sessions;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -86,6 +95,7 @@ export class ShapaStore extends DurableObject<Env> {
     this.devices = new Devices(ctx.storage.sql);
     this.events = new Events(ctx.storage.sql);
     this.calls = new Calls(ctx.storage.sql);
+    this.sessions = new Sessions(ctx.storage.sql);
     ctx.blockConcurrencyWhile(async () => {
       migrate(ctx.storage.sql);
       if ((await ctx.storage.getAlarm()) === null) await ctx.storage.setAlarm(Date.now() + DAY_MS);
@@ -153,23 +163,44 @@ export class ShapaStore extends DurableObject<Env> {
   /** The device as this call may use it, or the refusal. The device's profile (the owner's narrowing, never a default) is
    *  applied here, once, for every operation: a tool it may not call is refused, its wiki list is cut to the profile's, and the
    *  kinds it may write are held by the view (`Repo.restrict`). The refusal is data: it must not roll back its own log line. */
-  private admit(d: Device, tool: string): Gate {
+  private admit(d: Device, tool: string): Admit {
     const p = d.profile;
     if (!toolAllowed(p, tool)) {
-      return { ok: false, code: "forbidden", message: `this device's profile ${JSON.stringify(p!.name)} does not allow the tool ${JSON.stringify(tool)}` };
+      return { ok: false, code: "forbidden", outcome: "denied", message: `this device's profile ${JSON.stringify(p!.name)} does not allow the tool ${JSON.stringify(tool)}` };
+    }
+    // The skill gate (J262): an agent device's writes wait for `skill_match` in its current session. Checked before the quota, so a
+    // refused write spends none of it.
+    const gated = this.gateOn(d);
+    let session = "";
+    if (gated) {
+      const now = Date.now();
+      const s = this.sessions.live(d.id, now);
+      if (s) {
+        session = s.id;
+        this.sessions.touch(d.id, s, now);
+      }
+      if (isWriteTool(tool) && tool !== GATE_EXEMPT_TOOL && !(s && this.sessions.satisfied(s, now))) {
+        return { ok: false, code: "forbidden", outcome: "gate", session, message: SKILL_GATE_REFUSAL };
+      }
     }
     if (p !== null && p.writes_per_hour !== null && isWriteTool(tool)) {
       const wait = this.takeWrite(d.id, p.writes_per_hour);
       if (wait > 0) {
         return {
-          ok: false, code: "rate_limited", headers: { "Retry-After": String(wait) },
+          ok: false, code: "rate_limited", outcome: "quota", headers: { "Retry-After": String(wait) },
           message: p.writes_per_hour === 0
             ? `this device's profile ${JSON.stringify(p.name)} allows no writes`
             : `this device's profile ${JSON.stringify(p.name)} allows ${p.writes_per_hour} writes an hour and they are used: try again in ${wait} seconds`,
         };
       }
     }
-    return { ok: true, d: p === null ? d : { ...d, wikis: narrowWikis(d.wikis, p) } };
+    return { ok: true, session, gated, d: p === null ? d : { ...d, wikis: narrowWikis(d.wikis, p) } };
+  }
+
+  /** Whether the skill gate holds this device: an agent device (an OAuth grant, or a baseline one), unless the Worker is run with
+   *  `SHAPA_SKILL_GATE=0`. The operator's own device token is never gated. */
+  private gateOn(d: Device): boolean {
+    return isAgent(d) && (this.env as { SHAPA_SKILL_GATE?: string }).SHAPA_SKILL_GATE !== "0";
   }
 
   /** Count one write attempt of this device against its hourly cap, in the transaction that admits it (so a burst of parallel
@@ -193,18 +224,27 @@ export class ShapaStore extends DurableObject<Env> {
   private act<T>(cred: Cred, op: string, about: string, fn: (repo: Repo, d: Device) => T): Out<T> {
     const tool = cred.tool !== undefined && TOOL_NAMES.includes(cred.tool) ? cred.tool : op;
     const meta = cred.meta ?? NO_META;
-    const g = this.ctx.storage.transactionSync(() => {
+    const g = this.ctx.storage.transactionSync((): Admit | Extract<Gate, { ok: false }> => {
       const a = this.gate(cred);
       if (!a.ok) return a;
       const r = this.admit(a.d, tool);
-      if (!r.ok) this.calls.add({ device: a.d.id, tool, wiki: about, outcome: r.code === "rate_limited" ? "quota" : "denied", code: r.code, detail: r.message }, meta);
+      if (!r.ok) this.calls.add({ device: a.d.id, tool, wiki: about, outcome: r.outcome, code: r.code, detail: r.message, ...(r.session ? { session: r.session } : {}) }, meta);
       return r;
     });
     if (!g.ok) return { ok: false, code: g.code, message: g.message, ...(g.headers ? { headers: g.headers } : {}) };
     const d = g.d;
     const out = this.tx(() => fn(this.root.view(d.reach).restrict(profileKinds(d.profile), d.profile?.name ?? ""), d));
     // The call is logged once it has ended, apart from its own transaction: a refusal rolls that back, and the log line must stay.
-    this.ctx.storage.transactionSync(() => this.calls.add({ device: d.id, tool, wiki: about, outcome: out.ok ? "ok" : "error", ...(out.ok ? {} : { code: out.code, detail: out.message }) }, meta));
+    // The same step moves the skill gate: a session_start begins a new session, a skill_match that succeeded marks the session matched.
+    this.ctx.storage.transactionSync(() => {
+      let session = g.session;
+      if (g.gated && out.ok) {
+        const now = Date.now();
+        if (tool === "session_start") session = this.sessions.open(d.id, now).id;
+        else if (tool === "skill_match") session = this.sessions.matched(d.id, now).id;
+      }
+      this.calls.add({ device: d.id, tool, wiki: about, outcome: out.ok ? "ok" : "error", ...(out.ok ? {} : { code: out.code, detail: out.message }), ...(session ? { session } : {}) }, meta);
+    });
     return out;
   }
 
@@ -346,6 +386,7 @@ export class ShapaStore extends DurableObject<Env> {
   listCalls(q: { device?: string; outcome?: string; limit: number }): Out<CallRow[]> {
     return this.tx(() => {
       this.calls.prune();
+      this.sessions.prune(Date.now());
       return this.calls.list(q);
     });
   }
@@ -382,6 +423,7 @@ export class ShapaStore extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.events.prune();
       this.calls.prune();
+      this.sessions.prune(Date.now());
       this.ctx.storage.sql.exec(`DELETE FROM refresh_seen WHERE ts < ?`, Date.now() - (REFRESH_MAX_AGE_S + 86_400) * 1000);
       this.ctx.storage.sql.exec(`DELETE FROM write_log WHERE ts <= ?`, Date.now() - WRITE_WINDOW_MS);
       for (const d of this.devices.live()) {
@@ -571,7 +613,7 @@ export class ShapaStore extends DurableObject<Env> {
 
   instructions(cred: Cred, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string }): Out<{ text: string }> {
     return this.act(cred, "session_start", opts.wiki ?? "", (repo, d) => {
-      const out = composeInstructions(repo, d, opts);
+      const out = composeInstructions(repo, d, { ...opts, gate: this.gateOn(d) });
       // Each reload is logged for the owner (`shapa remote events`): which device, why, and every rule it loaded with its revision.
       // A device that reloads in a loop logs the first RELOAD_LOG_PER_MINUTE lines of each minute, so it cannot fill the log.
       if (opts.reload && this.events.countRecent(d.id, "reload", 60_000) < RELOAD_LOG_PER_MINUTE) {

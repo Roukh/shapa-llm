@@ -72,6 +72,9 @@ const DDL: string[] = [
      outcome TEXT NOT NULL, code TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '',
      country TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '')`,
   `CREATE INDEX IF NOT EXISTS call_log_dev ON call_log (device, id)`,
+  // The skill gate (sessions.ts): one row per agent device, the session the SERVER made for it and when skill_match last ran in it.
+  `CREATE TABLE IF NOT EXISTS device_sessions (
+     device TEXT PRIMARY KEY, session TEXT NOT NULL, started INTEGER NOT NULL, matched INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL) WITHOUT ROWID`,
   // Hashes of refresh tokens the provider accepted once: presenting one again is a replay (index.ts).
   `CREATE TABLE IF NOT EXISTS refresh_seen (hash TEXT PRIMARY KEY, device TEXT NOT NULL, ts INTEGER NOT NULL) WITHOUT ROWID`,
   // The relation index: tags and links are the relations. Kept in step by Repo.save (every write path)
