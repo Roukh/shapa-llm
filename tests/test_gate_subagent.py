@@ -30,6 +30,14 @@ def stop(env, agent="a1", **extra):
     return json.loads(done.stdout) if done.stdout else {}
 
 
+def notice(env) -> str:
+    """What the parent reads next to its Agent tool result (the PostToolUse hook of the main thread)."""
+    payload = {"hook_event_name": "PostToolUse", "session_id": env.session, "cwd": str(env.repo), "tool_name": "Agent"}
+    done = run_hook(env, "subagent-notice", payload)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"] if done.stdout else ""
+
+
 def code_change(env, name="app.py", text="print('v2')\n"):
     (env.repo / name).write_text(text, encoding="utf-8")
 
@@ -74,10 +82,10 @@ def test_a_subagent_that_changed_code_without_the_skills_is_blocked_once(env):
     assert out["decision"] == "block"
     for name in ("roukh-skill", "tdd", "sharp-edges"):
         assert name in out["reason"]
-    after = stop(env)  # the second stop of the same agent goes through, with the audit hint
-    assert "decision" not in after and "shapa ledger audit add" in after["hookSpecificOutput"]["additionalContext"]
-    assert "tdd" in after["hookSpecificOutput"]["additionalContext"]  # what was never met is still told to the parent
-    assert stop(env) == {}
+    assert stop(env) == {}  # the second stop of the same agent goes through, and says nothing to the agent
+    told = notice(env)  # what was never met is still told to the parent, with the audit hint
+    assert "shapa ledger audit add" in told and "tdd" in told
+    assert stop(env) == {} and notice(env) == ""
 
 
 def test_a_subagent_that_met_the_skills_and_left_the_artifacts_passes(env):
@@ -85,9 +93,9 @@ def test_a_subagent_that_met_the_skills_and_left_the_artifacts_passes(env):
     code_change(env)
     code_change(env, "test_app.py", "def test_it():\n    assert True\n")
     full_run(env, ["roukh-skill", "tdd", "sharp-edges"], edits=("app.py",), tests=("test_app.py",))
-    out = stop(env)
-    assert "decision" not in out and "Not met" not in out["hookSpecificOutput"]["additionalContext"]
-    assert "skills invoked: roukh-skill, tdd, sharp-edges" in out["hookSpecificOutput"]["additionalContext"]
+    assert stop(env) == {}
+    told = notice(env)
+    assert "Not met" not in told and "skills invoked: roukh-skill, tdd, sharp-edges" in told
 
 
 def test_naming_the_skill_in_text_only_does_not_count(env):
