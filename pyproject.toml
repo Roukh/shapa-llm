@@ -52,6 +52,9 @@ mcp = ["mcp>=1.0.0"]
 
 [project.scripts]
 shapa = "shapa.cli:main"
+# Kept so existing hooks and rules that name them still run; same code as `shapa env run|keys`.
+envrun = "shapa.envtool:envrun_alias"
+envkeys = "shapa.envtool:envkeys_alias"
 
 [project.urls]
 Homepage = "https://github.com/Roukh/shapa-llm"
