@@ -8,7 +8,10 @@
 //   - a uid DST holds with other content is a CONFLICT: DST's version stays and SRC's is stored in DST as a conflict document, so
 //     nothing is lost;
 //   - a uid DST holds as a tombstone was deleted there on purpose: it is not copied back (counted as `tombstoned`);
-//   - tombstones of SRC are not replayed into DST.
+//   - a copy keeps the `device` of the record (its last writer), because the delete rights of the Authorship contract follow it;
+//   - tombstones of SRC are not replayed into DST;
+//   - a skill or workflow version SRC holds under a name DST already has keeps DST's active version: SRC's comes in as `previous`
+//     (never active: activation is the operator's CLI), its `v:N` moved above every number DST holds when they collide.
 // A note has no uid: its path is its identity, and it is classified the same way against the note at that path.
 // "Same revision" is the same content (data, tags, links): the `rev` of a record is one counter for the whole store and says nothing
 // across two wikis, and a timestamp alone is no edit.
@@ -17,9 +20,11 @@
 import { fail } from "./errors.js";
 import { readNodes } from "./nodes.js";
 import { piiSyncGate } from "./piigate.js";
-import { LIMITS, TYPE_NAMES, cmp, nowIso, sortKeys, type Data, type Kind, type Link, type Normalized } from "./records.js";
+import { LIMITS, TYPE_NAMES, WORKFLOW_PREFIX, cmp, normTags, nowIso, sortKeys, type Data, type Kind, type Link, type Normalized } from "./records.js";
 import type { Repo, Stored } from "./repo.js";
 import { tagProblem } from "./gates.js";
+import { headOf } from "./skills.js";
+import { workflowHead } from "./workflows.js";
 
 /** The most merges one request names. */
 export const MAX_WIKI_MERGES = 20;
@@ -48,6 +53,8 @@ export interface MergeSummary {
   /** Records the personal-data or tag gates refuse (a merge with any is refused whole; a dry run lists them). */
   refused: { id: string; reason: string }[];
   refused_total: number;
+  /** Skill and workflow versions that came in as `previous` because DST already holds an active version of that name. */
+  demoted: number;
   /** The ids of the conflict documents stored in DST (empty on a dry run). */
   conflict_documents: string[];
 }
@@ -117,6 +124,56 @@ function conflictDocument(src: string, s: Stored): { title: string; body: string
 
 const relabel = (map: Map<string, string>, id: string): string => map.get(id) ?? id;
 
+/** The version tags of a skill or workflow document: its family (`skill`, `workflow`), name, number and status, or null. */
+function versionHead(s: Pick<Stored, "kind" | "tags">): { family: string; name: string; version: number; status: string } | null {
+  if (s.kind !== "D") return null;
+  const k = headOf(s.tags);
+  if (k) return { family: "skill", ...k };
+  const w = workflowHead(s.tags);
+  return w ? { family: "workflow", ...w } : null;
+}
+
+/** What a copied skill or workflow version becomes in DST. Every name DST holds is tracked as `{ top: the highest number, active }`;
+ *  a copy whose number is taken gets the next one above all of them, and a copy that would be a second ACTIVE version comes in
+ *  previous. A name DST does not hold is copied as it is (and then counts as held, so SRC's own versions of it stay consistent). */
+class Versions {
+  private readonly names = new Map<string, { taken: Set<number>; top: number; active: boolean }>();
+  constructor(repo: Repo, dst: string) {
+    for (const tag of ["skill", "workflow"]) {
+      for (const r of repo.sql.exec(`SELECT id FROM record_tags WHERE wiki = ? AND tag = ?`, dst, tag)) {
+        const s = repo.raw.get(dst, r["id"] as string);
+        const h = s && !s.deleted ? versionHead(s) : null;
+        if (h) this.note(h.family, h.name, h.version, h.status === "active");
+      }
+    }
+  }
+  private note(family: string, name: string, version: number, active: boolean): void {
+    const e = this.names.get(`${family}:${name}`) ?? { taken: new Set<number>(), top: 0, active: false };
+    e.taken.add(version);
+    e.top = Math.max(e.top, version);
+    e.active ||= active;
+    this.names.set(`${family}:${name}`, e);
+  }
+  /** The change to a copied version's tags and alias, or null when it comes in as it is. */
+  place(s: Stored): { tags: string[]; alias: string; demoted: boolean } | null {
+    const h = versionHead(s);
+    if (!h) return null;
+    const held = this.names.get(`${h.family}:${h.name}`);
+    if (!held) { this.note(h.family, h.name, h.version, h.status === "active"); return null; }
+    const demoted = h.status === "active" && held.active;
+    const moved = held.taken.has(h.version);
+    if (!demoted && !moved) { this.note(h.family, h.name, h.version, h.status === "active"); return null; }
+    const version = moved ? held.top + 1 : h.version;
+    const status = demoted ? "previous" : h.status;
+    this.note(h.family, h.name, version, status === "active");
+    const prefix = h.family === "skill" ? "skill:" : WORKFLOW_PREFIX;
+    const tags = normTags([...s.tags.filter((t) => !t.startsWith("v:") && !t.startsWith("status:")), `v:${version}`, `status:${status}`]);
+    // The alias names a version number: it follows the number, so it never names a version the record is not.
+    const alias = s.alias === `${prefix}${h.name}.v${h.version}` ? `${prefix}${h.name}.v${version}` : s.alias;
+    return { tags, alias, demoted };
+  }
+}
+
 /** Merge wiki `src` into wiki `dst` inside the caller's transaction. `dryRun` writes nothing at all. Throws an `ApiError` for a refusal
  *  (the global wiki, itself, an unknown wiki, a record the gates refuse, a wiki the removal would refuse): then nothing was written. */
 export function mergeWiki(repo: Repo, src: string, dst: string, dryRun: boolean, force: boolean): MergeSummary {
@@ -151,6 +208,9 @@ export function mergeWiki(repo: Repo, src: string, dst: string, dryRun: boolean,
   }
 
   const refs = new Map<string, string>();
+  const versions = new Versions(repo, dst);
+  const placed = new Map<string, { tags: string[]; alias: string }>();
+  let demoted = 0;
   // Pass 1: classify every live record, run the gates on what would be written, and decide the new ids.
   const ids = new Map<string, string>();
   let relabelled = 0;
@@ -160,10 +220,16 @@ export function mergeWiki(repo: Repo, src: string, dst: string, dryRun: boolean,
     after = page[page.length - 1]!.seq;
     for (const s of page) {
       const verdict = classify(repo, src, dst, s, refs);
+      const place = verdict.v === "copy" ? versions.place(s) : null;
+      if (place) {
+        placed.set(s.id, place);
+        if (place.demoted) demoted += 1;
+      }
       if (verdict.v === "copy" || verdict.v === "conflict") {
         // What enters DST (the record itself, or its text inside a conflict document) is held to the gates of a sync put from the
         // operator's own device: the severe personal-data categories, every category for a stage tag, and the tag rules.
-        const bad = tagProblem({ kind: s.kind, tags: s.tags, wikiKind: "repo" }) ?? piiSyncGate(gateTexts(s), s.tags, true);
+        const tags = place?.tags ?? s.tags;
+        const bad = tagProblem({ kind: s.kind, tags, wikiKind: "repo" }) ?? piiSyncGate(gateTexts(s), tags, true);
         if (bad) { refuse(s.id, bad); continue; }
         if (verdict.v === "conflict" && new TextEncoder().encode(conflictDocument(src, s).body).length > LIMITS.recordBytes - 4096) {
           refuse(s.id, "its text is too large to keep as a conflict document");
@@ -183,7 +249,7 @@ export function mergeWiki(repo: Repo, src: string, dst: string, dryRun: boolean,
     }
   }
 
-  const summary: MergeSummary = { src, dst, counts, totals, relabelled, refused, refused_total: refusedTotal, conflict_documents: [] };
+  const summary: MergeSummary = { src, dst, counts, totals, relabelled, refused, refused_total: refusedTotal, demoted, conflict_documents: [] };
   if (refusedTotal > 0 && !dryRun) {
     fail("invalid", `${refusedTotal} record(s) of ${src} would be refused (${refused.map((r) => `${r.id}: ${r.reason}`).join("; ").slice(0, 600)}): nothing was merged and ${src} is untouched`, { refused, refused_total: refusedTotal });
   }
@@ -203,11 +269,14 @@ export function mergeWiki(repo: Repo, src: string, dst: string, dryRun: boolean,
         if (typeof parent === "string" && ids.has(parent)) data["parent"] = ids.get(parent);
         const links: Link[] = s.links.map(([d, rel]) => [relabel(ids, d), rel] as Link);
         // An alias another live record of DST holds is dropped, as a sync does: the record still moves.
-        const holder = s.alias ? repo.aliasHolder(dst, s.alias) : null;
-        const alias = holder && holder !== id ? "" : s.alias;
-        if (alias !== s.alias) data["alias"] = null;
-        const n: Normalized = { id, uid: s.uid, kind: s.kind, created: s.created, updated: s.updated, deleted: false, alias, data, tags: [...s.tags], links };
-        repo.save(dst, n, "admin", null);
+        const place = placed.get(s.id);
+        const wanted = place?.alias ?? s.alias;
+        const holder = wanted ? repo.aliasHolder(dst, wanted) : null;
+        const alias = holder && holder !== id ? "" : wanted;
+        if (alias !== s.alias) data["alias"] = alias === "" ? null : alias;
+        const n: Normalized = { id, uid: s.uid, kind: s.kind, created: s.created, updated: s.updated, deleted: false, alias, data, tags: [...(place?.tags ?? s.tags)], links };
+        // The author stays the record's own: the Authorship contract decides who may delete or replace it by its last writer.
+        repo.save(dst, n, s.device, null);
       } else if (verdict.v === "conflict") {
         const uid = conflictUid(src, s);
         if (repo.raw.byUid(dst, uid)) continue; // an earlier run of this merge already kept it

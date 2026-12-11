@@ -349,4 +349,68 @@ describe("POST /admin/wikis/merge", () => {
     expect(await n("records", "wiki = ? AND alias = 'free-name' AND deleted = 0", dst)).toBe(1);
     expect(await n("records", "wiki = ? AND id = 'M2' AND deleted = 0", dst)).toBe(1); // the record still moved
   });
+
+  const version = (kind: "skill" | "workflow", id: string, created: string, name: string, v: number, status: string) => ({
+    id, uid: uidOf(id, created), kind: "D", created, updated: created, deleted: false,
+    data: {
+      title: `${name} v${v}`, alias: `${kind}:${name}.v${v}`, mime: "text/markdown", source: `mirror:${created}`,
+      body: kind === "skill" ? `---\nname: ${name}\ndescription: Deploy things carefully.\n---\nStep list ${created}.` : `- [ ] check ${created}\n- [ ] ship`,
+    },
+    tags: [kind, `${kind}:${name}`, `v:${v}`, `status:${status}`], links: [],
+  });
+  const tagsOf = (rows: Record<string, SqlStorageValue>[], uid: string) => {
+    const r = rows.find((x) => x["uid"] === uid);
+    return r ? (JSON.parse(r["tags"] as string) as string[]).filter((t) => t.startsWith("v:") || t.startsWith("status:")).sort() : null;
+  };
+
+  it("never leaves two active versions of one skill or workflow: the live wiki's stays active, the copy's comes in as previous above the existing numbers", async () => {
+    const d = await mintAll("version-merger");
+    const src = freshKey();
+    const dst = freshKey();
+    await wiki(d.token, src);
+    await wiki(d.token, dst);
+    const dstOps = [
+      put(version("skill", "D1", TS, "deploy-x", 1, "active")), put(version("workflow", "D2", TS, "ship-it", 1, "active")),
+    ];
+    const srcOps = [
+      put(version("skill", "D1", TS2, "deploy-x", 1, "active")), put(version("skill", "D2", TS2, "deploy-x", 2, "previous")),
+      put(version("skill", "D3", TS2, "other-y", 1, "active")), put(version("workflow", "D4", TS2, "ship-it", 1, "active")),
+    ];
+    for (const [w, ops] of [[dst, dstOps], [src, srcOps]] as const) {
+      const res = (await sync(d.token, w, { ops })).body.results;
+      expect(res.filter((r: { status: string }) => r.status !== "accepted"), `${w} setup`).toEqual([]);
+    }
+    const dry = await merge([{ src, into: dst }], { dry: true });
+    expect(dry.body.results[0]).toMatchObject({ status: "dry_run", demoted: 2 });
+    const r = await merge([{ src, into: dst }]);
+    expect(r.body.results[0]).toMatchObject({ status: "merged", demoted: 2, refused_total: 0 });
+    const docs = await live(dst, "kind = 'D'");
+    // The live wiki's versions are untouched and still the only active ones of their names.
+    expect(tagsOf(docs, uidOf("D1", TS))).toEqual(["status:active", "v:1"]);
+    expect(tagsOf(docs, uidOf("D2", TS))).toEqual(["status:active", "v:1"]);
+    // The copy's versions come in as previous, numbered above what the live wiki holds (and above each other).
+    expect(tagsOf(docs, uidOf("D1", TS2))).toEqual(["status:previous", "v:2"]);
+    expect(tagsOf(docs, uidOf("D2", TS2))).toEqual(["status:previous", "v:3"]);
+    expect(tagsOf(docs, uidOf("D4", TS2))).toEqual(["status:previous", "v:2"]);
+    // A name the live wiki does not hold keeps its version and status: nothing is renumbered without a reason.
+    expect(tagsOf(docs, uidOf("D3", TS2))).toEqual(["status:active", "v:1"]);
+    for (const name of ["skill:deploy-x", "workflow:ship-it"]) {
+      const active = docs.filter((x) => (JSON.parse(x["tags"] as string) as string[]).includes(name) && (JSON.parse(x["tags"] as string) as string[]).includes("status:active"));
+      expect(active, name).toHaveLength(1);
+    }
+    // The alias follows the new number, so it never names a version the record is not.
+    expect(docs.find((x) => x["uid"] === uidOf("D1", TS2))!["alias"]).toBe("skill:deploy-x.v2");
+  });
+
+  it("keeps the record's own author on a copy: the device that wrote it is still its last writer", async () => {
+    const { src, dst } = await pair();
+    await sql((s) => s.exec(`UPDATE records SET device = 'dev-author-1' WHERE wiki = ? AND id = 'M3'`, src));
+    await sql((s) => s.exec(`UPDATE records SET device = 'dev-author-2' WHERE wiki = ? AND id = 'R1'`, src)); // relabelled: it collides with DST's R1
+    expect((await merge([{ src, into: dst }])).body.results[0].status).toBe("merged");
+    const dev = (uid: string) => sql((s) => s.exec(`SELECT device FROM records WHERE wiki = ? AND uid = ?`, dst, uid).one()["device"]);
+    expect(await dev(uidOf("M3", TS))).toBe("dev-author-1");
+    expect(await dev(uidOf("R1", TS2))).toBe("dev-author-2");
+    // What the merge itself wrote (the conflict document) is the merge's: the admin's.
+    expect(await sql((s) => s.exec(`SELECT device FROM records WHERE wiki = ? AND kind = 'D'`, dst).one()["device"])).toBe("admin");
+  });
 });
