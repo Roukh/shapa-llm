@@ -23,6 +23,7 @@ import * as workflows from "./workflows.js";
 import * as scopeload from "./scopeload.js";
 import type { SkillMatch } from "./skillmatch.js";
 import * as ledger from "./ledger.js";
+import { type Filed, fileCorrection } from "./corrections.js";
 import * as projectApi from "./projectapi.js";
 import * as tagApi from "./tagapi.js";
 import * as tasks from "./tasks.js";
@@ -712,6 +713,11 @@ export class ShapaStore extends DurableObject<Env> {
 
   patch(cred: Cred, wiki: string, ref: string, patch: PatchIn): Out<ledger.Patched> {
     return this.act(cred, "update", wiki, (repo, d) => ledger.patchRecord(repo, d, wiki, ref, patch));
+  }
+
+  /** The MCP `correction` tool: an agent device files what the operator corrected as an issue row the server writes (corrections.ts). */
+  correction(cred: Cred, wiki: string, input: { text: string; before?: string }): Out<Filed> {
+    return this.act(cred, "correction", wiki, (repo, d) => fileCorrection(repo, d, wiki, input));
   }
 
   claim(cred: Cred, wiki: string, ref: string): Out<RecordWire> {

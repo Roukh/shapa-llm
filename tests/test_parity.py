@@ -489,7 +489,7 @@ def test_the_scope_heading_the_unscoped_line_and_the_note_name_one_tool_alike_on
 # --- device profiles (shapa/profiles.py and hosted/src/profiles.ts) ----------------------------------------
 
 #: The tool names the Worker judges a call under that are no MCP tool: a REST route is called by the nearest tool's name.
-_REST_ONLY_TOOLS = {"list", "record", "wiki_put", "sync", "correction"}
+_REST_ONLY_TOOLS = {"list", "record", "wiki_put", "sync"}
 
 
 def test_the_device_profile_table_is_the_same_file_byte_for_byte_and_both_sides_read_it():

@@ -18,7 +18,7 @@ import type { Cred } from "./store.js";
 export const SERVER_INSTRUCTIONS =
   "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, the stage-0 rules and memories as compact JSON, and how to write back), " +
   "then call it again with `reload: true` at the start of every new task and after any compaction or summary of your context, " +
-  "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `tasks` for what the operator must do (overall work; a repo's code work is in its ledger, `ledger_list`), `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
+  "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `correction` the moment the operator corrects you, `tasks` for what the operator must do (overall work; a repo's code work is in its ledger, `ledger_list`), `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 const text = (t: string): ToolResult => ({ content: [{ type: "text", text: t }] });
@@ -317,6 +317,26 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
         const note = (notice ? ` (${notice})` : "") + (warnings?.length ? ` Warning: ${warnings.join(" ")}` : "") + (superseded?.length ? ` Superseded ${superseded.join(", ")} (deleted; the old text is in this rule's evidence).` : "");
         if (!created && type === "document") return text(`Merged into ${record.id} in ${wiki} as a section.${note}`);
         return text(`${created ? "Saved" : "Already saved as"} ${record.id} in ${wiki}.${note}`);
+      }),
+  );
+
+  register(
+    "correction",
+    {
+      title: "File a correction the operator gave you",
+      description:
+        "Call this the moment the operator corrects you or states how they want work done, so the learning loop never repeats the mistake: give `text`, the operator's own words (a sentence or two, as they said it, not your summary of it) and optionally `before`, what you had just said or done. The server files an issue row tagged for the learning loop in `wiki` (a repo wiki's key, or `global`) and records this device as its writer; you set no tag. The same words filed twice are one row; at most 20 an hour. Never file your own opinion or a rule you made up: a standing rule you propose goes through `save` (type rule). Not held back by the skill gate.",
+      inputSchema: z.object({
+        wiki: wikiKey,
+        text: z.string().min(1).max(2000).describe("The operator's words, verbatim: the correction."),
+        before: z.string().max(1000).optional().describe("What you had said or done just before, in a sentence."),
+      }).strict(),
+      annotations: { ...WRITE, idempotentHint: true },
+    },
+    ({ wiki, text: said, before }) =>
+      guarded(async () => {
+        const { id, created, warnings } = await unwrap(s.correction(as("correction"), wiki, { text: said, ...(before !== undefined ? { before } : {}) }));
+        return text(`${created ? `Filed correction ${id} in ${wiki}.` : `Already filed${id ? ` as ${id}` : ""} in ${wiki}.`}${warnings?.length ? ` Warning: ${warnings.join(" ")}` : ""}`);
       }),
   );
 
