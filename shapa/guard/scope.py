@@ -88,7 +88,10 @@ def global_wiki() -> str | None:
 
 
 def write_roots(launch_roots: tuple[str, ...]) -> tuple[str, ...]:
-    roots = list(launch_roots)
+    here = home()
+    roots = [r for r in launch_roots
+             if Path(r).resolve() != Path(Path(r).resolve().anchor) and Path(r).resolve() != here
+             and Path(r).resolve() not in here.parents]
     for extra in (global_wiki(), *extra_roots()):
         if extra and extra not in roots:
             roots.append(extra)
@@ -100,7 +103,8 @@ PACKS_ENV = "SHAPA_GUARD_PACKS"
 
 def private_pack_dir() -> Path | None:
     """Where the operator's own policy packs live: ``policy/`` in the global wiki (``$SHAPA_GUARD_PACKS``
-    overrides it). A pack there can only add rules; nothing in it can allow what the shipped packs deny."""
+    overrides it). A pack there adds rules (deny or ask only) and tables for the analyzers; its web tables may name the safe
+    tools of the operator's own servers. The directory is protected from every write by the agent."""
     configured = os.environ.get(PACKS_ENV)
     if configured:
         return Path(configured).expanduser()
@@ -142,7 +146,9 @@ def protected_paths() -> tuple[str, ...]:
 def is_protected(path: str, protected: tuple[str, ...], *, ancestors: bool = False) -> bool:
     """``path`` is a protected file; with ``ancestors`` also a directory holding one (a recursive delete or a
     move of a directory takes the file with it)."""
+    path = path.casefold()
     for target in protected:
+        target = target.casefold()
         if target.endswith(os.sep):
             if path.startswith(target) or path == target.rstrip(os.sep):
                 return True

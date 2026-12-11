@@ -201,6 +201,7 @@ class Walkers:
         """A directory source is read whole; a pattern is expanded and each match is a source. An argument built by
         shell expansion cannot be checked and is refused. ``hidden``: the tool expands wildcards itself (zip, 7z), and
         its ``*`` matches a leading dot."""
+        hidden = hidden or self.S.hidden_globs
         for source in sources:
             self.budget.check()
             if _dynamic(source):

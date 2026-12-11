@@ -28,7 +28,7 @@ import shutil
 import tomllib
 from pathlib import Path
 
-from shapa.guard import files, shell
+from shapa.guard import files, shell, web
 from shapa.guard.event import Event
 from shapa.guard.facts import Budget, Fact
 from shapa.guard.packs import PackError
@@ -303,6 +303,16 @@ def mass_deletion(facts: list, budget: Budget) -> list:
 def analyze_shell(event: Event, budget: Budget) -> list:
     facts = shell.analyze(event, budget)
     return facts + sensitive_facts(facts, event, budget) + mass_deletion(facts, budget)
+
+
+def analyze_mcp(event: Event, budget: Budget) -> list:
+    """An MCP or unknown tool's call: the web and write-scope facts, then the protect classes and the denied content for
+    every path it writes, as for a file tool."""
+    facts = web.analyze_mcp(event, budget)
+    written = [f for f in facts if f.kind == "file.write"]
+    if written:
+        facts += files.content_facts(event, budget) + sensitive_facts(written, event, budget)
+    return facts
 
 
 def analyze_write(event: Event, budget: Budget) -> list:

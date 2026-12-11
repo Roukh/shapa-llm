@@ -36,11 +36,12 @@ git_exec = [
   "*/.git/config", "*/.git/config.worktree", "*/.git/hooks", "*/.git/hooks/*", "*/.git/info/attributes",
   "*/.git/worktrees/*/config.worktree", "*/.git/modules/*/config", "*/.git/modules/*/hooks/*",
   "*/.husky", "*/.husky/*", "*/.githooks", "*/.githooks/*",
+  "*/.git/HEAD", "*/.git/packed-refs", "*/.git/refs/*", "*/.git/worktrees/*/HEAD",
 ]
 
 [[rule]]
 id = "protect.harness-config"
-kind = ["write", "shell"]
+kind = ["write", "shell", "mcp", "other"]
 fact = "file.sensitive"
 where = { class = ["harness_config"] }
 decision = "deny"
@@ -48,7 +49,7 @@ reason = "{path} configures what a harness runs outside the sandbox (hooks, MCP 
 
 [[rule]]
 id = "protect.git-exec"
-kind = ["write", "shell"]
+kind = ["write", "shell", "mcp", "other"]
 fact = "file.sensitive"
 where = { class = ["git_exec"] }
 decision = "deny"
@@ -56,7 +57,7 @@ reason = "{path} makes git run a program (a hook, a filter, a configured command
 
 [[rule]]
 id = "protect.hook-source"
-kind = ["write", "shell"]
+kind = ["write", "shell", "mcp", "other"]
 fact = "file.sensitive"
 where = { class = ["hook_source"] }
 decision = "deny"
@@ -64,7 +65,7 @@ reason = "{path} is code a hook runs outside the sandbox, or the guard's own pol
 
 [[rule]]
 id = "protect.too-large"
-kind = ["write", "shell"]
+kind = ["write", "shell", "mcp", "other"]
 fact = "file.sensitive"
 where = { class = ["too_large"] }
 decision = "deny"

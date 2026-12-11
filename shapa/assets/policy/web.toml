@@ -73,3 +73,10 @@ kind = ["web", "mcp", "other"]
 fact = "web.refused"
 decision = "deny"
 reason = "{why}"
+
+# The words of an MCP or unknown tool's name (split at `_`, `-`, `.` and capital letters, lower case). A call of such a
+# tool that carries a path is a write to that path (in scope, no protected file, no content the packs deny) unless a
+# word of its name is a reader and none starts with a writer prefix: an unknown verb is never read as a read.
+[tables.mcp_tool_words]
+readers = ["read", "get", "list", "ls", "search", "view", "show", "stat", "find", "query", "fetch", "head", "tail", "cat", "describe", "check", "exists", "info", "lookup", "count", "tree", "diff", "compare", "grep", "glob", "upload", "open", "inspect", "preview", "navigate", "screenshot"]
+writers = ["writ", "edit", "creat", "delet", "remov", "renam", "mov", "copy", "sav", "append", "patch", "mkdir", "touch", "truncat", "replac", "insert", "put", "extract", "download", "unlink", "rmdir", "chmod", "chown", "dump", "export", "overwrit", "stor", "updat", "appl", "modif", "set", "sync", "add", "clear", "reset", "install", "commit", "push", "upsert", "merge", "fix", "format", "generat", "output", "emit", "log", "record", "persist", "flush", "mount", "link", "symlink", "chang", "alter", "swap", "clean", "purge", "wipe", "erase", "drop", "make", "init", "new", "build", "compil", "pack", "zip", "unzip", "untar", "archiv", "clone", "fork", "import", "restor", "rollback", "revert"]

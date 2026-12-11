@@ -351,8 +351,10 @@ def test_the_alarm_stops_a_slow_regex(tmp_path, monkeypatch):
 # --- the command ------------------------------------------------------------------------------
 
 def cli(args, stdin, cwd):
+    home = Path(str(cwd) + "-home")  # a launch directory that is, or is above, the home directory is no write scope
+    home.mkdir(exist_ok=True)
     return subprocess.run([sys.executable, "-m", "shapa", *args], input=stdin, capture_output=True, text=True,
-                          cwd=cwd, timeout=20, env={"PATH": "/usr/bin:/bin", "HOME": str(cwd), "PYTHONPATH": str(REPO)})
+                          cwd=cwd, timeout=20, env={"PATH": "/usr/bin:/bin", "HOME": str(home), "PYTHONPATH": str(REPO)})
 
 
 def test_cli_denies_and_allows_through_the_real_command(tmp_path):

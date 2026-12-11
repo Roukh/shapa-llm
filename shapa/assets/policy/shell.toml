@@ -75,7 +75,7 @@ powershell = ["-c", "-C", "-command", "-Command", "--command", "--Command"]
 # Interpreters beyond the table above that the analyzer still knows by name: perl (bundled flags such as -pe)
 # and deno (the `eval` subcommand) are read by code.
 [tables.interpreters]
-names = ["perl", "deno"]
+names = ["perl", "deno", "sqlite3", "duckdb"]
 
 # Package runners launch another program after an optional subcommand: [] = directly (`npx`), else one of the words.
 [tables.package_runners]
@@ -267,6 +267,13 @@ kind = ["shell"]
 fact = "shell.heredoc_interpreter"
 decision = "deny"
 reason = "A heredoc or here-string feeding {interpreter} cannot be checked statically; write the script to a file inside the allowed workspace and run that file instead."
+
+[[rule]]
+id = "shell.interactive"
+kind = ["shell"]
+fact = "shell.interactive"
+decision = "deny"
+reason = "An interactive {interpreter} session cannot be checked: whatever is typed into it later never reaches the guard. Run a script file inside the allowed workspace, or give it the program with its inline flag."
 
 [[rule]]
 id = "shell.piped-script"

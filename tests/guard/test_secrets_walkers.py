@@ -117,7 +117,7 @@ def test_commands_that_read_names_from_standard_input_need_a_find_this_check_can
         "ls | rsync --files-from=- . out/", "ls | pax -w", "cpio -p out < in.txt",
         "tar -cf out/o.tar -T in.txt", "rsync --files-from=in.txt . out/", "find plain -files0-from in.txt",
         "tar --files-from=in.txt -cf out/o.tar", "7z a out/o.7z @in.txt", "rclone copy --files-from in.txt plain out",
-    ], allowed=["cpio -i < in.txt", "ls | cpio -t", "pax -r < in.txt", "unzip out/none.zip", "zip out/o.zip plain/a.txt"])
+    ], allowed=["cpio -i -D plain < in.txt", "ls | cpio -t", "pax -r < in.txt", "unzip out/none.zip", "zip out/o.zip plain/a.txt"])
 
 
 def test_archivers_and_copiers_deny_a_directory_that_holds_a_secret(world):

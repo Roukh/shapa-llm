@@ -90,6 +90,10 @@ WEB_TOOLS = {
 }
 MCP_PREFIX = {"claude": "mcp__", "codex": "mcp__", "gemini": "mcp_", "opencode": "mcp_"}
 PATH_KEYS = ("file_path", "notebook_path", "filePath", "path")
+#: Command tools whose language this check does not read.
+NON_POSIX_SHELLS = {"powershell", "pwsh", "cmd", "cmd.exe"}
+#: Tools that type into a process already running: their input is never shown to a PreToolUse hook.
+STDIN_TOOLS = {"write_stdin", "send_input", "send_stdin", "write_to_process", "write_to_terminal", "terminal_input"}
 PATCH_KEYS = ("patch", "patchText", "input")
 PATCH_START = "*** Begin Patch"
 # What a read or search call names: paths and directories, and glob patterns. A search tool's `pattern` is a
@@ -248,6 +252,10 @@ def _normalize(harness: str, payload) -> Event:
     session = payload.get("session_id", "")
     session = session if isinstance(session, str) else ""
     name = canonical_tool(name) or name
+    if name.lower() in NON_POSIX_SHELLS:
+        raise Malformed(f"{name} is not a POSIX shell, so its commands cannot be read here; use the shell tool")
+    if name.lower() in STDIN_TOOLS:
+        raise Malformed(f"{name} feeds input to a running process, and what is typed into it never reaches the guard")
     kind = _kind(harness, name)
     data = payload.get("tool_input", payload.get("args", payload.get("input")))
     if kind in ("other", "mcp") and isinstance(data, dict) and isinstance(data.get("command", data.get("cmd")), (str, list)):
@@ -255,12 +263,16 @@ def _normalize(harness: str, payload) -> Event:
     if kind in ("other", "mcp"):
         found = _mcp_paths(data) if isinstance(data, dict) else ()
         return Event(harness, name, kind, cwd, default_roots(cwd), paths=found, session=session,
-                     web=data if isinstance(data, dict) else None)
+                     web=data if isinstance(data, dict) else None,
+                     texts=_written_texts(data) if isinstance(data, dict) else ())
     if data is None:
         data = {}
     if not isinstance(data, dict):
         raise Malformed("tool input is not an object")
     if kind == "shell":
+        if data.get("tty") or data.get("interactive"):
+            raise Malformed("a command with a terminal (tty) is an interactive session: what is typed into it later never "
+                            "reaches the guard; run the command without one")
         command = _command(data)
         roots = default_roots(cwd)
         if command.startswith(PATCH_START):  # a patch handed to a shell tool is a write
@@ -281,5 +293,13 @@ def _normalize(harness: str, payload) -> Event:
     search = None
     if kind == "search":
         search = (_search_dir(data, cwd), _names(data, READ_GLOB_KEYS + (("pattern",) if glob_tool else ())))
+    elif kind == "read" and name.lower() == "read_many_files":
+        # reads every file its paths and include globs reach, a directory path meaning everything below it
+        chosen = []
+        for entry in _names(data, ("paths",)):
+            full = os.path.expanduser(entry)
+            full = full if os.path.isabs(full) else os.path.join(cwd, full)
+            chosen.append(entry.rstrip("/") + "/**" if os.path.isdir(full) else entry)
+        search = (cwd, tuple(chosen) + tuple(_names(data, ("include",))))
     return Event(harness, name, kind, cwd, default_roots(cwd), paths=_names(data, keys) if kind in ("read", "search") else (),
                  session=session, search=search, web=data if kind == "web" else None)

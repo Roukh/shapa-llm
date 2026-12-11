@@ -357,18 +357,30 @@ def analyze(event, budget: Budget) -> list:
     return []
 
 
-WRITE_VERB_RE = re.compile(
-    r"write|edit|creat|delet|remov|renam|move|copy|save|append|patch|mkdir|touch|truncat|replace|insert|put|extract|"
-    r"download|unlink|rmdir|chmod|chown|dump|export|overwrite|store", re.I)
+def tool_words(name: str) -> list:
+    """The lower-case words of a tool name: split at anything but a letter or digit and at a lower-to-upper step."""
+    return [w for w in re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).replace("-", "_").replace(".", "_").lower().split("_") if w]
+
+
+def is_reader(short: str, tables: dict) -> bool:
+    """A tool is a reader only when a word of its name says so and none says it changes something."""
+    words = tables.get("mcp_tool_words")
+    if not isinstance(words, dict) or not isinstance(words.get("readers"), list) or not isinstance(words.get("writers"), list):
+        raise PackError("the mcp_tool_words table (readers, writers) is missing from the policy packs")
+    parts = tool_words(short)
+    if any(part.startswith(tuple(words["writers"])) for part in parts):
+        return False
+    return any(part in words["readers"] for part in parts)
 
 
 def analyze_mcp(event, budget: Budget) -> list:
-    """An MCP call: the file names it carries are checked like a read's, then the web rules. A tool whose name says it
-    changes files (any server can name its tools as it likes, so the name is read, not trusted) has those names
-    checked as write targets too: inside the workspace, and not a protected file."""
+    """An MCP call (or a tool the tables do not know): the file names it carries are checked like a read's, then the web
+    rules. Any server may name its tools as it likes, so the name is never trusted to say a tool is harmless: a call
+    that carries a path is a write to it, checked for scope, protected files and denied content, unless the tool is a
+    reader by the pack's list."""
     facts = files.analyze_reads(event, budget) + analyze(event, budget)
     short = event.tool.rsplit("__", 1)[-1] if "__" in event.tool else event.tool
-    if event.kind in ("mcp", "other") and WRITE_VERB_RE.search(short):
+    if event.kind in ("mcp", "other") and event.paths and not is_reader(short, budget.tables):
         for raw in event.paths:
             budget.check()
             if "://" not in raw:

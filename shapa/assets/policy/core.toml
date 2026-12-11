@@ -12,7 +12,7 @@ patterns = [
 
 [[rule]]
 id = "core.content-denied"
-kind = ["write", "shell"]
+kind = ["write", "shell", "mcp", "other"]
 fact = "file.content"
 decision = "deny"
 reason = "{why}."

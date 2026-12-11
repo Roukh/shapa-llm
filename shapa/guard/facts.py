@@ -34,6 +34,7 @@ KNOWN: dict[str, tuple[str, ...]] = {
     "shell.inline_code": ("interpreter", "flag"),
     "shell.heredoc_interpreter": ("interpreter",),
     "shell.piped_script": ("interpreter",),
+    "shell.interactive": ("interpreter",),
     "shell.writer_program": ("tool", "detail"),
     "shell.parse_error": ("detail",),
     "shell.too_deep": ("detail",),

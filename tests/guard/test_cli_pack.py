@@ -302,7 +302,10 @@ def test_the_private_pack_directory_is_the_operators_and_an_agent_may_not_write_
 
 
 def test_the_shipped_packs_and_the_example_name_no_operator_service(world):
-    forbidden = ["rail" + "way", "agent" + "-browser", "mnesis", "roukh", "gueeve", "ghobz"]
+    # the operator's own private names are read from a file kept outside the repository (one per line)
+    private = os.environ.get("SHAPA_PRIVATE_TERMS_FILE")
+    forbidden = ["rail" + "way", "agent" + "-browser"] + (
+        [w.strip().lower() for w in Path(private).read_text().splitlines() if w.strip()] if private and Path(private).is_file() else [])
     for path in sorted(packs.default_dir().rglob("*.toml")):
         text = path.read_text().lower()
         for word in forbidden:

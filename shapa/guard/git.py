@@ -21,10 +21,16 @@ from shapa.guard import gitstate
 from shapa.guard.args import has_long, has_short, is_short, operands_of, option_values
 from shapa.guard.facts import Fact
 from shapa.guard.packs import PackError
+from shapa.guard.secrets import expand_braces
 
 RUNNING_ENV = {"GIT_EXEC_PATH", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_EDITOR",
                "GIT_ASKPASS", "GIT_PROXY_COMMAND", "GIT_TRACE2_EVENT", "GIT_SEQUENCE_EDITOR", "SSH_ASKPASS"}
 UNKNOWN = object()   # the branch after a checkout whose target was built by expansion
+BRANCH_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]*")
+#: Verbs that can move or publish the default branch: with arguments from standard input (xargs, parallel) the refs
+#: they act on cannot be read.
+FED_VERBS = {"push", "send-pack", "merge", "pull", "rebase", "update-ref", "reset", "cherry-pick", "revert", "branch",
+             "checkout", "switch", "commit", "am", "apply", "fast-import", "subtree", "filter-branch", "replace"}
 GLOBAL_OPTIONS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
                              "--attr-source", "--list-cmds"}
 PATH_OPTIONS = ("add-file", "file", "output", "orderfile", "pathspec-from-file")
@@ -81,7 +87,7 @@ class Git:
 
     # -- the command line --------------------------------------------------------------------------------------
 
-    def check(self, args: list, cwd) -> None:
+    def check(self, args: list, cwd, fed: bool = False) -> None:
         scan = self.scan
         args = list(args)
         assigned = scan.assigned
@@ -112,6 +118,8 @@ class Git:
         verb, flags = args[0], args[1:]
         if _dynamic(verb):
             return self.op(verb[:40], "dynamic", "the git verb is built by shell expansion")
+        if fed and verb in FED_VERBS:
+            return self.op(verb, "unknown_ref", "xargs or parallel adds arguments from its input, so the refs git acts on are not known")
         if "--help" in flags:
             return  # git prints its manual page and does nothing else
         if cwd is None:
@@ -308,8 +316,7 @@ class Git:
         if state != "clean":
             what = "has uncommitted changes to tracked files" if state == "dirty" else "cannot be checked for uncommitted changes"
             self.op(verb, "dirty_tree", f"the checkout {what}")
-        if verb in ("merge", "pull"):
-            self.merge_target(verb, flags, checkout)
+        self.merge_target(verb, flags, checkout)
 
     def merge_target(self, verb, flags, checkout) -> None:
         branch = self.branch_of(checkout)
@@ -317,9 +324,9 @@ class Git:
             return self.op(verb, "unknown_ref", "the current branch is not known after a checkout built by shell expansion")
         if not self.is_default(branch, checkout):
             return
-        if verb == "merge":
+        if verb != "pull":  # merge, rebase, cherry-pick, revert and am all move the branch they run on
             if not has_long(flags, "abort") and not has_long(flags, "quit") and not has_long(flags, "continue"):
-                self.op(verb, "default_branch", f"a merge into the default branch ({branch})")
+                self.op(verb, "default_branch", f"{verb} on the default branch ({branch}) moves it")
             return
         operands = _operands(flags, MERGE_VALUE_OPTIONS | {"--upload-pack", "--depth", "--deepen", "-o", "--recurse-submodules",
                                                             "--negotiation-tip", "--shallow-since", "--shallow-exclude"})
@@ -341,6 +348,26 @@ class Git:
     def verb_reset(self, verb, flags, cwd, git_dir, work_tree) -> None:
         if has_long(flags, "hard", 2):
             self.op(verb, "discard", "git reset --hard throws away every uncommitted change")
+        checkout = self.checkout_of(cwd, git_dir, work_tree)
+        # HEAD, HEAD~2, @^: undoing one's own last commits stays on the branch's own line
+        targets = [o for o in _operands(flags, {"--pathspec-from-file"}) if not re.fullmatch(r"(HEAD|@)([~^]\d*)*", o)]
+        if checkout is not None and targets and "--" not in flags and any(has_long(flags, w, 3) for w in ("soft", "mixed", "hard", "merge", "keep")):
+            branch = self.branch_of(checkout)
+            if branch is UNKNOWN or self.is_default(branch, checkout):
+                self.op(verb, "default_branch", "git reset to another commit moves the default branch")
+
+    def verb_subtree(self, verb, flags, cwd, git_dir, work_tree) -> None:
+        if flags[:1] == ["push"]:
+            checkout = self.checkout_of(cwd, git_dir, work_tree)
+            operands = _operands(flags[1:], {"--prefix", "-P", "-m", "--message", "--onto"})
+            if len(operands) < 2 or any(_dynamic(o) for o in operands):
+                return self.op(verb, "unknown_ref", "git subtree push without an explicit remote and branch")
+            self.push_refspec(verb, operands[1], self.branch_of(checkout), checkout, False)
+        elif flags[:1] in (["merge"], ["pull"]):
+            self.merge_like(verb, flags[1:], cwd, git_dir, work_tree)
+
+    def verb_filter_branch(self, verb, flags, cwd, git_dir, work_tree) -> None:
+        self.op(verb, "discard", "git filter-branch rewrites the history of the branches it is given, the default branch included")
 
     def verb_clean(self, verb, flags, cwd, git_dir, work_tree) -> None:
         if not (has_long(flags, "dry-run", 3) or has_short(flags, "n", "e")):
@@ -408,6 +435,8 @@ class Git:
         if has_short(flags, "f", "o") or any(f == "--force" or f.startswith(("--force-with-lease", "--force-if-includes"))
                                              or f == "--mirror" for f in flags) or has_long(flags, "force", 3):
             self.op(verb, "force_push", "a forced push rewrites a remote branch")
+        if any(f.startswith(("--receive-pack", "--exec")) for f in flags):
+            self.op(verb, "exec_config", "--receive-pack makes git run a program of the command's choosing")
         checkout = self.checkout_of(cwd, git_dir, work_tree)
         branch = self.branch_of(checkout)
         if branch is UNKNOWN:
@@ -439,26 +468,80 @@ class Git:
         for refspec in refspecs:
             if _dynamic(refspec):
                 return self.op(verb, "unknown_ref", "a pushed branch built by shell expansion")
-            forced = refspec.startswith("+")
-            spec = refspec.lstrip("+")
-            source, colon, destination = spec.partition(":")
-            if forced:
-                self.op(verb, "force_push", "a +refspec forces the push")
-            target = destination if colon else source
-            if deleting and not colon:
-                target = source
-            if not target and colon:  # ``:name`` is a deletion handled below, ``name:`` is the same name
-                target = source
-            if target == "HEAD" or (not colon and source == "HEAD"):
-                target = branch if isinstance(branch, str) else ""
-            if "*" in target or "?" in target or "[" in target:
-                return self.op(verb, "default_branch", "a pattern refspec can include the default branch")
-            if self.is_default(target, checkout) or (colon and not source and self.is_default(destination, checkout)):
-                return self.op(verb, "default_branch", f"a push to the default branch ({target})")
+            variants = expand_braces(refspec) if "{" in refspec else [refspec]
+            for variant in variants:
+                if self.push_refspec(verb, variant, branch, checkout, deleting):
+                    return
+
+    def push_refspec(self, verb, refspec, branch, checkout, deleting) -> bool:
+        """One refspec. A push is allowed only when it names an explicit branch (or tag) that is not the default: a
+        name that is not one (``@``, ``HEAD~1``, ``@{u}``, braces, a pattern) cannot be shown to miss the default
+        branch. True when a refusal was recorded."""
+        forced = refspec.startswith("+")
+        spec = refspec.lstrip("+")
+        source, colon, destination = spec.partition(":")
+        if forced:
+            self.op(verb, "force_push", "a +refspec forces the push")
+        target = destination if colon else source
+        if deleting and not colon:
+            target = source
+        if not target and colon:  # ``:name`` is a deletion handled below, ``name:`` is the same name
+            target = source
+        if target in ("HEAD", "@"):
+            target = branch if isinstance(branch, str) else ""
+        if "*" in target or "?" in target or "[" in target:
+            self.op(verb, "default_branch", "a pattern refspec can include the default branch")
+            return True
+        if self.is_default(target, checkout) or (colon and not source and self.is_default(destination, checkout)):
+            self.op(verb, "default_branch", f"a push to the default branch ({target})")
+            return True
+        name = target[len("refs/heads/"):] if target.startswith("refs/heads/") else target
+        if not BRANCH_NAME_RE.fullmatch(name):
+            self.op(verb, "unknown_ref", f"the pushed name {target[:40]!r} is not an explicit branch name")
+            return True
+        return False
 
     verb_send_pack = verb_push
 
     # -- writes ------------------------------------------------------------------------------------------------
+
+    def apply_targets(self, flags: list, cwd) -> None:
+        """``git apply FILE...``: the files the diffs name are written, so each is checked as a write target. A diff read
+        from standard input, or one this check cannot read, is refused."""
+        from shapa.guard.files import diff_paths
+        scan, strip, skip, operands, prefix = self.scan, 1, False, [], ""
+        for arg in flags:
+            if skip:
+                skip = False
+                prefix = arg if skip_key == "--directory" else prefix
+            elif arg in ("--directory", "--exclude", "--include", "--whitespace", "-C", "-p"):
+                skip, skip_key = True, arg
+                if arg == "-p":
+                    skip = True
+            elif arg.startswith("-p") and arg[2:].isdigit():
+                strip = int(arg[2:])
+            elif arg.startswith("--directory="):
+                prefix = arg.partition("=")[2]
+            elif not arg.startswith("-") or arg == "-":
+                operands.append(arg)
+        if not operands or "-" in operands:
+            return self.op("apply", "dynamic", "the diff comes from standard input, so the files it changes cannot be read")
+        for operand in operands:
+            if _dynamic(operand) or cwd is None:
+                return self.op("apply", "dynamic", "the diff file is named by shell expansion")
+            path = Path(os.path.expanduser(operand))
+            full = path if path.is_absolute() else Path(cwd) / path
+            try:
+                with open(full, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read(1024 * 1024)
+            except FileNotFoundError:
+                if scan.written_here(str(full)):
+                    return self.op("apply", "dynamic", "the diff is written in this command line, so it cannot be read here")
+                continue  # git apply fails on a file that is not there and changes nothing
+            except OSError:
+                return self.op("apply", "dynamic", "the diff file cannot be read here")
+            for name in diff_paths(text, strip):
+                scan.write(os.path.join(prefix, name) if prefix else name, cwd, "git apply (a file the diff names)", create=True)
 
     def writes(self, verb: str, flags: list, cwd) -> None:
         scan = self.scan
@@ -470,6 +553,7 @@ class Git:
         if verb == "apply":
             for directory in option_values(flags, "", ("directory",), ""):
                 scan.write(directory, cwd, "git apply --directory", create=True)
+            self.apply_targets(flags, cwd)
         if verb == "bundle" and flags[:1] == ["create"] and len(flags) > 1:
             scan.write(flags[1], cwd, "git bundle create", create=True)
         if verb == "clone":
@@ -543,8 +627,51 @@ class Git:
 
 GH_VALUE_OPTIONS = {"-R", "--repo", "-X", "--method", "-H", "--header", "-f", "--raw-field", "-F", "--field", "--jq", "-q",
                     "-t", "--template", "--hostname", "--input", "--cache", "-b", "--body", "-t", "--title", "-B", "--base"}
-MERGE_API_RE = re.compile(r"/pulls?/[^/\s]+/merge\b|/merges?\b|mergePullRequest|enablePullRequestAutoMerge|mergeBranch",
-                          re.I)
+MERGE_API_RE = re.compile(r"/pulls?/[^/\s]+/merge\b|/merges?\b|mergePullRequest|enablePullRequestAutoMerge|mergeBranch|"
+                          r"updateRef\b|createRef\b|deleteRef\b|createCommitOnBranch|updateBranchProtectionRule|"
+                          r"createBranchProtectionRule|deleteBranchProtectionRule|updateRepositoryRuleset", re.I)
+#: A write to these paths of the GitHub REST API moves a branch, a tag, the branch's protection or its files.
+REF_API_RE = re.compile(r"/git/(refs|commits|trees|tags)\b|/branches/[^/\s]+/(protection|rename)\b|/rulesets?\b|/contents/|"
+                        r"/merge-upstream\b|/pulls?/[^/\s]+/(merge|update-branch)\b|/repos/[^/\s]+/[^/\s]+/(hooks|keys|actions/secrets)\b",
+                        re.I)
+
+
+def _method_of(args, options) -> str:
+    """The HTTP method an option names (``-X PUT``, ``--method=PUT``, ``-XPUT``), upper case, or ''."""
+    for index, arg in enumerate(args):
+        for option in options:
+            if arg == option and index + 1 < len(args):
+                return args[index + 1].upper()
+            if arg.startswith(option + "="):
+                return arg.partition("=")[2].upper()
+            if len(option) == 2 and arg.startswith(option) and len(arg) > 2 and not arg.startswith("--"):
+                return arg[2:].upper()
+    return ""
+
+
+def github_write(git: "Git", endpoint: str, method: str) -> None:
+    if REF_API_RE.search(endpoint) or MERGE_API_RE.search(endpoint):
+        git.op("gh", "merge_pr", f"a {method} to {endpoint[:60]} moves a branch or tag, its protection, its files or merges a pull request")
+
+
+GITHUB_HTTP_TOOLS = {"curl", "wget", "http", "https", "xh", "httpie"}
+
+
+def check_github_http(git: "Git", name: str, args: list) -> None:
+    """A raw HTTP call to api.github.com: the writes ``gh api`` is refused for are refused here too."""
+    urls = [a for a in args if "api.github.com" in a.lower()]
+    if not urls:
+        return
+    method = _method_of(args, ("-X", "--request", "--method"))
+    sends = any(a in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-F", "--form", "-T", "--upload-file", "--json")
+                or a.startswith(("--data", "--form", "--json", "-d")) for a in args)
+    if name in ("http", "https", "xh", "httpie") and not method:
+        first = next((a for a in args if a.upper() in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")), "")
+        method = first.upper()
+    if method in ("GET", "HEAD") or (not method and not sends and name in ("curl", "wget")):
+        return
+    for url in urls:
+        github_write(git, url.split("api.github.com", 1)[1], method or "POST")
 
 
 def check_gh(git: Git, args: list) -> None:
@@ -564,5 +691,13 @@ def check_gh(git: Git, args: list) -> None:
             if MERGE_API_RE.search(arg):
                 git.op("gh", "merge_pr", "this API call merges a pull request or a branch")
                 break
+        method = _method_of(args, ("-X", "--method"))
+        fields = any(a in ("-f", "-F", "--field", "--raw-field", "--input") or a.startswith(("--field=", "--raw-field="))
+                     or re.fullmatch(r"-[fF]\S+", a) for a in args[1:])
+        if method not in ("GET", "HEAD") and (method or fields):
+            for arg in words[1:2]:
+                github_write(git, arg, method or "POST")
+    elif words[:2] == ["repo", "edit"] and any(a.startswith("--default-branch") for a in args):
+        git.op("gh", "default_branch", "gh repo edit --default-branch changes which branch is the default")
     elif words[:1] == ["extension"] and words[1:2] in (["install"], ["exec"], ["upgrade"]):
         git.op("gh", "alias", "a gh extension is a program the command brings and runs")

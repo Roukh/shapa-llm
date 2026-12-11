@@ -91,6 +91,8 @@ class Secrets:
         locations = _table(tables, "secret_paths")
         here = Path(os.path.expanduser("~"))
         self.home = self._resolved(here)
+        # a command that changes how the shell matches globs (shopt, GLOBIGNORE, set -o): every glob then reaches dot files
+        self.hidden_globs = False
         self.files: set[Path] = set()
         self.dirs: set[Path] = set()
         for entry in locations["home"]:
@@ -278,7 +280,7 @@ class Secrets:
             real = target.resolve(strict=False)
             matches = []
             if glob.has_magic(str(target)):
-                matches = [Path(m) for m in globs.expand(target, limit=MAX_GLOB)]
+                matches = [Path(m) for m in globs.expand(target, hidden=self.hidden_globs, limit=MAX_GLOB)]
         except (OSError, ValueError, RuntimeError):
             return False
         if any(self.is_secret_path(m) or self.is_secret_name(Path(m).resolve().name) for m in matches):
@@ -299,7 +301,7 @@ class Secrets:
             target = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
             if self.proc_text(str(target)) or self.proc_chain(target):
                 return True
-            matches = [Path(m).resolve() for m in globs.expand(target, limit=MAX_GLOB)] \
+            matches = [Path(m).resolve() for m in globs.expand(target, hidden=self.hidden_globs, limit=MAX_GLOB)] \
                 if match_glob and glob.has_magic(str(target)) else []
             real = target.resolve(strict=False)
         except (OSError, ValueError, RuntimeError):
@@ -338,12 +340,20 @@ def dynamic(value: str) -> bool:
     return "$" in value or "`" in value
 
 
+#: An extended glob (``@(e)nv``, ``!(a)``, ``+(x)``, ``?(x)``, ``*(x)``): bash reads it as a pattern when extglob is on,
+#: and the matches cannot be listed here, so what it names cannot be checked. ``$(`` is a substitution, not this.
+EXTGLOB_RE = re.compile(r"(?<![$\\])[?*+@!]\(")
+#: Text that changes how the shell matches globs: with it a ``*`` reaches dot files and a pattern can be an extglob.
+GLOB_OPTION_RE = re.compile(
+    r"\bshopt\b|\bGLOBIGNORE\b|\bset\s+[-+][a-z]*f[a-z]*\b|(?<![\w-])-O\s*\w*(?:glob|extglob|dotglob)\b|"
+    r"\b(?:dotglob|extglob|globstar|noglob|nullglob|failglob|nocaseglob)\b", re.I)
+
 def target_fact(S: Secrets, raw, cwd, via: str, *, forbid_dynamic: bool = False, directories: bool = False):
     """The fact for one file the call names, or None when it is not a secret. With ``forbid_dynamic`` an
     argument built by shell expansion is refused too: what it names cannot be checked."""
     from shapa.guard.facts import Fact
     raw = str(raw)
-    if forbid_dynamic and dynamic(raw):
+    if (forbid_dynamic and dynamic(raw)) or EXTGLOB_RE.search(raw):
         return Fact("secret.dynamic", {"via": via, "arg": raw[:120]})
     for text in expand_braces(raw):
         if S.looks_like_secret(text):

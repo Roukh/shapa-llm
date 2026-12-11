@@ -119,3 +119,55 @@ def analyze(event: Event, budget: Budget) -> list[Fact]:
             if found:
                 facts.append(found)
     return facts
+
+
+DIFF_NAME_RE = re.compile(r"^(?:\+\+\+|---)[ \t]+([^\t\n]+)|^diff --git a/(\S+) b/(\S+)|^(?:rename|copy) to (\S+)", re.M)
+MAX_DIFF_NAMES = 2000
+
+
+def diff_paths(text: str, strip: int = 1) -> list[str]:
+    """The files a unified diff (or a git diff) writes, with ``strip`` leading components taken off as ``patch -pN``
+    does, and also with none, since the strip count is not always known (the check reads both: a name with fewer
+    components stripped only matches more of the protected classes)."""
+    names: list[str] = []
+    for match in DIFF_NAME_RE.finditer(text):
+        for raw in match.groups():
+            if not raw:
+                continue
+            raw = raw.strip().strip('"').split("\t")[0]
+            if raw == "/dev/null":
+                continue
+            parts = [p for p in raw.split("/") if p]
+            for count in sorted({0, strip}):
+                name = "/".join(parts[count:]) if count < len(parts) else ""
+                if name and name not in names:
+                    names.append(name)
+            if len(names) > MAX_DIFF_NAMES:
+                return names
+    return names
+
+
+def archive_names(path: str, limit: int = 20000) -> list[str] | None:
+    """The member names of a tar or zip archive this check can read (stdlib readers, headers only), or None when it
+    cannot be read, is too large or too long a list: the caller then does not know what the extraction writes."""
+    import os
+    import tarfile
+    import zipfile
+    try:
+        if os.path.getsize(path) > 256 * 1024 * 1024:
+            return None
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as archive:
+                names = archive.namelist()
+        elif tarfile.is_tarfile(path):
+            with tarfile.open(path, "r:*") as archive:
+                names = []
+                for member in archive:
+                    names.append(member.name)
+                    if len(names) > limit:
+                        return None
+        else:
+            return None
+    except (OSError, tarfile.TarError, zipfile.BadZipFile, EOFError, ValueError):
+        return None
+    return names if len(names) <= limit else None

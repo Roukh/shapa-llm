@@ -51,7 +51,7 @@ embeddings = ["model2vec>=0.3.0"]
 mcp = ["mcp>=1.0.0"]
 
 [project.scripts]
-shapa = "shapa.cli:main"
+shapa = "shapa.entry:main"
 
 [project.urls]
 Homepage = "https://github.com/Roukh/shapa-llm"

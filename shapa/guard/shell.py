@@ -15,6 +15,7 @@ sizes of what it will expand (braces, globs, targets, nesting) are capped.
 
 from __future__ import annotations
 
+import fnmatch
 import glob
 import os
 import re
@@ -29,11 +30,11 @@ from shapa.guard.cli import (Cli, FUNCTION_DEF_RE, REDEFINING, REDEFINING_ENV, e
 from shapa.guard.event import PATCH_START, Event
 from shapa.guard import globs
 from shapa.guard.facts import Budget, Fact, inside
-from shapa.guard.git import Git, check_gh
-from shapa.guard.files import analyze as _analyze_files
+from shapa.guard.git import GITHUB_HTTP_TOOLS, Git, check_gh, check_github_http
+from shapa.guard.files import analyze as _analyze_files, archive_names, diff_paths
 from shapa.guard.packs import PackError
 from shapa.guard.scope import is_protected
-from shapa.guard.secrets import ARG_PIECE_RE, Secrets, expand_braces as expand_secret_braces, target_fact
+from shapa.guard.secrets import ARG_PIECE_RE, EXTGLOB_RE, GLOB_OPTION_RE, Secrets, expand_braces as expand_secret_braces, target_fact
 from shapa.guard.walkers import Walkers
 
 QUOTED_RE = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
@@ -563,6 +564,7 @@ class _Scan:
         self.aliases: dict = {}   # a path this command line makes (a link, a moved directory) -> what it stands for
         self.pending_find = None  # the find whose names the next command in a pipeline reads
         self.pending_feed = None  # (name, args, cwd) of the command whose output the next one reads
+        self.stdin_given = False  # the command being read has a redirect, here-document or process substitution on stdin
 
     # -- facts -------------------------------------------------------------------------------------------------
 
@@ -612,6 +614,8 @@ class _Scan:
             if len(matches) >= MAX_GLOB:
                 return self.dynamic(raw[:80], via, "a glob with too many matches")
             candidates += [str(Path(m).resolve()) for m in matches]
+        if self.aliases:
+            candidates += [str(v) for v in self.aliased(Path(path))[1:]]
         for candidate in candidates:
             self.budget.check()
             if removal:
@@ -698,6 +702,17 @@ class _Scan:
                             break
             elif words[0] in t.keywords:
                 words.pop(0)
+            elif name == "parallel":
+                via_xargs = True
+                words.pop(0)
+                while words and words[0].startswith("-") and words[0] != "--":
+                    option = words.pop(0)
+                    if option in ("-j", "-n", "-N", "-S", "-a", "--jobs", "--max-args", "--sshlogin", "--arg-file") and words:
+                        words.pop(0)
+                for marker in (":::", "::::"):
+                    if marker in words:
+                        del words[words.index(marker):]
+                replace.add("{}")
             elif name == "xargs":
                 via_xargs = True
                 words.pop(0)
@@ -804,11 +819,18 @@ class _Scan:
                         return "-" + char
         if name == "deno" and args[:1] == ["eval"]:
             return "eval"
+        if normalized in ("sqlite3", "duckdb"):  # the SQL is a positional word; what reads or writes files or runs a shell is looked for
+            for arg in args:
+                if arg in ("-cmd", "-init", "-c"):
+                    return arg
+                if SQL_FILE_ACCESS_RE.search(arg):
+                    return "SQL"
         return None
 
     def segment(self, segment: list, preceding, following, cwd, depth: int, cdpath: bool):
         words, bodies = [], []
         heredoc = herestring = procsub = stdin_redirected = False
+        stdin_file = None
         feeding, self.pending_find = self.pending_find, None
         fed_by, self.pending_feed = self.pending_feed, None
         index = 0
@@ -827,6 +849,8 @@ class _Scan:
                 heredoc = heredoc or value in ("<<", "<<-")
                 herestring = herestring or value == "<<<"
                 stdin_redirected = stdin_redirected or value in ("<", "<<", "<<-", "<<<", "<&", "<>")
+                if value == "<" and target is not None:
+                    stdin_file = target
                 if target is None:
                     procsub = procsub or (value == "<" and index >= len(segment) and following == "(")
                     continue
@@ -844,6 +868,7 @@ class _Scan:
                 if why:
                     self.facts.append(Fact("secret.access", {"via": Path(word).name, "arg": " ".join(words[position + 1:])[:120], "why": why}))
         self.segment_env = []
+        self.stdin_given = bool(stdin_redirected or procsub or heredoc or herestring)
         words, effective, replace = self.prefixes(words, cwd)
         t = self.t
         if any(key in REDEFINING_ENV for key in self.segment_env):
@@ -863,6 +888,9 @@ class _Scan:
         if _dynamic(base) or (glob.has_magic(base) and base not in ("[", "[[")):
             self.facts.append(Fact("shell.dynamic_command", {"raw": words[0][:80]}))
             return cwd
+        if name == "alias" and any("=" in a and ALIAS_SENSITIVE_RE.search(a) for a in args):
+            # a later word of this command line may stand for git push or another command this check refuses
+            self.facts.append(Fact("shell.dynamic_command", {"raw": f"alias {args[0][:60]}"}))
         if words[0] in REDEFINING or name in REDEFINING:
             self.lock_redefines = self.lock_redefines or f"`{words[0]}`"
         self.cli.check(words, effective, original_first, self.segment_env)
@@ -893,9 +921,12 @@ class _Scan:
         if args in HELP_ONLY:
             return cwd
         if shellish:
+            self.installers(name, args, effective, replace)  # python -m pip install --user
             flag = self.inline_flag(name, args)
             if flag:
                 self.facts.append(Fact("shell.inline_code", {"interpreter": name, "flag": flag}))
+            elif self.interactive(args, preceding):
+                self.facts.append(Fact("shell.interactive", {"interpreter": name}))
             if preceding == "|" and not any(not a.startswith("-") for a in args):
                 self.facts.append(Fact("shell.piped_script", {"interpreter": name}))
             if normalize_interpreter(name) == "perl" and has_short(args, "i", "IMmCDdFVxE"):
@@ -907,12 +938,19 @@ class _Scan:
             self.find(args, effective, depth, following)
             return cwd
         if name in t.containers:
+            self.installers(name, args, effective, replace)
             self.container(args, effective)
             return cwd
         if name == "git":
-            self.git.check(args, effective)
+            self.git.check(args, effective, fed=replace is not None)
         elif name == "gh":
+            if replace is not None:
+                self.git.op("gh", "unknown_ref", "xargs or parallel adds arguments from its input, so the call is not known")
             check_gh(self.git, args)
+        elif name in GITHUB_HTTP_TOOLS:
+            check_github_http(self.git, name, args)
+        elif name == "patch":
+            self.patch_command(args, effective, stdin_file, bodies)
         self.writers(name, args, effective, replace)
         return cwd
 
@@ -1200,6 +1238,13 @@ class _Scan:
                 return
         if preceding == "|" and not any(not a.startswith("-") for a in args):
             self.facts.append(Fact("shell.piped_script", {"interpreter": name}))
+        elif self.interactive(args, preceding):
+            self.facts.append(Fact("shell.interactive", {"interpreter": name}))
+
+    def interactive(self, args: list, preceding) -> bool:
+        """A shell or interpreter given no script, no inline program and no input reads its commands from the terminal:
+        in a harness that gives the agent one, everything typed after this call bypasses the guard."""
+        return preceding != "|" and not self.stdin_given and not any(not a.startswith("-") for a in args)
 
     # -- writers -----------------------------------------------------------------------------------------------
 
@@ -1211,9 +1256,54 @@ class _Scan:
         for target in targets:
             self.write(target, cwd, via, **kw)
 
+    INSTALL_TARGET_OPTIONS = {"--target", "-t", "--prefix", "--root", "--install-dir", "--global-folder", "--cache-dir",
+                              "--root-user-action"}
+
+    def installers(self, name: str, args: list, cwd, replace) -> bool:
+        """Package installers, remote copies and persistence the shell tables do not cover: the directories an install
+        writes into (``--target``, ``--prefix``, ``--user``, ``-g``), the local end of ``scp`` and ``docker cp``, a crontab,
+        a user service. True when ``name`` was one of them."""
+        base = Path(name).name
+        words = list(args)
+        if re.fullmatch(r"python[\d.]*", base) and words[:2] == ["-m", "pip"]:
+            base, words = "pip", words[2:]
+        if base in ("pip", "pip3", "pipx", "uv", "npm", "pnpm", "yarn", "bun", "cargo", "gem", "composer", "go"):
+            for index, word in enumerate(words):
+                option, equals, value = word.partition("=")
+                if option in self.INSTALL_TARGET_OPTIONS:
+                    value = value or (words[index + 1] if index + 1 < len(words) else "")
+                    if value:
+                        self.write(value, cwd, f"{base} {option}", create=True)
+                elif len(word) > 2 and word.startswith("-t") and not word.startswith("--"):
+                    self.write(word[2:], cwd, f"{base} -t", create=True)
+                elif word in ("--user", "--user-install"):
+                    self.write("~/.local/lib", cwd, f"{base} {word}", create=True)
+                elif word in ("-g", "--global") and base in ("npm", "pnpm", "yarn", "bun"):
+                    self.write("~/.local/lib/node_modules", cwd, f"{base} {word}", create=True)
+            return True
+        if base == "scp" or (base in ("docker", "podman", "nerdctl") and words[:1] == ["cp"]):
+            operands = [a for a in (words[1:] if base != "scp" else words) if not a.startswith("-")]
+            local = operands[-1] if len(operands) >= 2 else None
+            if local and not (base == "scp" and REMOTE_SPEC_RE.match(local)) and not (base != "scp" and ":" in local.split("/")[0]):
+                self.write(local, cwd, base, create=True)
+            return True
+        if base == "crontab":
+            if not any(a in ("-l", "-V", "--help") for a in words):
+                self.writer_program("crontab", "a crontab runs commands later, outside the sandbox and this check; the operator edits it.")
+            return True
+        if base == "systemctl" and "--user" in words:
+            verbs = {"enable", "disable", "start", "restart", "reload", "edit", "link", "mask", "unmask", "daemon-reload", "reenable",
+                     "set-environment", "import-environment", "preset", "revert", "add-wants", "add-requires", "reload-or-restart"}
+            if any(a in verbs for a in words):
+                self.writer_program("systemctl", "a user service runs outside the sandbox and this check; the operator manages it.")
+            return True
+        return False
+
     def writers(self, name: str, args: list, cwd, replace) -> None:
         raw = [getattr(a, "raw", a) for a in args]
         t = self.t
+        if self.installers(name, raw, cwd, replace):
+            return
         if name in ("sed", "gsed"):
             inplace, scripts, files = sed_parse(raw)
             if any(sed_script_writes(s) for s in scripts):
@@ -1239,6 +1329,9 @@ class _Scan:
             return
         if self.archive_writers(name, raw, cwd, replace):
             return
+        if name in ("shred", "unlink"):
+            self.targets_of([a for a in args if not a.startswith("-")], cwd, name, replace, True, create=False, removal=True)
+            return
         if name in OWNERSHIP:
             self.targets_of([a for a in args if not a.startswith("-")], cwd, name, replace, True, create=False)
             return
@@ -1257,7 +1350,7 @@ class _Scan:
             elif not (has_short(args, "ctl", values) or any(has_long(args, o, 3) for o in ("stdout", "to-stdout", "test", "list"))):
                 found = operands_of(args, values)
         elif name in ("tar", "bsdtar"):
-            mode, archive_file, _, info = parse_tar_args(args, bsd=name == "bsdtar")
+            mode, archive_file, members, info = parse_tar_args(args, bsd=name == "bsdtar")
             if mode == "extract":
                 if has_short(args, "P", TAR_VALUE_OPTIONS) or has_long(args, "absolute-names"):
                     self.writer_program(name, f"{name} -P writes the absolute file names stored in the archive, which this check "
@@ -1265,17 +1358,20 @@ class _Scan:
                 elif not info["stdout"]:
                     found = [info["directory"] or "."] + option_values(args, "", ("one-top-level",), TAR_VALUE_OPTIONS)
                     extract = True
+                    self.extraction(name, archive_file, members, info["directory"], cwd)
             elif mode in ("create", "append"):
                 found = [archive_file]
         elif name == "zip":
             found = parse_zip_args(args)[3][:1]
         elif name == "unzip":
-            letters, directory, index = "", None, 0
+            letters, directory, index, positional = "", None, 0, []
             while index < len(args):
                 arg = args[index]
                 index += 1
                 if arg == "--":
                     break
+                if not arg.startswith("-"):
+                    positional.append(arg)
                 if is_short(arg):
                     for position, char in enumerate(arg[1:], 1):
                         if char == "d":
@@ -1285,6 +1381,8 @@ class _Scan:
                         letters += char
             found = [] if any(c in letters for c in "lpctvzZ") else [directory or "."]
             extract = bool(found)
+            if extract:
+                self.extraction(name, positional[0] if positional else None, positional[1:], directory, cwd)
         elif name in SEVENZIP:
             words = operands_of(args)
             if words[:1] in (["a"], ["u"]) and len(words) > 1:
@@ -1292,6 +1390,7 @@ class _Scan:
             elif words[:1] in (["x"], ["e"]) and "-so" not in args:
                 found = [a[2:] for a in args if a.startswith("-o") and len(a) > 2] or ["."]
                 extract = True
+                self.extraction(name, None, words[2:], found[0] if found != ["."] else None, cwd)
         elif name == "cpio":
             values = "CDEFHIMOR"
             if has_short(args, "o", values) or has_long(args, "create"):
@@ -1301,6 +1400,7 @@ class _Scan:
             if has_short(args, "i", values) or has_long(args, "extract"):
                 found += option_values(args, "D", ("directory",), values) or ["."]
                 extract = True
+                self.extraction(name, None, [], (option_values(args, "D", ("directory",), values) or [None])[0], cwd)
         elif name == "xxd":  # its options are not getopt's (`-ps` is `-p`), so only the exact ones take a value
             operands, index = [], 0
             while index < len(args):
@@ -1318,6 +1418,10 @@ class _Scan:
         elif name == "rsync":
             positional = [a for a in args if not a.startswith("-")]
             found = [positional[-1]] if positional and not REMOTE_SPEC_RE.match(positional[-1]) else []
+            if found and any(a.startswith(("--delete", "--remove-source", "--del")) for a in args):
+                self.write(found[0], cwd, "rsync --delete", create=False, recursive=True, removal=True)
+            if found:
+                self.landing_in_directory(name, [p for p in positional[:-1] if not REMOTE_SPEC_RE.match(p)] + positional[-1:], None, cwd)
         else:
             return False
         self.targets_of(found, cwd, name, replace, inplace, create=True, extract=extract)
@@ -1372,6 +1476,8 @@ class _Scan:
                 self.alias(paths[0], paths[-1], cwd, symbolic=True)
         if name == "mv" and len(paths) >= 2 and not destination:
             self.alias(paths[0], paths[-1], cwd)
+        if name in ("cp", "mv", "ln", "install") and not install_dirs:
+            self.landing_in_directory(name, paths, destination, cwd)
         if name == "cp":
             paths = [destination] if destination else paths[-1:]
         elif name in ("ln", "install") and len(paths) > 1 and not install_dirs:
@@ -1384,7 +1490,110 @@ class _Scan:
             self.stdin_names(name, paths, destination, replace)
         for position, path in enumerate(paths):
             create = name not in ("rm", "rmdir") and (name != "mv" or position == len(paths) - 1)
-            self.write(path, cwd, name, create=create, recursive=recursive, removal=name == "rm")
+            self.write(path, cwd, name, create=create, recursive=recursive, removal=name in ("rm", "truncate"))
+
+    def written_here(self, path: str) -> bool:
+        """This command line writes ``path`` (a redirect, a download, a copy): a file that is missing now may exist when a
+        later word of the same line reads it."""
+        return any(f.kind == "shell.write" and f.attrs.get("path") == path for f in self.facts)
+
+    def landing_in_directory(self, name: str, paths: list, destination, cwd) -> None:
+        """``cp a .claude/``, ``mv a .claude``, ``install -t .claude a``: when the destination is a directory (named with
+        ``-t``, ending in a slash, or one that exists) each source lands in it under its own name, and that name is
+        what a protected-path rule must see."""
+        sources = paths if destination else paths[:-1]
+        target = destination or (paths[-1] if len(paths) > 1 else None)
+        if not target or not sources or _dynamic(target) or cwd is None:
+            return
+        expanded = os.path.expanduser(target)
+        absolute = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
+        if not (destination or target.endswith("/") or absolute.is_dir()):
+            return
+        for source in sources:
+            base = os.path.basename(source.rstrip("/"))
+            if base and not _dynamic(base) and base not in (".", ".."):
+                self.write(os.path.join(target, base), cwd, name, create=True)
+
+    def extraction(self, name: str, archive, members: list, directory, cwd) -> None:
+        """What an extraction writes: the member names when the command line lists them, else the archive's own list
+        when this check can read it. When it cannot, an extraction into a directory that holds the launch root could
+        create any file there (a hook configuration, a git hook), so it is refused."""
+        base = directory or "."
+        if members:
+            for member in members:
+                if not _dynamic(member):
+                    self.write(os.path.join(base, member), cwd, name, create=True)
+                else:
+                    self.dynamic(name, member, "an extraction member built by shell expansion")
+            return
+        names = None
+        if archive and not _dynamic(archive) and cwd is not None:
+            path = os.path.expanduser(archive)
+            path = path if os.path.isabs(path) else os.path.join(cwd, path)
+            names = archive_names(path)
+            if names is None and not os.path.lexists(path) and not self.written_here(path):
+                return  # an archive that is not there is not extracted: the tool fails and writes nothing
+        if names is not None:
+            for member in names:
+                self.write(os.path.join(base, member), cwd, name, create=True)
+            return
+        if cwd is None or _dynamic(base):
+            return self.dynamic(name, name, "the extraction directory is not known here")
+        expanded = os.path.expanduser(base)
+        target = (Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded).resolve()
+        if any(Path(root) == target or target in Path(root).parents for root in self.roots):
+            self.dynamic(name, name, "the archive's file list cannot be read here, and it is extracted into the workspace root")
+
+    def patch_command(self, args: list, cwd, stdin_file, bodies: list) -> None:
+        """``patch``: the files its diff names, from ``-i FILE``, the redirected file or a here-document; a diff this
+        check cannot read is refused."""
+        strip, files_named = 0, []
+        index, operands = 0, []
+        while index < len(args):
+            arg = args[index]
+            index += 1
+            if arg in ("-i", "--input") and index < len(args):
+                files_named.append(args[index])
+                index += 1
+            elif arg.startswith("--input="):
+                files_named.append(arg.partition("=")[2])
+            elif arg.startswith("-i") and len(arg) > 2 and not arg.startswith("--"):
+                files_named.append(arg[2:])
+            elif arg.startswith("-p") and arg[2:].isdigit():
+                strip = int(arg[2:])
+            elif arg in ("-p", "--strip") and index < len(args) and args[index].isdigit():
+                strip = int(args[index])
+                index += 1
+            elif arg.startswith("--strip=") and arg[8:].isdigit():
+                strip = int(arg[8:])
+            elif arg in ("-d", "-o", "-r", "--directory", "--output", "--reject-file") and index < len(args):
+                self.write(args[index], cwd, f"patch {arg}", create=True)
+                index += 1
+            elif not arg.startswith("-"):
+                operands.append(arg)
+        if stdin_file:
+            files_named.append(stdin_file)
+        texts = list(bodies)
+        for item in files_named:
+            if _dynamic(item) or cwd is None:
+                return self.dynamic("patch", item, "the diff is named by shell expansion")
+            path = os.path.expanduser(item)
+            full = path if os.path.isabs(path) else os.path.join(cwd, path)
+            try:
+                with open(full, encoding="utf-8", errors="replace") as handle:
+                    texts.append(handle.read(1024 * 1024))
+            except FileNotFoundError:
+                if self.written_here(full):
+                    return self.dynamic("patch", item, "the diff is written in this command line, so it cannot be read here")
+            except OSError:
+                return self.dynamic("patch", item, "the diff cannot be read here")
+        if not texts and not files_named:
+            return self.dynamic("patch", "patch", "no diff is named, so what it changes cannot be read")
+        for text in texts:
+            for name in diff_paths(text, strip):
+                self.write(name, cwd, "patch (a file the diff names)", create=True)
+        for operand in operands[:1]:
+            self.write(operand, cwd, "patch", create=True)
 
     def alias(self, source: str, destination: str, cwd, symbolic: bool = False) -> None:
         """``ln -s SOURCE DESTINATION`` or ``mv SOURCE DESTINATION``: later in the same command line DESTINATION stands for
@@ -1439,6 +1648,58 @@ class _Scan:
 
     # -- find --------------------------------------------------------------------------------------------------
 
+    def find_exec_removes(self, args: list) -> bool:
+        """An ``-exec``, ``-execdir``, ``-ok`` or ``-okdir`` that runs a command that removes files."""
+        for position, arg in enumerate(args):
+            if arg in ("-exec", "-execdir", "-ok", "-okdir") and position + 1 < len(args):
+                if Path(args[position + 1]).name in REMOVING_COMMANDS:
+                    return True
+        return False
+
+    def find_matches(self, tests: list, roots: list, cwd) -> list:
+        """The files a deleting ``find`` reaches, by walking the start points and applying the name, path, type and depth
+        tests this check reads (the rest of the expression only narrows it further). Directories that are rebuilt on demand
+        are skipped here as the deletion count skips them. At most ``MAX_FIND_MATCHES`` are returned."""
+        if cwd is None:
+            return []
+        filters = _find_filters(tests)
+        exempt = set((self.budget.tables.get("protect") or {}).get("exempt_dirs", []))
+        found, seen = [], 0
+        for root in roots:
+            if _dynamic(root):
+                continue
+            expanded = os.path.expanduser(root)
+            top = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
+            base_depth = len(top.parts)
+            for directory, dirs, names in os.walk(top, followlinks=False):
+                self.budget.check()
+                dirs[:] = [d for d in dirs if d not in exempt]
+                level = len(Path(directory).parts) - base_depth
+                if filters["maxdepth"] is not None and level >= filters["maxdepth"]:
+                    dirs[:] = []
+                entries = [(n, False) for n in names] + ([(d, True) for d in dirs] if "d" in filters["types"] else [])
+                for name, is_dir in entries:
+                    seen += 1
+                    if seen > MAX_FIND_ENTRIES:
+                        return found
+                    if filters["types"] and ("d" if is_dir else "f") not in filters["types"] and not (
+                            not is_dir and "l" in filters["types"]):
+                        continue
+                    if level + 1 < filters["mindepth"]:
+                        continue
+                    full = os.path.join(directory, name)
+                    if not filters["all"]:
+                        if any(not fnmatch.fnmatchcase(name, p) for p in filters["names"]):
+                            continue
+                        if any(not fnmatch.fnmatchcase(name.lower(), p) for p in filters["inames"]):
+                            continue
+                        if any(not fnmatch.fnmatchcase(full, p) for p in filters["paths"]):
+                            continue
+                    found.append(full)
+                    if len(found) >= MAX_FIND_MATCHES:
+                        return found
+        return found
+
     def find(self, args: list, cwd, depth: int, following=None) -> None:
         exposure, acting = self.walk.find(args, cwd)
         # -printf prints whatever its format says (an escape can spell any name), not the names the find walks
@@ -1468,6 +1729,9 @@ class _Scan:
             for root in roots:
                 self.write(root, cwd, "find", create=False, recursive="-delete" in args,
                            removal=everything)
+            if "-delete" in args or self.find_exec_removes(args):
+                for match in self.find_matches(args[i:], roots, cwd):
+                    self.facts.append(Fact("delete.target", {"path": match, "whole": False, "via": "find"}))
         position = 0
         while position < len(args):
             if args[position] in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -1481,8 +1745,57 @@ class _Scan:
             position += 1
 
 
+ALIAS_SENSITIVE_RE = re.compile(r"\b(git|gh|hub|push|merge|rm|curl|wget|sudo|shapa|docker|kubectl|ssh|scp|rsync|npm|pip)\b", re.I)
+REMOVING_COMMANDS = {"rm", "unlink", "shred", "rmdir", "truncate"}
+MAX_FIND_MATCHES = 1000
+MAX_FIND_ENTRIES = 60000
+
+
+def _find_filters(tests: list) -> dict:
+    """The name, path, type and depth tests of a find expression this check can apply. Anything else (an ``-o``, a
+    parenthesis, a time or size test) is left out, so the count is the larger one: a find that deletes is counted as
+    deleting at least what the filters it can read let through."""
+    filters = {"names": [], "inames": [], "paths": [], "types": set(), "maxdepth": None, "mindepth": 0, "all": False}
+    if any(a in ("-o", "-or", "(", "\\(", "!", "-not") for a in tests):
+        filters["all"] = True
+    k = 0
+    while k < len(tests):
+        test = tests[k]
+        value = tests[k + 1] if k + 1 < len(tests) else ""
+        if test == "-name":
+            filters["names"].append(value)
+        elif test == "-iname":
+            filters["inames"].append(value.lower())
+        elif test in ("-path", "-wholename", "-ipath"):
+            filters["paths"].append(value)
+        elif test == "-type":
+            filters["types"] |= set(value.split(","))
+        elif test == "-maxdepth" and value.isdigit():
+            filters["maxdepth"] = int(value)
+        elif test == "-mindepth" and value.isdigit():
+            filters["mindepth"] = int(value)
+        else:
+            k += 1
+            continue
+        k += 2
+    return filters
+
+
+#: SQL for sqlite3 and duckdb that reads or writes files, loads code or runs a shell.
+SQL_FILE_ACCESS_RE = re.compile(
+    r"readfile|writefile|load_extension|fts3_tokenizer|(?:^|[\s;])\.(?:shell|system|read|import|output|once|load|open|backup|restore|save|dump)\b|"
+    r"read_(?:csv|text|blob|parquet|json|ndjson|xlsx)|\b(?:copy|attach|install|load|export)\b", re.I)
+#: Quoted text and arithmetic expansions: parentheses in them are no glob.
+QUOTED_OR_ARITHMETIC_RE = re.compile(r"\$\(\(.*?\)\)|'[^']*'|\"(?:[^\"\\]|\\.)*\"", re.S)
+
+
 def analyze(event: Event, budget: Budget) -> list[Fact]:
     scan = _Scan(event, budget)
+    scan.sec.hidden_globs = bool(GLOB_OPTION_RE.search(event.command or ""))
+    bare = QUOTED_OR_ARITHMETIC_RE.sub(" ", event.command or "")
+    extglob = EXTGLOB_RE.search(bare)
+    if extglob:  # the tokenizer reads the parentheses as syntax, so an extended glob is looked for here, in the text
+        scan.facts.append(Fact("secret.dynamic", {"via": "shell", "arg": bare[max(0, extglob.start() - 20):extglob.end() + 20]}))
     try:
         scan.command(event.command or "", event.cwd, 0)
     except _Stop as stop:

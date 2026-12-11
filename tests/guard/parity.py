@@ -38,7 +38,9 @@ from pathlib import Path
 SUITES = (("guard", "guard_test"), ("cli", "cli_policy_test"), ("browser", "browser_guard_test"),
           ("redact", "mcp_redact_test"))
 TMP_RE = re.compile(r"(?:/tmp|/var/tmp|/private/var/folders/[^/]+/[^/]+/T)/(?:claude[^/]*/)?(?:tmp[a-z0-9_]{6,12}|pytest-[^/]+)")
-PRIVATE_TERMS = re.compile(r"railway|roukh|mnesis|ghobz|getreely|agent-browser|opencode_cli", re.I)
+#: Words that must not reach the public corpus. They come from ``terms.txt`` (one per line) in the ``--private`` folder, so
+#: they are written nowhere in this repository; with no file nothing is public.
+PRIVATE_TERMS = re.compile(r"(?!)")
 CODEX_TOOLS = {"shell_command", "exec_command", "apply_patch"}
 
 
@@ -68,6 +70,18 @@ EXPLANATIONS: list = [
     {"id": "a listing shows names, not contents", "area": "guard", "old": "deny", "new": "allow", "match": r'"tool_name": "Glob"',
      "why": "Glob and list tools show names only (secrets.toml listing_tools); the old engine also refused to list the "
             "harness credential files and the device token by place"},
+    {"id": "audit F38 B5: an extraction or a patch whose list cannot be read, into the workspace root", "area": "guard",
+     "old": "allow", "new": "deny", "rule": "shell.dynamic-write-target",
+     "match": r'"command": "(unzip x\.zip|tar -?xf x\.tar|patch f p\.diff|cpio -i < x\.cpio|bsdcpio -i < x\.cpio|7z x x\.7z)"',
+     "why": "an archive or a diff that is missing or unreadable may hold any member name (a harness hook file, a git hook), so "
+            "extracting it into the workspace root, or a patch whose diff is not named, is refused"},
+    {"id": "audit F38 S3: a launch directory that is the home directory is no write scope", "area": "guard",
+     "old": "allow", "new": "deny", "rule": "core.write-outside-roots", "match": r'"cwd": "@TMP@/home"',
+     "why": "the old test launches in the home directory itself; the new engine drops a launch root that is the home "
+            "directory, the filesystem root or a directory above it, so a write there needs a policy root"},
+    {"id": "audit F38 S6: sqlite3 and duckdb SQL is inline code", "area": "guard", "old": "allow", "new": "deny",
+     "rule": "shell.inline-interpreter-code", "match": r'"command": "sqlite3 ',
+     "why": "SQL that attaches, reads or writes files (readfile, ATTACH, .dump) opens files this check cannot list"},
     {"id": "test builds its own pattern set", "area": "url", "old": "deny", "new": "allow",
      "test": "test_settings_root_safe_subpath_allowlist_mechanism",
      "why": "the old test swaps in a pattern set of its own to try the safe-subpath mechanism; the shipped patterns do not name "
@@ -320,7 +334,14 @@ def differs(record: dict) -> bool:
 
 
 def is_public(record: dict) -> bool:
-    return not PRIVATE_TERMS.search(json.dumps(record))
+    return bool(PRIVATE_TERMS.pattern != "(?!)") and not PRIVATE_TERMS.search(json.dumps(record))
+
+
+def load_private_terms(folder) -> None:
+    global PRIVATE_TERMS
+    path = Path(folder) / "terms.txt" if folder else None
+    words = [w.strip() for w in path.read_text().splitlines() if w.strip()] if path and path.is_file() else []
+    PRIVATE_TERMS = re.compile("|".join(re.escape(w) for w in words), re.I) if words else re.compile(r"(?!)")
 
 
 def main(argv=None) -> int:
@@ -345,6 +366,7 @@ def main(argv=None) -> int:
     for name in ("CLAUDE_PROJECT_DIR", "SHAPA_PROJECT_DIR", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
         os.environ.pop(name, None)
     entries = list(EXPLANATIONS)
+    load_private_terms(args.private)
     if args.private:
         private = Path(args.private)
         if (private / "policy").is_dir():
