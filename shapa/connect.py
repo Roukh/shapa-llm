@@ -114,6 +114,7 @@ class Opts:
     no_mcp: bool = False
     no_host: bool = False
     no_install: bool = False
+    relocate_gitconfig: bool = False
     legacy: list[str] = field(default_factory=list)
     mcp_servers: list[str] = field(default_factory=list)
     allow_repo_config: bool = False
@@ -205,6 +206,9 @@ class Ctx:
         self.restored: set[Path] = set()   # files an uninstall put back whole: no unwire may touch them again
         self.state: dict | None = None     # what an earlier run recorded
         self.mcp_owned: dict[str, set[str]] = {}   # MCP servers this run wrote or adopted, per harness
+        self.targets: list[str] = []       # the harnesses this run is for
+        self.links: dict[str, str] = {}    # symlinks this run made: path -> target
+        self.githooks: list[str] = []      # git hook files this run wrote
 
     def checkpoint(self):
         return (dict(self.fs.staged), {k: dict(v) for k, v in self.fs.flags.items()}, len(self.actions),
@@ -286,6 +290,15 @@ def normalize(name: str) -> str:
     if n not in HARNESSES:
         raise ConnectError(f"unknown harness {name!r}", f"one of: {', '.join(HARNESSES)}")
     return n
+
+
+def repo_with_wiki(ctx: Ctx) -> Path | None:
+    """The git work tree of the directory connect runs in, when it has a wiki of its own (``.shapa`` or ``shapa``)."""
+    here = Path(ctx.opts.cwd or Path.cwd()).resolve()
+    for d in (here, *here.parents):
+        if (d / ".git").exists():
+            return d if any((d / w / "AGENTS.md").is_file() for w in config.WIKI_DIRNAMES) else None
+    return None
 
 
 def targets(ctx: Ctx) -> list[str]:
@@ -567,6 +580,7 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
         missing = [n for n in names if n not in WIRERS]
         if missing:
             raise ConnectError(f"no wiring for {', '.join(missing)} in this shapa", "update shapa")
+    ctx.targets = names
     ctx.invocation = resolve_invocation(ctx)
     reports: list[Report] = []
     if not names and not (EXTRAS and not opts.no_host):
@@ -643,8 +657,12 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
                 _owner(reports, None).notes.append(f"{action.text}: failed ({type(exc).__name__}: {str(exc)[:120]})")
         state["harnesses"] = sorted(set(state.get("harnesses", [])) | {r.harness for r in reports if r.harness in WIRERS and r.action != "refused"})
         if state_existed or changed or any(res.action in ("installed", "updated") for res in prompt_results):
-            for hid, names in ctx.mcp_owned.items():
-                state.setdefault("mcp", {})[hid] = sorted(names)
+            for hid, owned_names in ctx.mcp_owned.items():
+                state.setdefault("mcp", {})[hid] = sorted(owned_names)
+            if ctx.links:
+                state.setdefault("links", {}).update(ctx.links)
+            if ctx.githooks:
+                state["githooks"] = sorted({*state.get("githooks", []), *ctx.githooks})
             record_post(state)
             save_state(state, pending)
     for note in ctx.notes:
@@ -682,6 +700,7 @@ def _uninstall(ctx: Ctx) -> tuple[list[Report], int]:
     state = load_state()
     ctx.state = state
     names = [n for n in (targets(ctx) if ctx.opts.harnesses else (state or {}).get("harnesses", [])) if n in WIRERS]
+    ctx.targets = names
     reports = [Report(n) for n in names]
     host = Report("host")
     restored: list[str] = []
@@ -800,6 +819,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mcp-server", action="append", default=[], metavar="NAME", help="also wire this built-in MCP server")
     p.add_argument("--no-host", action="store_true", help="skip the host extras (git ignore, skills link, git hooks)")
     p.add_argument("--no-install", action="store_true", help="never run uv to install shapa")
+    p.add_argument("--relocate-gitconfig", action="store_true", help="move ~/.gitconfig to ~/.config/git/config (undone by --uninstall)")
     p.add_argument("--legacy", action="append", default=[], metavar="TEXT", help="a hook command containing TEXT is removed")
     p.add_argument("--memory", help="the global wiki to connect (default: the current one)")
     p.add_argument("--allow-repo-config", action="store_true")
@@ -815,7 +835,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(2)
     opts = Opts(harnesses=args.harness, dry_run=args.dry_run, check=args.check, uninstall=args.uninstall,
                 prompt_mode=args.prompt_mode, shapa=args.shapa, no_auto_commit=args.no_auto_commit, no_mcp=args.no_mcp,
-                no_host=args.no_host, no_install=args.no_install, legacy=args.legacy, mcp_servers=args.mcp_server,
+                no_host=args.no_host, no_install=args.no_install, relocate_gitconfig=args.relocate_gitconfig, legacy=args.legacy, mcp_servers=args.mcp_server,
                 allow_repo_config=args.allow_repo_config, follow_symlinks=args.follow_symlinks, memory=args.memory)
     reports, status = run(opts)
     if args.json:

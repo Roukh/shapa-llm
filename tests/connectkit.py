@@ -33,7 +33,7 @@ class Box:
     def env(self, **extra) -> dict:
         env = {"HOME": str(self.home), "SHAPA_HOME": str(self.shapa), "CLAUDE_CONFIG_DIR": str(self.claude),
                "CODEX_HOME": str(self.codex), "XDG_CONFIG_HOME": str(self.xdg),
-               "SHAPA_REGISTRY": str(self.root / "registry.json"), "SHAPA_MEMORY": str(self.shapa / "memory"), "PATH": f"{self.bin}:{SYSTEM_PATH}",
+               "SHAPA_REGISTRY": str(self.root / "registry.json"), "SHAPA_MEMORY": str(self.shapa / "memory"), "SHAPA_SKILLS_DIR": str(self.shapa / "skills"), "PATH": f"{self.bin}:{SYSTEM_PATH}",
                "PYTHONPATH": str(REPO), "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig"), "GIT_CONFIG_NOSYSTEM": "1",
                "LC_ALL": "C.UTF-8"}
         env.update(extra)
