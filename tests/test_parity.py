@@ -206,6 +206,8 @@ def test_the_same_subject_test_an_agents_supersede_passes_is_the_same_on_both_si
     assert _list("STOP_WORDS") == sorted(learn.STOP, key=_list("STOP_WORDS").index) and set(_list("STOP_WORDS")) == set(learn.STOP)
     assert set(_list("NEGATION_WORDS")) == set(learn.NEGATION)
     assert _number_float("SAME_SUBJECT") == learn.CHURN_NEAR
+    block = re.search(r"export const ANTONYMS[^=]*=\s*\[(.*?)\n\];", (SRC / "subject.ts").read_text(encoding="utf-8"), re.S)
+    assert block and re.findall(r'\["(\w+)", "(\w+)"\]', block.group(1)) == [tuple(p) for p in learn.ANTONYMS]
     cases = json.loads((SRC.parent / "test" / "subject-cases.json").read_text(encoding="utf-8"))
     assert len(cases) >= 20
     for c in cases:

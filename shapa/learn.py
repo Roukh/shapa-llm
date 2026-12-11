@@ -130,8 +130,15 @@ def dice(a: frozenset, b: frozenset) -> float:
     return 2 * len(a & b) / (len(a) + len(b)) if a and b else 0.0
 
 
+def _polarity_text(text: str) -> str:
+    """The text as the polarity tests read it: NFKC, lower case, curly quotes straight, ``n't`` spelled ``not``
+    (the word pattern would split ``don't`` into ``don`` and ``t``, and the negation would be lost)."""
+    s = unicodedata.normalize("NFKC", str(text or "")).lower().replace("’", "'")
+    return re.sub(r"n't\b", " not", s)
+
+
 def _negated(text: str) -> bool:
-    s = re.sub(r"\b(?:rather than|instead of|as opposed to)\b", " not ", str(text).lower().replace("’", "'"))
+    s = re.sub(r"\b(?:rather than|instead of|as opposed to)\b", " not ", _polarity_text(text))
     words = _WORD.findall(s)
     return sum(1 for w in words if w in NEGATION) % 2 == 1
 
@@ -141,7 +148,7 @@ def opposite(a: str, b: str) -> bool:
     not the other, or an antonym pair split between them."""
     if _negated(a) != _negated(b):
         return True
-    wa, wb = set(_WORD.findall(str(a).lower())), set(_WORD.findall(str(b).lower()))
+    wa, wb = set(_WORD.findall(_polarity_text(a))), set(_WORD.findall(_polarity_text(b)))
     return any((x in wa and y in wb and x not in wb and y not in wa)
                or (y in wa and x in wb and y not in wb and x not in wa) for x, y in ANTONYMS)
 
@@ -1345,13 +1352,15 @@ SIMILAR_MESSAGE = ("a rule this near already exists, and the newer of two that c
 
 def _same_subject(text: str, old: db.Row, emb) -> bool:
     """Whether *old* is about what *text* says: a share of its words (also its ``Also:`` wordings), or a
-    near vector. An unprivileged write may delete only what it is about."""
+    near vector. An unprivileged write may delete only what it is about, and never a rule it says the opposite
+    of (an inverted rule is a conflict for the operator's CLI to settle, not a subject the writer owns): the
+    polarity test keeps the negation words the word match drops. The Worker twin is ``subject.ts``."""
     qt = tokens(text)
     heads, _ = _split_body(old.body)
     wordings = [old.summary] + [re.sub(r"^Also:\s*", "", l) for l in heads if l.startswith("Also:")]
-    if any(dice(qt, tokens(w)) >= CHURN_NEAR for w in wordings):
+    if any(dice(qt, tokens(w)) >= CHURN_NEAR and not opposite(text, w) for w in wordings):
         return True
-    if emb is not None:
+    if emb is not None and not opposite(text, old.summary):
         try:
             a, b = emb([text])[0], emb([old.summary])[0]
             return sum(float(x) * float(y) for x, y in zip(a, b)) >= COS_MERGE

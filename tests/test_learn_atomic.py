@@ -10,7 +10,8 @@ from shapa import db, learn, mcp, save
 from tests.learnkit import at, lexical_only, rows  # noqa: F401
 
 OLD = "Use pnpm to install packages inside a worktree."
-NEW = "Install packages with npm inside a worktree, never with pnpm."
+NEW = "Always install packages with pnpm inside a worktree."
+INVERTED = "Install packages with npm inside a worktree, never with pnpm."
 
 
 def issue(wikis, text="the correction", n=0):
@@ -195,6 +196,13 @@ def test_supersedes_is_refused_across_wikis_for_a_baseline_a_churned_a_missing_a
     c.close()
     with pytest.raises(db.LedgerError, match="same subject"):
         apply(wikis, "Name database tables in the singular form.", n=6, supersedes=[old])
+    assert old in {r.id for r in rows(wikis.global_wiki, "R")}
+
+
+def test_learn_apply_never_supersedes_a_rule_it_says_the_opposite_of(wikis):
+    old = apply(wikis, OLD)["target"]
+    with pytest.raises(db.LedgerError, match="same subject"):
+        apply(wikis, INVERTED, n=1, supersedes=[old])
     assert old in {r.id for r in rows(wikis.global_wiki, "R")}
 
 

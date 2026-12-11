@@ -26,10 +26,10 @@ and not the wiki itself, a regular UTF-8 file of at most one document's size; it
 links and replaced atomically. What goes into the wiki passes the FULL personal-data gate (an unprivileged
 writer: the file may be edited by anyone), so a file holding personal data is refused and neither side changes.
 
-The file side (reading the file into the wiki) runs only from the repo's primary checkout on its default branch:
-a linked worktree or a feature branch holds an older or unreviewed copy of the file, which must not overwrite the
-document. Elsewhere only the document-to-file direction runs, and a change that needs the file side is reported
-as skipped. The automatic run (:func:`auto`, from ``shapa commit --hook`` at SessionStart and SessionEnd) is
+Both directions run only from the repo's primary checkout on its default branch: a linked worktree or a feature
+branch holds an older or unreviewed copy of the file, which must not overwrite the document, and a document
+change must not be written into a branch's tree. Elsewhere every change is reported as skipped. Only text files
+are mirrored (``TEXT_EXTENSIONS``), an executable file is refused and a written file never carries an exec bit. The automatic run (:func:`auto`, from ``shapa commit --hook`` at SessionStart and SessionEnd) is
 bounded, never raises and prints nothing when nothing changed.
 """
 
@@ -56,6 +56,7 @@ ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
 _PART_RE = re.compile(r"^[A-Za-z0-9_@+][A-Za-z0-9_@+.-]*$")
 MAX_MIRRORS = 20
 MAX_PATH = 240
+TEXT_EXTENSIONS = (".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".csv")
 AUTO_BUDGET_S = 4.0
 
 
@@ -130,6 +131,8 @@ def safe_path(wiki_root, rel: str) -> Path:
         if not _PART_RE.match(part):
             raise MirrorError(f"{rel!r}: {part!r} has characters a mirrored path may not carry "
                               "(letters, digits, _ @ + . - only)")
+    if not parts[-1].lower().endswith(TEXT_EXTENSIONS):
+        raise MirrorError(f"{rel!r}: only text files are mirrored ({', '.join(TEXT_EXTENSIONS)})")
     top = repo_dir(wiki_root)
     wiki_name = Path(os.path.realpath(wiki_root)).name
     if parts[0] in (".git", wiki_name) or ".git" in parts:
@@ -148,6 +151,8 @@ def safe_path(wiki_root, rel: str) -> Path:
         last = i == len(parts) - 1
         if last and not stat.S_ISREG(st.st_mode):
             raise MirrorError(f"{rel!r} is not a regular file")
+        if last and st.st_mode & 0o111:
+            raise MirrorError(f"{rel!r} is executable: an executable file is never mirrored")
         if not last and not stat.S_ISDIR(st.st_mode):
             raise MirrorError(f"{rel!r}: {'/'.join(parts[:i + 1])} is not a directory")
     target = top.joinpath(*parts)
@@ -187,15 +192,15 @@ def _write_file(path: Path, text: str, expect_rev: str | None) -> None:
     now = _read_file(path)
     if (rev(now[0]) if now else "") != (expect_rev or ""):
         raise MirrorError(f"{path.name} changed while it was being mirrored: run again")
+    if now and os.lstat(path).st_mode & 0o111:
+        raise MirrorError(f"{path.name} is executable: an executable file is never mirrored")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".docmirror-", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text.strip() + "\n")
-        if path.exists():
-            os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode))
-        else:
-            os.chmod(tmp, 0o644)
+        # never an exec bit (or setuid/setgid), whatever the old file had: the file is text for the repo to read
+        os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode) & 0o666 if path.exists() else 0o644)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -259,9 +264,19 @@ def save_mapping(wiki_root, alias: str, rel: str) -> None:
     path = Path(wiki_root) / CONFIG_NAME
     if path.is_symlink():
         raise MirrorError(f"{CONFIG_NAME} is a symlink: never followed")
-    tmp = path.with_name(CONFIG_NAME + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    # mkstemp: a fresh O_EXCL file, so a symlink planted at a fixed temp name is never written through
+    fd, tmp = tempfile.mkstemp(prefix=".mirrors-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # --- the base --------------------------------------------------------------------------------------
@@ -383,6 +398,9 @@ def sync_one(conn, wiki_root, alias: str, rel: str, *, dry_run: bool = False,
                                 source=SOURCE, now=now, privileged=False)
             return done("created-doc", db.get_doc(conn, new_id))
         if text is None:
+            reason = _gate(file_side, top)
+            if reason:
+                return _skip(res, reason, fr, dr)
             if dry_run:
                 return done("created-file")
             return done("created-file", file_text=doc.body, file_expect="")
@@ -395,6 +413,9 @@ def sync_one(conn, wiki_root, alias: str, rel: str, *, dry_run: bool = False,
         if not file_changed and not doc_changed:
             return done("unchanged", save=False)  # the text differs only by what the gate masked: stable
         if doc_changed and not file_changed:
+            reason = _gate(file_side, top)
+            if reason:
+                return _skip(res, reason, fr, dr)
             if dry_run:
                 return done("wrote-file")
             return done("wrote-file", file_text=doc.body, file_expect=fr)
@@ -426,7 +447,7 @@ def _gate(file_side: bool | None, top: Path) -> str:
     if file_side is True:
         return ""
     if file_side is False:
-        return "file edits are not mirrored from this checkout"
+        return "this checkout does not mirror (the primary checkout on its default branch does)"
     return _file_side_allowed(top)
 
 

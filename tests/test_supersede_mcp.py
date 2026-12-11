@@ -10,7 +10,8 @@ from shapa import db, mcp, registry
 from tests.learnkit import lexical_only  # noqa: F401
 
 OLD = "Use pnpm to install packages inside a worktree."
-NEW = "Install packages with npm inside a worktree, never with pnpm."
+NEW = "Always install packages with pnpm inside a worktree."
+INVERTED = "Install packages with npm inside a worktree, never with pnpm."
 
 
 @pytest.fixture
@@ -55,6 +56,28 @@ def test_an_agent_supersedes_a_near_rule_of_the_same_wiki_and_the_old_text_is_ke
     assert old not in rules and old in tombstoned(two.global_wiki)               # deleted, with a tombstone a store learns from
     assert rules[out["id"]].summary == NEW
     assert f"- supersedes {old} " in rules[out["id"]].body and OLD in rules[out["id"]].body   # restorable from the evidence
+
+
+@pytest.mark.parametrize("old, new", [
+    (OLD, INVERTED),                                                              # quoting the rule and negating it
+    ("Always commit the lockfile with the change.", "Never commit the lockfile with the change."),
+    ("Always commit the lockfile with the change.", "Don't commit the lockfile with the change."),
+    ("Always commit the lockfile with the change.", "Don’t commit the lockfile with the change."),
+    ("Enable the cache for the test suite.", "Disable the cache for the test suite."),
+])
+def test_an_agent_never_supersedes_a_rule_it_says_the_opposite_of(two, old, new):
+    rid = save_rule(two, old)["id"]
+    out = save_rule(two, new, supersedes=[rid])
+    assert "same subject" in out["error"], out
+    assert rid in live(two, two.global_wiki) and rid not in tombstoned(two.global_wiki)
+
+
+def test_the_operator_cli_still_supersedes_an_inverted_rule(two):
+    from shapa import save
+
+    rid = save_rule(two, OLD)["id"]
+    out = save.save_row(two.global_wiki, "global", "rule", INVERTED, "", [], supersedes=[rid], privileged=True)
+    assert "error" not in out and rid not in live(two, two.global_wiki) and rid in tombstoned(two.global_wiki)
 
 
 def test_a_rule_of_another_wiki_is_never_superseded(two):

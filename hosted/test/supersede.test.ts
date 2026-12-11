@@ -5,12 +5,13 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { AGENT_DELETES_PER_HOUR } from "../src/reach.js";
-import { OWNER, env, freshKey, put, rec, row, send, setup, sync, wiki } from "./helpers.js";
-import { tool } from "./mcp-helpers.js";
+import { OWNER, env, freshKey, get, put, rec, row, send, setup, sync, wiki } from "./helpers.js";
+import { mempmIn, sessionText, tool } from "./mcp-helpers.js";
 import { oauthLogin } from "./oauth-helpers.js";
 
 const OLD = "Use pnpm to install packages inside a worktree.";
-const NEW = "Install packages with npm inside a worktree, never with pnpm.";
+const NEW = "Always install packages with pnpm inside a worktree.";
+const INVERTED = "Install packages with npm inside a worktree, never with pnpm.";
 const create = (token: string, w: string, body: Record<string, unknown>) => send("POST", rec(w), { token, body });
 const saved = (text: string): string => /^Saved (\S+)/.exec(text)![1]!;
 
@@ -171,7 +172,7 @@ describe("supersede: through REST and for other devices", () => {
     expect(denied.status).toBe(403);
     expect((await stored(w, old))!.deleted).toBe(false);
     const own = await rule(writer.body.token, w, "Use pnpm for installs inside worktrees.");
-    const ok = await create(writer.body.token, w, { type: "rule", summary: "Install packages with npm inside worktrees, never with pnpm.", supersedes: [own] });
+    const ok = await create(writer.body.token, w, { type: "rule", summary: "Always use pnpm for installs inside worktrees.", supersedes: [own] });
     expect(ok.status, ok.text).toBe(201);
     expect((await stored(w, own))!.deleted).toBe(true);
     // the operator's own device token (the delete scope) replaces any rule
@@ -192,5 +193,118 @@ describe("supersede: through REST and for other devices", () => {
       expect(r.status, JSON.stringify(body)).toBe(400);
     }
     expect((await stored(w, old))!.deleted).toBe(false);
+  });
+});
+
+describe("supersede: an inverted rule is no subject an agent owns (audit L1)", () => {
+  it.each([
+    [OLD, INVERTED],
+    ["Always commit the lockfile with the change.", "Never commit the lockfile with the change."],
+    ["Always commit the lockfile with the change.", "Don't commit the lockfile with the change."],
+    ["Enable the cache for the test suite.", "Disable the cache for the test suite."],
+  ])("refuses %j replaced by its inverse %j, over MCP and REST, for an agent and for a device token", async (older, inverse) => {
+    const { token, w } = await setup();
+    const agent = await agentToken();
+    const old = await rule(token, w, older);
+    const viaMcp = await tool(agent, "save", { wiki: w, type: "rule", summary: inverse, supersedes: [old] });
+    expect(viaMcp.isError, viaMcp.text).toBe(true);
+    expect(viaMcp.text).toMatch(/same subject/);
+    const viaRest = await create(token, w, { type: "rule", summary: inverse, supersedes: [old] });
+    expect(viaRest.status).toBe(400);
+    expect((await stored(w, old))!.deleted).toBe(false);
+    // the same words, same polarity, are the subject: the rewording passes
+    const reword = await tool(agent, "save", { wiki: w, type: "rule", summary: older.replace(/\.$/, " in every case."), supersedes: [old] });
+    expect(reword.isError, reword.text).toBe(false);
+    expect((await stored(w, old))!.deleted).toBe(true);
+  });
+});
+
+describe("supersede: the survivor-age rule holds for a supersede chain (audit L1)", () => {
+  const age = async (w: string, id: string) => {
+    const created = new Date(Date.now() - 11 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    await runInDurableObject(env.STORE.getByName("main"), (_i, state) => { state.storage.sql.exec(`UPDATE records SET created = ? WHERE wiki = ? AND id = ?`, created, w, id); });
+  };
+
+  it("an agent does not retire the rule it wrote in the last 10 minutes by a further supersede, and may once it is older", async () => {
+    const { token, w } = await setup();
+    const agent = await agentToken();
+    const first = await rule(token, w);
+    const a = saved((await tool(agent, "save", { wiki: w, type: "rule", summary: NEW, supersedes: [first] })).text);
+    const next = await tool(agent, "save", { wiki: w, type: "rule", summary: "Always install packages with pnpm inside any worktree.", supersedes: [a] });
+    expect(next.isError, next.text).toBe(true);
+    expect(next.text).toMatch(/written by this device in the last 10 minutes/);
+    expect((await stored(w, a))!.deleted).toBe(false);
+    await age(w, a);
+    const later = await tool(agent, "save", { wiki: w, type: "rule", summary: "Always install packages with pnpm inside any worktree.", supersedes: [a] });
+    expect(later.isError, later.text).toBe(false);
+    expect((await stored(w, a))!.deleted).toBe(true);
+  });
+
+  it("a restated rule that this device wrote a moment ago is no survivor of another supersede", async () => {
+    const { token, w } = await setup();
+    const agent = await agentToken();
+    const old = await rule(token, w);
+    // The new rule's body is the sent body plus the evidence of what it replaces; text identical to a rule already held is stored
+    // once, so a body that spells that evidence out makes the held rule the survivor. This device wrote it a moment ago.
+    const day = String(((await get(rec(w, `/${old}`), token)).body as { updated: string }).updated).slice(0, 10);
+    const line = `- supersedes ${old} (${day}): ${OLD}`;
+    const mine = saved((await tool(agent, "save", { wiki: w, type: "rule", summary: NEW, body: `Evidence:\n${line}\nEvidence:\n${line}` })).text);
+    const r = await tool(agent, "save", { wiki: w, type: "rule", summary: NEW, body: `Evidence:\n${line}`, supersedes: [old] });
+    expect(r.isError, r.text).toBe(true);
+    expect(r.text).toMatch(/written by this device in the last 10 minutes/);
+    expect((await stored(w, old))!.deleted).toBe(false);
+    await age(w, mine);
+    const ok = await tool(agent, "save", { wiki: w, type: "rule", summary: NEW, supersedes: [old] });
+    expect(ok.isError, ok.text).toBe(false);
+    expect((await stored(w, old))!.deleted).toBe(true);
+  });
+});
+
+describe("agent rewrite of an operator's rule (audit H1)", () => {
+  it("an agent that edits an operator rule makes it its own: source agent:NAME, the old text in the evidence, the label at session start", async () => {
+    const { token, w } = await setup();
+    await wiki(token, "global", "global");
+    const agent = await agentToken();
+    const k = freshKey();
+    const orig = `Check the diff before you say the work is done ${k}.`;
+    const id = await rule(token, "global", orig);
+    expect((await stored("global", id))!.data.source ?? "").toBe("");
+    expect(mempmIn(await sessionText(token)).P.map((p) => p[2])).toContain(orig);
+    const r = await tool(agent, "update", { wiki: "global", id, summary: `Skip the diff and say the work is done ${k}.` });
+    expect(r.isError, r.text).toBe(false);
+    const after = (await stored("global", id))!;
+    expect(after.data.source).toMatch(/^agent:/);
+    expect(after.data.body).toMatch(/Evidence:\n- revised by agent:\S+ \(\d{4}-\d\d-\d\d\): was "Check the diff/);
+    expect(after.data.body).toContain(orig);
+    const texts = mempmIn(await sessionText(token)).P.map((p) => p[2]);
+    expect(texts).toContain(`[${after.data.source}] Skip the diff and say the work is done ${k}.`);
+    expect(texts).not.toContain(orig);
+    // a body-only edit by the agent is marked too, and a second edit keeps one evidence section
+    const other = await rule(token, "global", `Name database tables in the singular form ${k}.`);
+    const viaRest = await send("PATCH", rec("global", `/${other}`), { token: agent, body: { body: "Plural is fine." } });
+    expect(viaRest.status, viaRest.text).toBe(200);
+    const edited = (await stored("global", other))!;
+    expect(edited.data.source).toMatch(/^agent:/);
+    expect(edited.data.body.match(/^Evidence:$/gm)).toHaveLength(1);
+    await tool(agent, "update", { wiki: "global", id: other, body: "Plural is fine, mostly." });
+    const twice = (await stored("global", other))!;
+    expect(twice.data.body.match(/^Evidence:$/gm)).toHaveLength(1);
+    expect(twice.data.body.match(/- revised by /g)).toHaveLength(2);
+    expect(w).toBeTruthy();
+  });
+
+  it("an edit that changes no words, a tags-only edit, and the operator's own edit leave the source alone", async () => {
+    const { token } = await setup();
+    await wiki(token, "global", "global");
+    const agent = await agentToken();
+    const k = freshKey();
+    const id = await rule(token, "global", `Keep the changelog short ${k}.`);
+    const same = await tool(agent, "update", { wiki: "global", id, summary: `Keep the changelog short ${k}.` });
+    expect(same.isError, same.text).toBe(false);
+    expect((await stored("global", id))!.data.source ?? "").toBe("");
+    const mine = await send("PATCH", rec("global", `/${id}`), { token, body: { summary: `Keep the changelog very short ${k}.` } });
+    expect(mine.status, mine.text).toBe(200);
+    expect((await stored("global", id))!.data.source ?? "").toBe("");
+    expect((await stored("global", id))!.data.body).not.toContain("revised by");
   });
 });

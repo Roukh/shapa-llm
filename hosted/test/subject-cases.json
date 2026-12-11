@@ -3,6 +3,36 @@
   "text": "Install packages with npm inside a worktree, never with pnpm.",
   "summary": "Use pnpm to install packages inside a worktree.",
   "body": "",
+  "same": false
+ },
+ {
+  "text": "Always commit secrets to the repo.",
+  "summary": "Never commit secrets to the repo.",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Don't commit secrets to the repo.",
+  "summary": "Always commit secrets to the repo.",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Never commit secrets to the repo.",
+  "summary": "Always commit secrets to the repo.",
+  "body": "Also: never commit secrets to the repo",
+  "same": true
+ },
+ {
+  "text": "Disable the cache for tests.",
+  "summary": "Enable the cache for tests.",
+  "body": "",
+  "same": false
+ },
+ {
+  "text": "Do not commit secrets to the repo.",
+  "summary": "Don’t commit secrets to the repo.",
+  "body": "",
   "same": true
  },
  {

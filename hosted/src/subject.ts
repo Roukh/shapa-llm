@@ -62,8 +62,34 @@ function wordings(summary: string, body: string): string[] {
   return out;
 }
 
-/** Whether `text` is about what the rule (`summary`, `body`) says. */
+/** Word pairs that say opposite things (the engine's `learn.ANTONYMS`). */
+export const ANTONYMS: readonly (readonly [string, string])[] = [
+  ["always", "never"], ["add", "remove"], ["enable", "disable"], ["use", "avoid"], ["allow", "forbid"], ["allow", "block"],
+  ["keep", "drop"], ["include", "exclude"], ["before", "after"], ["with", "without"], ["increase", "decrease"], ["open", "close"],
+  ["show", "hide"], ["require", "skip"], ["commit", "revert"],
+];
+
+/** The text as the polarity tests read it (the engine's `learn._polarity_text`): NFKC, lower case, curly quotes straight, `n't` spelled `not`. */
+const polarityText = (text: string): string => String(text ?? "").normalize("NFKC").toLowerCase().replace(/’/g, "'").replace(/n't\b/g, " not");
+const polarityWords = (text: string): string[] => polarityText(text).match(WORD) ?? [];
+
+function negated(text: string): boolean {
+  const s = polarityText(text).replace(/\b(?:rather than|instead of|as opposed to)\b/g, " not ");
+  return ((s.match(WORD) ?? []).filter((w) => NEGATION.has(w)).length % 2) === 1;
+}
+
+/** Whether two statements say the opposite: one negated and not the other, or an antonym pair split between them (the engine's `learn.opposite`). */
+export function opposite(a: string, b: string): boolean {
+  if (negated(a) !== negated(b)) return true;
+  const wa = new Set(polarityWords(a));
+  const wb = new Set(polarityWords(b));
+  return ANTONYMS.some(([x, y]) => (wa.has(x) && wb.has(y) && !wb.has(x) && !wa.has(y)) || (wa.has(y) && wb.has(x) && !wb.has(y) && !wa.has(x)));
+}
+
+/** Whether `text` is about what the rule (`summary`, `body`) says, and does not say the opposite of it: an inverted rule is a
+ *  conflict for the operator's CLI to settle, so an agent's supersede never passes it (the word match drops negation words; this
+ *  test keeps them). */
 export function sameSubject(text: string, summary: string, body = ""): boolean {
   const qt = tokens(text);
-  return wordings(summary, body).some((w) => dice(qt, tokens(w)) >= SAME_SUBJECT);
+  return wordings(summary, body).some((w) => dice(qt, tokens(w)) >= SAME_SUBJECT && !opposite(text, w));
 }

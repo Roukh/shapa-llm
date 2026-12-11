@@ -222,20 +222,78 @@ def test_a_file_edited_during_the_run_is_not_overwritten(env, monkeypatch):
     assert env.file.read_text() == C
 
 
-def test_without_the_file_side_a_file_edit_is_skipped_but_a_document_edit_still_lands(env):
+def test_outside_the_primary_checkout_neither_direction_runs(env):
     env.sync()
     env.file.write_text(C, encoding="utf-8")
     r = env.sync(file_side=False)
     assert r.action == "skipped" and env.doc().body == A.strip() and env.file.read_text() == C
     env.file.write_text(A, encoding="utf-8")
     env.edit_doc(B)
-    assert env.sync(file_side=False).action == "wrote-file"
+    r = env.sync(file_side=False)   # document to file is gated too: a branch's tree is not written from the wiki
+    assert r.action == "skipped" and env.file.read_text() == A and env.doc().body == B.strip()
+    assert env.sync(file_side=False, dry_run=True).action == "skipped"
     env.file.unlink()
+    assert env.sync(file_side=False).action == "skipped" and not env.file.exists()
     c = env.conn()
     db.delete(c, ["D1"])
     c.close()
     env.file.write_text(A, encoding="utf-8")
     assert env.sync(file_side=False).action == "skipped" and env.doc() is None
+
+
+def test_a_document_edit_is_not_written_to_a_feature_branch_by_the_real_gate(env):
+    git = lambda *a: subprocess.run(["git", "-C", str(env.w.repo), *a], capture_output=True, text=True, check=True)  # noqa: E731
+    git("init", "-q", "-b", "main")
+    git("add", REL)
+    git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "s")
+    env.sync(file_side=None)
+    env.edit_doc(B)
+    git("checkout", "-q", "-b", "feature")
+    r = env.sync(file_side=None)
+    assert r.action == "skipped" and "not the default branch" in r.detail and env.file.read_text() == A
+    git("checkout", "-q", "main")
+    assert env.sync(file_side=None).action == "wrote-file" and env.file.read_text().strip() == B.strip()
+
+
+def test_an_executable_target_is_refused_and_a_written_file_never_gets_an_exec_bit(env, monkeypatch):
+    os.chmod(env.file, 0o755)
+    with pytest.raises(MirrorError, match="executable"):
+        docmirror.safe_path(env.w.wiki, REL)
+    with pytest.raises(MirrorError, match="executable"):
+        env.sync()
+    assert env.doc() is None and os.stat(env.file).st_mode & 0o111
+    os.chmod(env.file, 0o664)
+    env.sync()
+    env.edit_doc(B)
+    os.chmod(env.file, 0o664 | 0o2000)
+    env.sync()
+    assert env.file.read_text().strip() == B.strip() and os.stat(env.file).st_mode & 0o7111 == 0
+    # an exec bit that appears between the decision and the write is still refused
+    env.edit_doc(C)
+    real, calls = docmirror._read_file, []
+
+    def racy(path):
+        calls.append(1)
+        got = real(path)
+        if len(calls) == 2:   # the second read is the write step's own
+            os.chmod(path, 0o755)
+        return got
+
+    monkeypatch.setattr(docmirror, "_read_file", racy)
+    with pytest.raises(MirrorError, match="executable"):
+        env.sync()
+    assert env.file.read_text().strip() == B.strip()
+
+
+@pytest.mark.parametrize("rel", ["a/run.sh", "a/tool.py", "a/hook", "a/x.md.exe", "a/Makefile", "a/x.MDX", "a/x.js"])
+def test_only_text_extensions_are_mirrored(env, rel):
+    with pytest.raises(MirrorError, match="only text files"):
+        docmirror.safe_path(env.w.wiki, rel)
+
+
+@pytest.mark.parametrize("rel", ["a/x.md", "a/x.txt", "a/x.json", "a/x.yaml", "a/x.yml", "a/x.toml", "a/x.csv", "a/X.MD"])
+def test_the_text_allowlist_accepts(env, rel):
+    docmirror.safe_path(env.w.wiki, rel)
 
 
 def test_the_primary_checkout_on_the_default_branch_is_the_only_file_side(tmp_path):
@@ -276,8 +334,9 @@ def test_a_symlink_anywhere_in_the_path_is_refused(env):
 
 
 def test_a_directory_is_not_a_file_to_mirror(env):
+    (env.w.repo / "plugin" / "dir.md").mkdir()
     with pytest.raises(MirrorError, match="regular"):
-        docmirror.safe_path(env.w.wiki, "plugin")
+        docmirror.safe_path(env.w.wiki, "plugin/dir.md")
 
 
 def test_alias_rules_and_reserved_documents(env):
@@ -308,6 +367,23 @@ def test_config_roundtrip_dedupe_and_bad_entries(env):
     assert pairs == [("ok", "a.md")] and len(warns) == 3
     (env.w.wiki / docmirror.CONFIG_NAME).write_text("not = [toml", encoding="utf-8")
     assert docmirror.load_config(env.w.wiki)[0] == []
+
+
+def test_save_mapping_never_writes_through_a_planted_symlink(env, tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep", encoding="utf-8")
+    planted = env.w.wiki / (docmirror.CONFIG_NAME + ".tmp")   # the name the old code wrote to
+    planted.symlink_to(victim)
+    docmirror.save_mapping(env.w.wiki, "hook-types", REL)
+    assert victim.read_text() == "keep" and planted.is_symlink()
+    assert docmirror.load_config(env.w.wiki)[0] == [("hook-types", REL)]
+    assert not [p for p in env.w.wiki.iterdir() if p.name.startswith(".mirrors-")]
+    assert os.stat(env.w.wiki / docmirror.CONFIG_NAME).st_mode & 0o111 == 0
+    (env.w.wiki / docmirror.CONFIG_NAME).unlink()
+    (env.w.wiki / docmirror.CONFIG_NAME).symlink_to(victim)
+    with pytest.raises(MirrorError, match="symlink"):
+        docmirror.save_mapping(env.w.wiki, "other", "plugin/other.md")
+    assert victim.read_text() == "keep"
 
 
 def test_run_all_keeps_going_when_one_mirror_fails(env):

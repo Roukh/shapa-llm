@@ -139,8 +139,12 @@ function planSupersede(repo: Repo, d: Device, wiki: string, text: string, refs: 
     if (!old || old.deleted || old.kind !== "R" || old.id !== m[2]) fail("not_found", `no rule ${m[2]} in ${wiki} to supersede`);
     if (hasBaseline(old.tags)) fail("forbidden", `${old.id} is baseline (stage 0): only the operator's local CLI supersedes it (\`shapa save --type rule --supersedes ${old.id}\`)`);
     if (old.tags.includes("churn")) fail("invalid", `${old.id} needs enforcement, not rewording: it is not superseded to shed that`);
-    if (isAgent(d)) agentMayDelete(d, wiki, old);
-    else if (!d.scopes.includes("delete") && old.device !== d.name) fail("forbidden", `${old.id} was not written by this device: you replace only your own rules (the operator replaces any)`);
+    if (isAgent(d)) {
+      agentMayDelete(d, wiki, old);
+      // The survivor-age rule of a delete, for a supersede chain: the rule this device wrote a moment ago (the survivor of an
+      // earlier step) is not replaced by the next step, or each write would retire the last and the chain would reach back.
+      agentRecentOwn(d, old);
+    } else if (!d.scopes.includes("delete") && old.device !== d.name) fail("forbidden", `${old.id} was not written by this device: you replace only your own rules (the operator replaces any)`);
     if (!sameSubject(text, String(old.data["summary"] ?? ""), String(old.data["body"] ?? ""))) {
       fail("invalid", `${old.id} is not about the same subject as this rule: a write supersedes only what it conflicts with`);
     }
@@ -246,6 +250,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
     // the caller could edit it directly.
     const same = repo.identicalRow(wiki, kind, String(built.data["summary"]), String(built.data["body"]));
     if (same) {
+      if (olds.length && isAgent(d)) agentSurvivorAge(d, same); // the rule that stays is a delete's survivor: not one this device just wrote
       const held = warn(saveIntoHolder(repo, d, wiki, same, tags));
       const gone = retire(repo, d, wiki, olds, same);
       return gone.length ? { ...held, superseded: gone } : held;
@@ -320,6 +325,29 @@ export interface Patched {
   warnings?: string[];
   /** Set when the edit left the record as it was (no new revision): the front ends say so instead of "updated". */
   unchanged?: true;
+}
+
+/** A rule body split at its `Evidence:` line: the words above it, and the evidence lines below. */
+function splitEvidence(body: string): { head: string; evidence: string[] } {
+  const lines = body.split(/\r?\n/);
+  const at = lines.findIndex((l) => l.trim() === "Evidence:");
+  if (at < 0) return { head: body.trimEnd(), evidence: [] };
+  return { head: lines.slice(0, at).join("\n").trimEnd(), evidence: lines.slice(at + 1).filter((l) => l.trim() !== "") };
+}
+
+/** The most evidence lines a rule keeps (the local engine keeps the newest 12 too). */
+const EVIDENCE_KEEP = 12;
+
+/** The body of a rule an agent device rewrote: the words it sent, the evidence the rule already held (an evidence section the agent
+ *  sent is dropped: the history is the server's to write), and one new line that keeps the text this edit replaced,
+ *  `- revised by agent:NAME (date): was "summary"`, with the old words above the evidence when they changed. */
+function revisedBody(sent: string, device: string, was: Stored): string {
+  const old = splitEvidence(String(was.data["body"] ?? ""));
+  const now = splitEvidence(sent);
+  const name = device.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 24) || "device";
+  const earlier = old.head !== now.head && old.head ? ` / ${JSON.stringify(oneLine(old.head, 160))}` : "";
+  const line = `- revised by ${AGENT_SOURCE_PREFIX}${name} (${nowIso().slice(0, 10)}): was ${JSON.stringify(oneLine(was.data["summary"], 160))}${earlier}`;
+  return [...(now.head ? [now.head] : []), "Evidence:", ...[...old.evidence, line].slice(-EVIDENCE_KEEP)].join("\n");
 }
 
 export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p: PatchIn): Patched {
@@ -402,6 +430,12 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
     data[row ? "summary" : "title"] = text;
   }
   if (p.body !== undefined) data["body"] = p.body;
+  if (k === "R" && isAgent(d) && (data["summary"] !== rec.data["summary"] || data["body"] !== rec.data["body"])) {
+    // An agent that rewrites a rule makes it the agent's: session start prints every rule, and the operator's label
+    // (an empty source) must not stay on words an agent wrote. What it replaced stays in the evidence.
+    data["source"] = AGENT_SOURCE_PREFIX + d.name;
+    data["body"] = revisedBody(String(data["body"] ?? ""), d.name, rec);
+  }
   if (p.alias !== undefined) { only("alias", k !== "N"); data["alias"] = p.alias; }
   if (p.git_ref !== undefined) { only("git_ref", isLedger(k)); data["git_ref"] = p.git_ref; }
   if (p.mime !== undefined) { only("mime", k === "D"); data["mime"] = p.mime; }
@@ -554,11 +588,26 @@ function agentDeleteBudget(repo: Repo, d: Device, adding: number): void {
  *  the last one created would leave nothing that was there before). */
 function agentDeleteLimits(repo: Repo, d: Device, sv: Stored): void {
   agentDeleteBudget(repo, d, 1);
-  // A note carries no creation time, so its last edit stands for it.
-  const born = Date.parse(sv.created || sv.updated);
-  if (sv.device === d.name && Number.isFinite(born) && Date.now() - born < SURVIVOR_MIN_AGE_MS) {
+  agentSurvivorAge(d, sv);
+}
+
+/** A record this device wrote in the last `SURVIVOR_MIN_AGE_MS` is no survivor of a delete or of a supersede step: each step would
+ *  name what the last created, and the chain would leave nothing that was there before. */
+function agentSurvivorAge(d: Device, sv: Stored): void {
+  if (agentRecentOwn(d, sv, false)) {
     fail("invalid", `survivor ${sv.id} was written by this device in the last ${SURVIVOR_MIN_AGE_MS / 60_000} minutes: name a record that was already there, or one another writer wrote`);
   }
+}
+
+/** Whether this device wrote `rec` in the last `SURVIVOR_MIN_AGE_MS` (a note carries no creation time, so its last edit stands for it);
+ *  with `refuse` (the default) it answers by failing the supersede that would retire it. */
+function agentRecentOwn(d: Device, rec: Stored, refuse = true): boolean {
+  const born = Date.parse(rec.created || rec.updated);
+  const recent = rec.device === d.name && Number.isFinite(born) && Date.now() - born < SURVIVOR_MIN_AGE_MS;
+  if (recent && refuse) {
+    fail("invalid", `${rec.id} was written by this device in the last ${SURVIVOR_MIN_AGE_MS / 60_000} minutes: a supersede does not retire it yet (a chain of supersedes would reach back through each rule it just wrote)`);
+  }
+  return recent;
 }
 
 /** What an agent device never deletes, on top of what it cannot read: the engine's records (the focus, a skill version, a repo
