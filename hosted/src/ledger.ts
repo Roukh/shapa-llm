@@ -17,7 +17,7 @@ import { sameSubject } from "./subject.js";
 import { isStage0 } from "./pii.js";
 import { backlinkProject, projectLinks } from "./projectapi.js";
 import { documentTags, gateNewDocument, gateProjectNote, mergedBody, projectHolder, refusal } from "./projects.js";
-import { AGENT_DELETES_PER_HOUR, SURVIVOR_MIN_AGE_MS, baselineKeepsEngineTags, baselineKeepsEngineText, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isAgent, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
+import { AGENT_DELETES_PER_HOUR, SURVIVOR_MIN_AGE_MS, mayEditBaseline, baselineKeepsEngineTags, baselineKeepsEngineText, baselineKeepsRank, baselineMayCreate, baselineMayWrite, baselineWrites, denyBaseline, guardNodeAlias, guardPrinted, guardSerial, isAgent, isBaseline, ranksChanged, storedNames, withAccessMarker } from "./reach.js";
 import {
   AGENT_SOURCE_PREFIX, CLOSE_REASONS, Invalid, LEDGER_KINDS, NODE_TAG, PARENT_KIND, PATCH_FIELDS, PROJECT_PREFIX, RESERVED_DOC_TAGS, FOCUS_TAG, SKILL_TAG, TYPE_NAMES, buildData, contentKey, isNoteId, nowIso, normTags, oneLine, projectOf,
   type CreateIn, type CreateType, type Data, type Kind, type Normalized, type PatchIn, type RecordWire,
@@ -121,12 +121,20 @@ export interface Created {
 export const MAX_SUPERSEDES = 5;
 const SUPERSEDE_REF = /^(?:([^/]{1,64})\/)?(R[1-9]\d{0,8})$/;
 
+/** A stage-0 (baseline) rule is replaced only by a FULL agent device (J275: `mayEditBaseline`), at most this many in one write, and the
+ *  new rule is itself stage 0: one small rule cannot take the operator's baseline apart. A device also makes at most
+ *  AGENT_BASELINE_PER_HOUR baseline changes an hour (the rules it writes or edits at stage 0 and the ones it retires): a merge of
+ *  three rules into one is four. What it replaced stays in the tombstone (`was`) and in the new rule's evidence. */
+export const MAX_BASELINE_SUPERSEDES = 3;
+export const AGENT_BASELINE_PER_HOUR = 12;
+
 /** The rules a write replaces, all checked before anything is written (the local engine's `learn.plan_supersede`): rules of
  *  THIS wiki only (`R<n>` or `<wiki>/R<n>`), at most MAX_SUPERSEDES, each live and about the same subject as the new text
- *  (a share of its words), none baseline (stage 0: the operator's own CLI replaces those), none churned (needs enforcement,
- *  not a successor that sheds the mark). An agent device also takes what `agentMayDelete` allows and counts against its hourly
- *  delete cap; any other device replaces only what it wrote, unless it holds the delete scope. */
-function planSupersede(repo: Repo, d: Device, wiki: string, text: string, refs: readonly string[]): Stored[] {
+ *  (a share of its words), none baseline (stage 0: the operator's own CLI replaces those, and a full agent device within the
+ *  limits above, the new rule carrying `stage:0` too), none churned (needs enforcement, not a successor that sheds the mark).
+ *  An agent device also takes what `agentMayDelete` allows and counts against its hourly delete cap; any other device replaces
+ *  only what it wrote, unless it holds the delete scope. `newTags` are the tags the new rule asks for. */
+function planSupersede(repo: Repo, d: Device, wiki: string, text: string, refs: readonly string[], newTags: readonly string[]): Stored[] {
   const names = [...new Set(refs.map((r) => String(r).trim()).filter(Boolean))];
   if (!names.length) return [];
   if (names.length > MAX_SUPERSEDES) fail("invalid", `a write supersedes at most ${MAX_SUPERSEDES} rules`);
@@ -137,10 +145,10 @@ function planSupersede(repo: Repo, d: Device, wiki: string, text: string, refs: 
     if (m[1] !== undefined && m[1] !== wiki) fail("invalid", `a rule supersedes only rules of its own wiki (${wiki}), not ${JSON.stringify(name.slice(0, 80))}`);
     const old = repo.find(wiki, m[2]!);
     if (!old || old.deleted || old.kind !== "R" || old.id !== m[2]) fail("not_found", `no rule ${m[2]} in ${wiki} to supersede`);
-    if (hasBaseline(old.tags)) fail("forbidden", `${old.id} is baseline (stage 0): only the operator's local CLI supersedes it (\`shapa save --type rule --supersedes ${old.id}\`)`);
+    if (hasBaseline(old.tags) && !mayEditBaseline(d)) fail("forbidden", `${old.id} is baseline (stage 0): only the operator's local CLI, or a full agent device, supersedes it (\`shapa save --type rule --supersedes ${old.id}\`)`);
     if (old.tags.includes("churn")) fail("invalid", `${old.id} needs enforcement, not rewording: it is not superseded to shed that`);
     if (isAgent(d)) {
-      agentMayDelete(d, wiki, old);
+      agentMayDelete(d, wiki, old, true);
       // The survivor-age rule of a delete, for a supersede chain: the rule this device wrote a moment ago (the survivor of an
       // earlier step) is not replaced by the next step, or each write would retire the last and the chain would reach back.
       agentRecentOwn(d, old);
@@ -150,8 +158,33 @@ function planSupersede(repo: Repo, d: Device, wiki: string, text: string, refs: 
     }
     if (!olds.some((o) => o.id === old.id)) olds.push(old); // `R1` and `wiki/R1` name one rule
   }
+  const base = olds.filter((o) => hasBaseline(o.tags));
+  if (base.length) {
+    if (!hasBaseline(newTags)) fail("invalid", `${base[0]!.id} is baseline (stage 0): a stage-0 rule is replaced only by a rule that is itself stage 0 (add the tag stage:0), or the baseline would only shrink`);
+    if (base.length > MAX_BASELINE_SUPERSEDES) fail("invalid", `a write supersedes at most ${MAX_BASELINE_SUPERSEDES} stage-0 (baseline) rules`);
+    agentBaselineBudget(repo, d, 1 + base.length);
+  }
   if (isAgent(d)) agentDeleteBudget(repo, d, olds.length);
   return olds;
+}
+
+/** An agent device's baseline changes in the last hour (the stage-0 rules it wrote or edited, and the ones it retired), with
+ *  `adding` more, stay under AGENT_BASELINE_PER_HOUR: the operator's baseline is never taken apart quickly, whatever the
+ *  survivor-age rule leaves open. */
+function agentBaselineBudget(repo: Repo, d: Device, adding: number): void {
+  const since = new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const n = Number(
+    repo.raw.sql
+      .exec(
+        `SELECT COUNT(*) AS n FROM records WHERE wiki = 'global' AND kind = 'R' AND device = ? AND updated >= ?
+           AND ((deleted = 0 AND tags LIKE '%"stage:0"%') OR (deleted = 1 AND json_extract(data, '$.was.tags') LIKE '%"stage:0"%'))`,
+        d.name, since,
+      )
+      .one()["n"],
+  );
+  if (n + adding > AGENT_BASELINE_PER_HOUR) {
+    throw new ApiError("rate_limited", `this device changed ${n} baseline (stage 0) rules in the last hour (the limit is ${AGENT_BASELINE_PER_HOUR}): wait, or ask the operator to change the rest`);
+  }
 }
 
 /** What a superseded rule leaves in the new one: `- supersedes R3 (2026-10-01): old text`, one line each (the local engine's `supersede_lines`). */
@@ -196,7 +229,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   const text = body.title ?? body.summary ?? "";
   if (body.supersedes?.length && kind !== "R") fail("invalid", "supersedes applies to a rule only");
   if (kind === "R") checkAtomicRule(text, body.body); // one rule per object (a sync put is never refused for it)
-  const olds = kind === "R" && body.supersedes?.length ? planSupersede(repo, d, wiki, text, body.supersedes) : [];
+  const olds = kind === "R" && body.supersedes?.length ? planSupersede(repo, d, wiki, text, body.supersedes, tags) : [];
   if (body.parent !== undefined && !isLedger(kind)) fail("invalid", "only a job or task takes a parent");
   if (body.parent !== undefined && kind === "F") fail("invalid", "a feature has no parent");
   const gated = gateStage({ stored: null, next: tags, privileged: false, kind, agent: isAgent(d) });
@@ -251,6 +284,8 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
     const same = repo.identicalRow(wiki, kind, String(built.data["summary"]), String(built.data["body"]));
     if (same) {
       if (olds.length && isAgent(d)) agentSurvivorAge(d, same); // the rule that stays is a delete's survivor: not one this device just wrote
+      // The rule that stays is the survivor of a stage-0 rule it replaces: it must be stage 0 itself (a plain holder would shrink the baseline).
+      if (olds.some((o) => hasBaseline(o.tags)) && !hasBaseline(same.tags)) fail("invalid", "a stage-0 rule is replaced only by a rule that is itself stage 0: the rule that already holds this text is not");
       const held = warn(saveIntoHolder(repo, d, wiki, same, tags));
       const gone = retire(repo, d, wiki, olds, same);
       return gone.length ? { ...held, superseded: gone } : held;
@@ -288,7 +323,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   // A rule an agent device puts at stage 0 is stored there, inside the baseline's character budget (every other path
   // that reaches stage 0 is budgeted too: a sync put, the operator's activation).
   if (kind === "R" && hasBaseline(tags)) {
-    const over = budgetProblem(repo, wiki, n);
+    const over = budgetProblem(repo, wiki, n, olds.map((o) => o.id));
     if (over) fail("invalid", over);
   }
   const saved = repo.save(wiki, n, d.name, existing);
@@ -367,7 +402,9 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
   if (isAgent(d) && k === "D" && rec.tags.includes(SKILL_TAG)) return agentEditSkill(repo, d, wiki, rec, p);
   baselineMayWrite(d, k, rec.tags);
   baselineKeepsEngineText(d, k, rec.tags, p);
-  if (hasBaseline(rec.tags) && k !== "N") fail("forbidden", BASELINE_EDIT_REFUSAL); // a note's stage:0 is access, not the baseline
+  // A note's stage:0 is access, not the baseline. A full agent device edits a stage-0 RULE (its limits are below and in `gateStage`).
+  const editsBaseline = hasBaseline(rec.tags) && k === "R" && mayEditBaseline(d);
+  if (hasBaseline(rec.tags) && k !== "N" && !editsBaseline) fail("forbidden", BASELINE_EDIT_REFUSAL);
   if (p.base_rev !== undefined && p.base_rev !== rec.rev) {
     fail("conflict", `${rec.id} is at rev ${rec.rev}, not ${p.base_rev}`, { current: toWire(rec) });
   }
@@ -394,7 +431,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
       if (reserved(nextTags) !== reserved(rec.tags)) fail("invalid", "the focus, skill and shapa-node tags are reserved");
       if (rec.tags.includes(FOCUS_TAG) && nextTags.join("\n") !== [...rec.tags].sort().join("\n")) fail("invalid", "the focus record's tags are fixed");
     }
-    const gated = gateStage({ stored: rec.tags, next: nextTags, privileged: false, kind: k });
+    const gated = gateStage({ stored: rec.tags, next: nextTags, privileged: false, kind: k, baselineEdit: editsBaseline });
     if ("error" in gated) fail("forbidden", gated.error);
     nextTags = gated.tags;
     notice = gated.notice;
@@ -458,7 +495,13 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
     tags: nextTags,
   };
   if (contentKey({ ...next, updated: rec.updated }) === contentKey(norm(rec)) && alias === rec.alias) return { record: toWire(rec), unchanged: true };
-  const done = (r: Patched): Patched => (warnings.length ? { ...r, warnings } : r);
+  if (editsBaseline) {
+    // The same limits as a stage-0 supersede: the baseline budget (this rule's old text leaves it) and the hourly count.
+    agentBaselineBudget(repo, d, 1);
+    const over = budgetProblem(repo, wiki, next);
+    if (over) fail("invalid", over);
+  }
+  const done =(r: Patched): Patched => (warnings.length ? { ...r, warnings } : r);
   if (k === "D") {
     // The lean gate also covers a retag: a document may not move into a project another one holds,
     // and the focus and skill tags are the engine's, not a way around the gate.
@@ -613,10 +656,12 @@ function agentRecentOwn(d: Device, rec: Stored, refuse = true): boolean {
 /** What an agent device never deletes, on top of what it cannot read: the engine's records (the focus, a skill version, a repo
  *  node), the operator's printed notes, and a stage-0 record that is not a note; a baseline one also leaves features and jobs
  *  (a full agent works the ledger like any full device). */
-function agentMayDelete(d: Device, wiki: string, rec: Stored): void {
+function agentMayDelete(d: Device, wiki: string, rec: Stored, supersedes = false): void {
   guardPrinted(d, wiki, storedNames(rec));
   if (isBaseline(d) && (rec.kind === "F" || rec.kind === "J")) fail("forbidden", `${rec.id} is a ${TYPE_NAMES[rec.kind]}: features and jobs are the operator's (close them instead)`);
-  if (hasBaseline(rec.tags) && rec.kind !== "N") fail("forbidden", `${rec.id} is baseline (stage 0): the operator deletes it`);
+  // A stage-0 rule leaves the baseline only as the old rule of a supersede by a full agent device (`planSupersede` holds the limits).
+  const replaced = supersedes && rec.kind === "R" && mayEditBaseline(d);
+  if (hasBaseline(rec.tags) && rec.kind !== "N" && !replaced) fail("forbidden", `${rec.id} is baseline (stage 0): the operator deletes it`);
   if (rec.kind === "D" && rec.tags.some((t) => t === FOCUS_TAG || t === SKILL_TAG || t === NODE_TAG)) {
     fail("forbidden", `${rec.id} is an engine record (focus, skill or repo node): it is changed with \`shapa\` on the operator's machine`);
   }

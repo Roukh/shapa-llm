@@ -1,5 +1,5 @@
 // Operator, 2026-12-11: authenticated agents supersede rules through the MCP and REST. Same wiki only, only a rule the new one
-// shares words with, at most 5, never a stage-0 rule; the old rule is tombstoned and its text stays in the new rule's evidence
+// shares words with, at most 5, a stage-0 rule only by a full agent (J275); the old rule is tombstoned and its text stays in the new rule's evidence
 // (and in the tombstone's `was`). The local engine's twin is tests/test_supersede_mcp.py.
 
 import { runInDurableObject } from "cloudflare:test";
@@ -77,7 +77,7 @@ describe("supersede: through the MCP save", () => {
     expect((await stored(w, unrelated))!.deleted).toBe(false);
   });
 
-  it("never replaces a stage-0 rule, a churned one, or a baseline rule an agent wrote itself", async () => {
+  it("never replaces a stage-0 rule by a plain rule, a churned one, or a baseline rule an agent wrote itself (test/baseline-agent.test.ts holds the stage-0 supersede)", async () => {
     const { token, w } = await setup();
     await wiki(token, "global", "global");
     const agent = await agentToken();
@@ -94,7 +94,7 @@ describe("supersede: through the MCP save", () => {
     expect(mine.isError, mine.text).toBe(false);
     const again = await tool(agent, "save", { wiki: "global", type: "rule", summary: "Check the whole diff before you call the work done.", supersedes: [saved(mine.text)] });
     expect(again.isError).toBe(true);
-    expect(again.text).toMatch(/baseline/);
+    expect(again.text).toMatch(/baseline|10 minutes/);
     expect(base).toMatch(/^R/);
     expect(w).toBeTruthy();
   });

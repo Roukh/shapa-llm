@@ -94,7 +94,7 @@ describe("session start (MCP session_start)", () => {
     expect(tight).toMatch(/MEMPM CUT: left out \d+ rules \(P\)/); // the rules take the room: the cut is loud, never silent
     const roomy = await sessionText(token, { budget: 30000, full: true });
     expect(roomy.length).toBeGreaterThan(tight.length);
-    for (const bad of [1999, 40001]) expect((await tool(token, "session_start", { budget: bad })).isError, String(bad)).toBe(true);
+    for (const bad of [1999, 100_001]) expect((await tool(token, "session_start", { budget: bad })).isError, String(bad)).toBe(true);
   });
 
   it("clips a very long operator note instead of overflowing", async () => {

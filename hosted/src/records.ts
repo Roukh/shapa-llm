@@ -22,7 +22,7 @@ export const LIMITS = {
   links: 200,
   searchK: 50,
   listLimit: 200,
-  instructionsBudget: { min: 2000, default: 14_000, max: 40_000 },
+  instructionsBudget: { min: 2000, default: 60_000, max: 100_000 },
 } as const;
 
 export const KINDS = ["F", "J", "T", "M", "R", "I", "D", "N"] as const;

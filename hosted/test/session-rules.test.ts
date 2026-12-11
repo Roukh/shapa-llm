@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MEMPM_MAX, RULE_COUNT_CAP, RULE_READ, SKILL_GATE } from "../src/instructions.js";
+import { LIMITS } from "../src/records.js";
 import { OWNER, put, rec, row, send, setup, sync, wiki } from "./helpers.js";
 import { mempmIn, sessionText } from "./mcp-helpers.js";
 
@@ -46,22 +47,86 @@ describe("session text: every live rule in scope", () => {
     expect(got).toEqual(["ORD stage zero", "ORD principle", "ORD repo rule", `ORD project rule of ${w}`, "ORD staged two", "ORD plain global rule"]);
   });
 
-  it("shows up to the maximum, and says exactly how many it left out while it can count them", async () => {
+  it("loads all of 300 repo rules by default: no cut, no note", async () => {
     const { token, w } = await setup();
     await batches(token, w, Array.from({ length: 300 }, (_, i) => ruleRow(`R${i + 1}`, `Repo rule number ${String(i).padStart(4, "0")}: name tests by behavior.`)));
-    const text = await sessionText(token, { wiki: w, budget: 40_000 });
+    const text = await sessionText(token, { wiki: w });
+    const got = mempmIn(text).P.map((e) => e[2]);
+    for (let i = 0; i < 300; i++) expect(got, `rule ${i}`).toContain(`Repo rule number ${String(i).padStart(4, "0")}: name tests by behavior.`);
+    expect(text.split("\n").some((l) => l.startsWith("MEMPM CUT:")), text.slice(-400)).toBe(false);
+    expect(text).toContain(SKILL_GATE);
+    expect(text).toContain("WRITE BACK: call `save`");
+  });
+
+  it("returns every one of 200 live rules, the newest global rule included, with the request naming a repo (T160)", async () => {
+    const { token, w } = await setup();
+    await wiki(token, "global", "global");
+    await batches(token, "global", [
+      ...Array.from({ length: 150 }, (_, i) => ruleRow(`R${7000 + i}`, `Old global rule ${String(i).padStart(3, "0")}: keep commits small and focused.`)),
+      ruleRow("R6999", "Baseline rule that leads", ["stage:0"]),
+    ]);
+    await batches(token, w, Array.from({ length: 50 }, (_, i) => ruleRow(`R${i + 1}`, `Repo rule ${String(i).padStart(3, "0")}: name tests by behavior.`)));
+    const fresh = await create(token, "global", { type: "rule", summary: "Newest global rule: load me, never cut me." });
+    expect(fresh.status).toBe(201);
+    for (const opts of [{ wiki: w }, {}]) {
+      const text = await sessionText(token, opts);
+      const p = mempmIn(text).P;
+      expect(p.length).toBeGreaterThanOrEqual(opts.wiki ? 202 : 152);
+      const got = p.map((e) => e[2]);
+      expect(got).toContain("Newest global rule: load me, never cut me.");
+      for (let i = 0; i < 150; i++) expect(got).toContain(`Old global rule ${String(i).padStart(3, "0")}: keep commits small and focused.`);
+      // the newest of the other global rules leads them, so a new rule is the last thing a size cut could reach
+      expect(got.indexOf("Newest global rule: load me, never cut me.")).toBeLessThan(got.indexOf("Old global rule 149: keep commits small and focused."));
+      expect(text.split("\n").some((l) => l.startsWith("MEMPM CUT:"))).toBe(false);
+    }
+  });
+
+  it("cuts only at the end and says so when a small budget cannot hold every rule", async () => {
+    const { token, w } = await setup();
+    await batches(token, w, Array.from({ length: 300 }, (_, i) => ruleRow(`R${i + 1}`, `Repo rule number ${String(i).padStart(4, "0")}: name tests by behavior.`)));
+    const text = await sessionText(token, { wiki: w, budget: 8_000 });
     const shown = mempmIn(text).P.length;
     expect(shown).toBeGreaterThan(0);
-    expect(shown).toBeLessThanOrEqual(MEMPM_MAX.P);
+    expect(shown).toBeLessThan(300);
     const note = text.split("\n").find((l) => l.startsWith("MEMPM CUT:"))!;
     expect(note, text.slice(-500)).toBeDefined();
     const m = /left out (\d+)(\+?) rules \(P\)/.exec(note)!;
-    expect(m[2]).toBe("");                                          // 300 rules and the global wiki's few: counted in full
-    expect(Number(m[1])).toBeGreaterThanOrEqual(300 - shown);        // the global wiki may hold more of its own
+    expect(m[2]).toBe("");
+    expect(Number(m[1])).toBeGreaterThanOrEqual(300 - shown);
     expect(note).toContain("search");
     expect(text).toContain(SKILL_GATE);
     expect(text).toContain("WRITE BACK: call `save`");
-    expect(RULE_READ).toBe(2 * MEMPM_MAX.P);
+    expect(text.length).toBeLessThanOrEqual(8_000);
+    expect(RULE_READ).toBe(MEMPM_MAX.P);
+  });
+
+  it("answers a 500-rule wiki inside the default budget, and measures its size", async () => {
+    const { token, w } = await setup();
+    await batches(token, w, Array.from({ length: 500 }, (_, i) => ruleRow(`R${i + 1}`, `Repo rule number ${String(i).padStart(4, "0")}: name tests by behavior and keep them small.`)));
+    const t0 = Date.now();
+    const text = await sessionText(token, { wiki: w });
+    const ms = Date.now() - t0;
+    console.log(`session_start at 500 rules: ${text.length} characters, ${ms} ms`);
+    expect(mempmIn(text).P.length).toBeGreaterThanOrEqual(500);
+    expect(text.length).toBeLessThanOrEqual(LIMITS.instructionsBudget.default);
+  });
+
+  it("break-it: thousands of fat, markup-heavy rules cannot make the session start unbounded or slow", async () => {
+    const { token, w } = await setup();
+    const fat = (i: number) => `<b>${i}</b> & <i>${"<>&".repeat(40)}`.slice(0, 160);
+    await batches(token, w, Array.from({ length: 2500 }, (_, i) => ruleRow(`R${i + 1}`, fat(i))));
+    const t0 = Date.now();
+    const text = await sessionText(token, { wiki: w, budget: LIMITS.instructionsBudget.max });
+    const ms = Date.now() - t0;
+    console.log(`session_start at 2,500 fat rules: ${text.length} characters, ${ms} ms`);
+    expect(text.length).toBeLessThanOrEqual(LIMITS.instructionsBudget.max);
+    expect(text).toContain(SKILL_GATE);
+    expect(text).toContain("WRITE BACK: call `save`");
+    expect(text.split("\n").find((l) => l.startsWith("MEMPM CUT:"))).toMatch(/rules \(P\)/);
+    const block = text.split("\n").filter((l) => l.startsWith('{"P":'));
+    expect(block).toHaveLength(1);
+    expect(block[0]).not.toMatch(/[<>&]/);
+    expect(ms).toBeLessThan(15_000);
   });
 
   it("counts a very big wiki up to a bound and then says `N+`: the session start does not grow with the wiki", async () => {

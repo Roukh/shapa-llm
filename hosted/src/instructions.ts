@@ -66,9 +66,12 @@ export function hierarchyLine(path: readonly string[], key: string, type: string
 /** The keys of the mempm object, in the order they are printed. The local engine prints the same (tests/test_parity.py). */
 export const MEMPM_KEYS = ["P", "X", "M"] as const;
 /** The most entries of each mempm list, and the share of the budget the block may take. These cap what the session text LOADS,
- *  not what a wiki keeps: the hook's text is held to 8,000 characters (Claude Code truncates at 10,000), which fits about 130
- *  one-line entries, and every entry left out is counted in the cut note (`cutNote`). P is as long as the principles in scope. */
-export const MEMPM_MAX = { P: 130, X: 20, M: 30 } as const;
+ *  not what a wiki keeps, and every entry left out is counted in the cut note (`cutNote`). The MCP answer has no 10,000-character
+ *  hook cap (the local engine's text is held to 8,000 characters, which fits about 130 one-line entries, so its P maximum is 130):
+ *  here P carries every live rule in scope, bounded by the text budget (`LIMITS.instructionsBudget`, 60,000 characters by
+ *  default) and by this read bound, a guard against a runaway wiki that no wiki meets today (operator, 2026-12-11, global T160).
+ *  X and M equal the engine's. */
+export const MEMPM_MAX = { P: 1000, X: 20, M: 30 } as const;
 const MEMPM_SHARE = 0.9;
 /** The learning loop's tag on a rule that is a principle, and its mark of a principle that needs enforcement, not rewording. */
 const PRINCIPLE = "principle";
@@ -201,15 +204,16 @@ function newestIssues(repo: Repo, wiki: string, limit: number): { id: string; wi
     .map((r) => ({ id: r["id"] as string, wiki, seq: r["seq"] as number, text: String(r["text"] ?? ""), tags: JSON.parse(r["tags"] as string) as string[], day: dayOf(String(r["updated"] ?? ""), String(r["created"] ?? "")) }));
 }
 
-/** How many rules one read of a wiki brings: twice the list's maximum, so what the stage-0 rules and the principles already took
- *  cannot leave the list short. The local engine reads the same bound (`bootstrap.RULE_READ`; tests/test_parity.py). */
-export const RULE_READ = 2 * MEMPM_MAX.P;
+/** How many rules one read of a wiki brings: the list's maximum (a rule the stage-0 or principle reads already put in is shown
+ *  once, so the list is not left short by more than the baseline). The local engine's bound is twice its smaller list
+ *  (`bootstrap.RULE_READ`; tests/test_parity.py). */
+export const RULE_READ = MEMPM_MAX.P;
 
 type RuleRow = { id: string; text: string; day: string; tags: string[]; source: string; rev: number };
 
 /** The most rules a count reads: past it the count is a floor, and the cut note says so (`N+`). One index entry is one row read,
  *  so an exact count of a big wiki would make the session start grow with it (hosted/test/scale.test.ts). */
-export const RULE_COUNT_CAP = 600;
+export const RULE_COUNT_CAP = MEMPM_MAX.P;
 
 /** The newest live rules of a wiki without their bodies, bounded by RULE_READ, and how many rules the wiki holds (a floor at
  *  RULE_COUNT_CAP + 1): two bounded reads, so the cost does not grow with the wiki. Full views only: a baseline view reads the
@@ -349,15 +353,23 @@ export function mempmBlock(m: Mempm, room: number): string {
   return fitMempm(m, room).block;
 }
 
+/** The JSON of a mempm with no entry: each entry adds its own length, and one comma after the first of its list. */
+const EMPTY_JSON = '{"P":[],"X":[],"M":[]}';
+
 function fitMempm(m: Mempm, room: number): { block: string; kept: Record<MempmKey, number> } {
-  const lists: Mempm = { P: [...m.P], X: [...m.X], M: [...m.M] };
-  const size = () => MEMPM_HEAD.length + 1 + mempmJson(lists).length;
+  // The entries are measured once and popped by arithmetic: re-encoding the whole list for every pop would be quadratic in P.
+  const lens = Object.fromEntries(MEMPM_KEYS.map((k) => [k, m[k].map((e) => mempmJson({ P: [], X: [], M: [], [k]: [e] }).length - EMPTY_JSON.length)])) as Record<MempmKey, number[]>;
+  const kept: Record<MempmKey, number> = { P: m.P.length, X: m.X.length, M: m.M.length };
+  const sums = Object.fromEntries(MEMPM_KEYS.map((k) => [k, lens[k].reduce((a, b) => a + b, 0)])) as Record<MempmKey, number>;
+  const size = () => MEMPM_HEAD.length + 1 + EMPTY_JSON.length + MEMPM_KEYS.reduce((n, k) => n + sums[k] + Math.max(0, kept[k] - 1), 0);
   while (size() > room) {
-    const key = (["M", "X", "P"] as const).find((k) => lists[k].length);
+    const key = (["M", "X", "P"] as const).find((k) => kept[k]);
     if (!key) return { block: "", kept: { P: 0, X: 0, M: 0 } };
-    lists[key].pop();
+    kept[key]--;
+    sums[key] -= lens[key][kept[key]]!;
   }
-  return { block: `${MEMPM_HEAD}\n${mempmJson(lists)}`, kept: { P: lists.P.length, X: lists.X.length, M: lists.M.length } };
+  const lists: Mempm = { P: m.P.slice(0, kept.P), X: m.X.slice(0, kept.X), M: m.M.slice(0, kept.M) };
+  return { block: `${MEMPM_HEAD}\n${mempmJson(lists)}`, kept };
 }
 
 /** The line a cut prints, so a cut is never silent: the counts left out, then the calls that load them. The local engine prints

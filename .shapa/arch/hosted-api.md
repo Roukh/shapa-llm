@@ -78,7 +78,7 @@ Server `instructions`: "Call `session_start` first and follow what it returns ov
 
 ## Session instructions
 
-Agents reach this text only through MCP `session_start` (the REST route `GET /v1/instructions`, the `rest` client kind and the REST write-back text are removed; the REST routes the local CLI syncs through stay). It is token-lean and composed per request within `budget` characters (default 14000, 2000-40000), in this order:
+Agents reach this text only through MCP `session_start` (the REST route `GET /v1/instructions`, the `rest` client kind and the REST write-back text are removed; the REST routes the local CLI syncs through stay). It is token-lean and composed per request within `budget` characters (default 60000, 2000-100000; the answer is as long as its content, and `P` carries every live rule in scope up to a read bound of 1,000 a wiki, J275), in this order:
 
 1. `PRECEDENCE`: fixed text: the operator's standing rules and focus win over the agent's own defaults; load them every session; record every decision, note, idea and task back.
 2. `NORTHSTAR` of each wiki in scope (global first) and `FIRES` (ranked, one line each: feature, open job and task counts); a hint with the top candidates where no fire is set.
