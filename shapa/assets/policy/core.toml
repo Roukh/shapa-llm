@@ -25,4 +25,4 @@ kind = ["write", "shell"]
 fact = "file.write"
 where = { protected = [true] }
 decision = "deny"
-reason = "{path} holds the operator's guard policy or the pointer to the global wiki; only the operator edits it."
+reason = "{path} holds the operator's guard policy, policy packs or the pointer to the global wiki; only the operator edits it."

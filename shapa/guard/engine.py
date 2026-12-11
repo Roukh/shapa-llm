@@ -18,7 +18,8 @@ MAX_COMMAND = 256 * 1024
 
 #: event kind -> analyzer(event, budget) -> list[Fact]. Looked up at call time, so a test (or a later pack
 #: of analyzers) replaces an entry rather than patching the engine.
-ANALYZERS = {"write": files.analyze, "shell": shell.analyze, "read": files.analyze_reads, "search": files.analyze_reads}
+ANALYZERS = {"write": files.analyze, "shell": shell.analyze, "read": files.analyze_reads, "search": files.analyze_reads,
+             "mcp": files.analyze_reads}
 
 
 def _matches(rule: packmod.Rule, event: Event, fact: Fact) -> bool:

@@ -18,6 +18,7 @@ import os
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from shapa.guard import scope
 
@@ -154,6 +155,30 @@ def _workdir(data: dict, cwd: str) -> str:
     return cwd
 
 
+PATHISH_KEYS = ("path", "file", "dir", "uri", "url", "source", "destination", "target", "folder", "root", "location")
+MAX_MCP_PATHS = 200
+
+
+def _mcp_paths(data, key: str = "", depth: int = 0, found=None) -> tuple:
+    """The file names an MCP tool call carries: every text value under a key that names a path, file, directory,
+    uri, source, destination or target, at any depth (a ``file:`` URI as its path). Other fields are content, not
+    something the tool opens, and are left alone."""
+    found = [] if found is None else found
+    if depth > 5 or len(found) >= MAX_MCP_PATHS:
+        return tuple(found)
+    if isinstance(data, dict):
+        for name, value in data.items():
+            _mcp_paths(value, str(name).lower(), depth + 1, found)
+    elif isinstance(data, list):
+        for item in data[:MAX_MCP_PATHS]:
+            _mcp_paths(item, key, depth + 1, found)
+    elif isinstance(data, str) and any(piece in key for piece in PATHISH_KEYS) and data and "\n" not in data:
+        if data.lower().startswith("file:"):
+            data = unquote(urlparse(data).path) or data
+        found.append(data[:4096])
+    return tuple(found)
+
+
 def _search_dir(data: dict, cwd: str) -> str:
     """The directory a search or glob call walks: its ``path`` or ``dir_path``, else where it runs."""
     for key in ("path", "dir_path", "directory"):
@@ -206,7 +231,8 @@ def _normalize(harness: str, payload) -> Event:
     if kind == "other" and isinstance(data, dict) and isinstance(data.get("command", data.get("cmd")), (str, list)):
         kind = "shell"  # a tool this table does not know that is handed a command line is read as a shell
     if kind in ("other", "mcp"):
-        return Event(harness, name, kind, cwd, default_roots(cwd), session=session)
+        found = _mcp_paths(data) if kind == "mcp" and isinstance(data, dict) else ()
+        return Event(harness, name, kind, cwd, default_roots(cwd), paths=found, session=session)
     if data is None:
         data = {}
     if not isinstance(data, dict):

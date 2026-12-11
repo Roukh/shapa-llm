@@ -1,0 +1,45 @@
+# Command-line tools whose verbs print, inject or ship a secret, and the commands that run outside the sandbox.
+# The public rules are here; the operator's own tools go in a private pack with the same tables (see
+# shapa/assets/policy/private-example/ and shapa/guard/cli.py for every key). Format: shapa/guard/packs.py.
+
+[pack]
+name = "cli"
+version = 1
+
+# GitHub CLI: a verb that prints a token or takes a secret value in argv. (Merging a pull request is in git.toml.)
+[tables.cli_gh]
+names = ["gh"]
+value_options = ["-R", "--repo", "-h", "--hostname", "-u", "--user"]
+deny = [
+  { words = ["auth", "token"], why = "prints a GitHub token" },
+  { words = ["auth", "git-credential"], why = "prints a GitHub token over the credential protocol" },
+  { words = ["auth", "status"], has_option = ["-t", "--show-token"], why = "prints a GitHub token" },
+  { words = ["secret", "set"], has_option = ["-b", "--body"], why = "puts a secret value in argv; pipe it from a file the operator wrote instead" },
+]
+
+# Vercel CLI: both forms write the project's secrets into a local file.
+[tables.cli_vercel]
+names = ["vercel"]
+value_options = ["--scope", "--token", "-t", "--cwd", "-A", "--local-config", "-Q", "--global-config"]
+deny = [
+  { words = ["env", "pull"], why = "writes the project's secrets into a local secret file" },
+  { words = ["pull"], why = "writes the project's secrets into .vercel/.env.*.local" },
+]
+
+# The installer of a shapa checkout and `uv tool` run outside the sandbox. `installer_scripts` are relative to the
+# checkout's top and `installer_paths` are what must equal origin's default branch for the installer to run;
+# `checkout_marker` is the file that marks a shapa checkout (any other project's install.sh is not this policy).
+# `uv tool install` may only (re)install such a checkout, with none of the options that name another source.
+[tables.guard_cli]
+installer_scripts = ["install.sh"]
+installer_paths = ["install.sh", "bootstrap.sh"]
+checkout_marker = "shapa/cli.py"
+uv_denied_options = ["--index", "--index-url", "-i", "--extra-index-url", "--default-index", "--find-links", "-f", "--with", "-w", "--with-editable", "--with-requirements", "--from", "--constraints", "-c", "--overrides", "--build-constraints", "-b"]
+uv_value_options = ["-p", "--python", "--python-preference", "--cache-dir", "--directory", "--project", "--config-file", "-C", "--config-setting", "--reinstall-package", "--upgrade-package", "-P", "--resolution", "--prerelease", "--index-strategy", "--keyring-provider", "--exclude-newer", "--color"]
+
+[[rule]]
+id = "cli.refused"
+kind = ["shell"]
+fact = "cli.refused"
+decision = "deny"
+reason = "{cli}: {why}."

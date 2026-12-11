@@ -25,7 +25,20 @@ from pathlib import Path
 
 from shapa.guard.packs import PackError
 
-PROC_ENVIRON_RE = re.compile(r"^/proc/(?:\d+|self|thread-self)/environ$")
+# What another process (or this one) holds that the agent must not read: its environment, its memory, what its open
+# descriptors point at and the root directory it sees, for any pid, `self` and `thread-self`, and for each task.
+PROC_PID = r"(?:\d+|self|thread-self)"
+PROC_MEMBER = r"(?:environ|mem|fd/.+|root/.+)"
+PROC_RE = re.compile(rf"^/proc/{PROC_PID}/(?:{PROC_MEMBER}|task/[^/]+/{PROC_MEMBER})$")
+PROC_DIR_RE = re.compile(rf"^/proc(?:/{PROC_PID}(?:/(?:fd|root)|/task(?:/[^/]+(?:/(?:fd|root))?)?)?)?$")
+PROC_LINKDIR_RE = re.compile(rf"^/proc/{PROC_PID}(?:/task/[^/]+)?/(?:root|fd)(?:/|$)")  # directories that are links
+PROC_SAMPLES = tuple(
+    f"/proc/{pid}/{tail}" if not task else f"/proc/{pid}/task/{tid}/{tail}"
+    for pid in ("1", "12", "123", "1234", "12345", "self", "thread-self")
+    for task, tid in ((False, ""), (True, "1"), (True, "1234"))
+    for tail in ("environ", "mem", "fd/0", "fd/3", "root/etc/passwd", "root/x"))
+PROC_UNSAFE_MEMBERS = {"environ", "mem", "fd", "root", "task"}
+MAX_LINK_HOPS = 40
 BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
 SHELL_VAR_RE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 ARG_PIECE_RE = re.compile(r"[\s'\"`,;()=@<>|&\\]+")
@@ -130,7 +143,7 @@ class Secrets:
         for candidate in candidates:
             probe = candidate.lower()
             stripped = probe.strip("'\"")
-            if PROC_ENVIRON_RE.match(stripped):
+            if self.proc_text(stripped):
                 return True
             for match in self.name_re.finditer(probe):
                 if match.group(1) not in self.exempt:
@@ -144,12 +157,83 @@ class Secrets:
 
     # -- locations ---------------------------------------------------------------------------------------------
 
+    @staticmethod
+    def proc_text(text: str) -> bool:
+        """The text names a process's environment, memory, descriptors or root: spelled out (``..``, ``//`` and
+        ``/./`` folded) or as a glob that could expand to one."""
+        text = os.path.expanduser(text)
+        if not text.startswith("/") or len(text) > MAX_TEXT:
+            return False
+        plain = os.path.normpath(text)
+        if plain.startswith("//"):
+            plain = plain[1:]
+        if PROC_RE.match(plain):
+            return True
+        if glob.has_magic(plain) and plain.startswith("/proc"):
+            parts = plain.split("/")
+            return any(len(sample.split("/")) == len(parts)
+                       and all(fnmatch.fnmatchcase(a, b) for a, b in zip(sample.split("/"), parts))
+                       for sample in PROC_SAMPLES)
+        return False
+
+    @staticmethod
+    def proc_dir(path) -> bool:
+        """/proc, a process directory, or one of its task, fd or root directories: all of them hold secrets below."""
+        return bool(PROC_DIR_RE.match(str(path)))
+
+    @staticmethod
+    def proc_dynamic(text: str) -> bool:
+        """A path under /proc built by expansion whose process member is unknown or is one of the unsafe ones
+        (``/proc/$$/environ``, ``/proc/self/$F``); a dynamic pid beside a harmless member (``status``) is not."""
+        text = os.path.expanduser(text)
+        if not text.startswith("/proc/") or not ("$" in text or "`" in text):
+            return False
+        parts = [p for p in text.split("/")[2:] if p]
+        member = parts[1] if len(parts) > 1 else ""
+        if "$" in member or "`" in member or "$" in "".join(parts[2:]):
+            return True
+        if member in ("fd", "root", "task"):
+            return len(parts) > 2      # the directory itself may be listed; a name below it may be anything
+        return member in PROC_UNSAFE_MEMBERS
+
+    @staticmethod
+    def proc_chain(path, links: bool = False) -> bool:
+        """Follow the path one link at a time (a link to a link, a link to a directory): true when any spelling on
+        the way is a process secret, since the final target of ``/proc/self/fd/3`` is whatever the descriptor
+        holds and no longer says where it came from."""
+        try:
+            parts = [p for p in os.path.normpath(str(path)).split("/") if p]
+            if not str(path).startswith("/"):
+                return False
+            resolved, hops = "/", 0
+            while parts:
+                part = parts.pop(0)
+                candidate = os.path.join(resolved, part)
+                tail = ("/" + "/".join(parts)) if parts else ""
+                if PROC_RE.match(candidate + tail) or (links and PROC_LINKDIR_RE.match(candidate + tail)):
+                    return True
+                if os.path.islink(candidate):
+                    hops += 1
+                    if hops > MAX_LINK_HOPS:
+                        return True  # a link loop that deep is no ordinary path
+                    target = os.readlink(candidate)
+                    full = target if os.path.isabs(target) else os.path.join(resolved, target)
+                    parts = [p for p in os.path.normpath(full).split("/") if p] + parts
+                    resolved = "/"
+                else:
+                    resolved = candidate
+        except (OSError, ValueError):
+            return False
+        return False
+
     def is_secret_path(self, path) -> bool:
         """A resolved path that is a secret file, inside a secret directory, or token-named."""
         try:
             real = Path(path).resolve(strict=False)
         except (OSError, RuntimeError, ValueError):
             return False
+        if PROC_RE.match(str(real)):
+            return True
         if real in self.files or self.is_token_name(real.name):
             return True
         return any(directory in real.parents for directory in self.dirs)
@@ -160,7 +244,8 @@ class Secrets:
             real = Path(path).resolve(strict=False)
         except (OSError, RuntimeError, ValueError):
             return False
-        return real in self.dirs or real in self.token_dirs or real in self.ancestors
+        return (real in self.dirs or real in self.token_dirs or real in self.ancestors
+                or bool(PROC_DIR_RE.match(str(real))))
 
     def resolves_to_secret(self, value, cwd) -> bool:
         """The value, resolved on disk (a symlink followed, a glob matched), is a secret by name or by location."""
@@ -174,6 +259,8 @@ class Secrets:
             return False
         try:
             target = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
+            if self.proc_text(str(target)) or self.proc_chain(target):
+                return True
             real = target.resolve(strict=False)
             matches = []
             if glob.has_magic(str(target)):
@@ -195,6 +282,8 @@ class Secrets:
             return False
         try:
             target = Path(expanded) if os.path.isabs(expanded) else Path(cwd) / expanded
+            if self.proc_text(str(target)) or self.proc_chain(target):
+                return True
             matches = [Path(m).resolve() for m in glob.glob(str(target))[:MAX_GLOB]] if glob.has_magic(str(target)) else []
             real = target.resolve(strict=False)
         except (OSError, ValueError, RuntimeError):

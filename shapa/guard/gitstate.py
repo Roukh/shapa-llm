@@ -105,8 +105,9 @@ def _varint(data: bytes, pos: int):
     return value, pos
 
 
-def dirty(checkout: Checkout, budget) -> str:
-    """``clean``, ``dirty`` or ``unknown`` for the tracked files of the checkout."""
+def dirty(checkout: Checkout, budget, prefixes=None, tracked: set | None = None) -> str:
+    """``clean``, ``dirty`` or ``unknown`` for the tracked files of the checkout (with ``prefixes``, only those
+    paths or directories). ``tracked``, when given, is filled with every tracked path."""
     if checkout.worktree is None:
         return "unknown"
     try:
@@ -154,8 +155,14 @@ def dirty(checkout: Checkout, budget) -> str:
         if signature in (b"link", b"sdir"):
             return "unknown"
         pos += 8 + length
+    if tracked is not None:
+        tracked.update(os.fsdecode(entry[0]) for entry in entries)
     for name, mode, flags, extended, size, mtime_s, mtime_n in entries:
         budget.check()
+        if prefixes is not None:
+            text = os.fsdecode(name)
+            if not any(text == p or text.startswith(p + "/") for p in prefixes):
+                continue
         if (flags >> 12) & 3:
             return "dirty"                      # a conflict is an unfinished change
         if mode == 0o040000:
@@ -170,6 +177,28 @@ def dirty(checkout: Checkout, budget) -> str:
                 or info.st_mtime_ns % 1_000_000_000 != mtime_n:
             return "dirty"
     return "clean"
+
+
+def untracked(checkout: Checkout, budget, prefixes) -> bool:
+    """A file under one of ``prefixes`` that the index does not list (ignore rules are not consulted: an ignored
+    file under an installer path counts too). An index this reader cannot read counts as untracked files."""
+    names: set = set()
+    if dirty(checkout, budget, prefixes=(), tracked=names) == "unknown":
+        return True
+    top = checkout.worktree
+    for prefix in prefixes:
+        base = top / prefix
+        if base.is_file():
+            if prefix not in names:
+                return True
+        elif base.is_dir():
+            for current, dirs, files in os.walk(base):
+                budget.check()
+                dirs[:] = [d for d in dirs if d != "__pycache__"]
+                for file in files:
+                    if os.path.relpath(os.path.join(current, file), top) not in names:
+                        return True
+    return False
 
 
 def _pad(entry_start: int, path_start: int, path_len: int) -> int:

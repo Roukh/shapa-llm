@@ -21,6 +21,7 @@ KNOWN: dict[str, tuple[str, ...]] = {
     "secret.dynamic": ("via", "arg"),
     "secret.walk": ("via", "path", "why"),
     "secret.names_unknown": ("via", "why"),
+    "cli.refused": ("cli", "why"),
     "git.op": ("verb", "kind", "detail"),
     "shell.write": ("path", "raw", "via", "create", "recursive", "root_delete", "protected"),
     "shell.dynamic_write": ("raw", "via", "why"),

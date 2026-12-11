@@ -95,17 +95,40 @@ def write_roots(launch_roots: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(roots)
 
 
+PACKS_ENV = "SHAPA_GUARD_PACKS"
+
+
+def private_pack_dir() -> Path | None:
+    """Where the operator's own policy packs live: ``policy/`` in the global wiki (``$SHAPA_GUARD_PACKS``
+    overrides it). A pack there can only add rules; nothing in it can allow what the shipped packs deny."""
+    configured = os.environ.get(PACKS_ENV)
+    if configured:
+        return Path(configured).expanduser()
+    wiki = global_wiki()
+    return Path(wiki) / "policy" if wiki else None
+
+
 def protected_paths() -> tuple[str, ...]:
-    """Files no write may touch even inside a root: the policy file and the pointer to the global wiki."""
+    """Files and directories no write may touch even inside a root: the policy file, the pointer to the global
+    wiki, and the private pack directory (a trailing separator marks a directory: everything below it)."""
     from shapa import config
     paths = [policy_path(), Path(config.CONFIG_FILE), home() / ".shapa" / "config.json"]
-    return tuple(dict.fromkeys(str(Path(p).expanduser().resolve()) for p in paths))
+    found = [str(Path(p).expanduser().resolve()) for p in paths]
+    packs = private_pack_dir()
+    if packs is not None:
+        found.append(str(packs.expanduser().resolve()) + os.sep)
+    return tuple(dict.fromkeys(found))
 
 
 def is_protected(path: str, protected: tuple[str, ...], *, ancestors: bool = False) -> bool:
     """``path`` is a protected file; with ``ancestors`` also a directory holding one (a recursive delete or a
     move of a directory takes the file with it)."""
     for target in protected:
-        if path == target or (ancestors and target.startswith(path.rstrip(os.sep) + os.sep)):
+        if target.endswith(os.sep):
+            if path.startswith(target) or path == target.rstrip(os.sep):
+                return True
+        elif path == target:
+            return True
+        if ancestors and target.startswith(path.rstrip(os.sep) + os.sep):
             return True
     return False

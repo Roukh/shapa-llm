@@ -11,9 +11,9 @@ version = 1
 [tables.shells]
 names = ["bash", "sh", "zsh", "dash", "ash", "ksh"]
 
-# Reserved words that open a command position: the command is the word after them.
+# Reserved words (and zsh's precommand modifiers) that open a command position: the command is the word after them.
 [tables.keywords]
-names = ["{", "}", "!", "if", "then", "elif", "else", "do", "while", "until", "done", "fi", "esac"]
+names = ["{", "}", "!", "if", "then", "elif", "else", "do", "while", "until", "done", "fi", "esac", "noglob", "nocorrect"]
 
 [tables.multicall]
 names = ["busybox", "toybox"]
@@ -216,7 +216,7 @@ kind = ["shell"]
 fact = "shell.write"
 where = { protected = [true] }
 decision = "deny"
-reason = "{path} ({via}) holds the operator's guard policy or the pointer to the global wiki, or a directory that does; only the operator edits it."
+reason = "{path} ({via}) holds the operator's guard policy, policy packs or the pointer to the global wiki, or a directory that does; only the operator edits it."
 
 [[rule]]
 id = "shell.delete-workspace-root"

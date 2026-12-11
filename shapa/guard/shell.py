@@ -23,6 +23,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from shapa.guard.args import has_long, has_short, is_short, operands_of, option_values
+from shapa.guard.cli import (Cli, FUNCTION_DEF_RE, REDEFINING, REDEFINING_ENV, installer_problem, installer_script,
+                             uv_problem)
 from shapa.guard.event import PATCH_START, Event
 from shapa.guard.facts import Budget, Fact, inside
 from shapa.guard.git import Git, check_gh
@@ -47,6 +49,7 @@ REDIRECTS = {">", ">>", ">|", "&>", "&>>", ">&", "<", "<&", "<<", "<<-", "<<<", 
 WRITING = {">", ">>", ">|", "&>", "&>>", "<>"}
 NO_FILE = {"-", "/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
 STDIN_PATHS = ("/dev/stdin", "/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/")  # a script read from a pipe, unseen
+TRACERS = {"strace", "ltrace", "gdb", "lldb", "gcore", "pstack", "pmap", "perf", "bpftrace", "ptrace"}
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*\+?=")
 PATCH_ENVELOPE_RE = re.compile(r"\*\*\* Begin Patch\b.*", re.S)
 WRITE_GROUP = {"rm", "rmdir", "mkdir", "touch", "tee", "truncate", "mv", "cp", "ln", "install"}
@@ -496,6 +499,10 @@ class _Scan:
         self.candidates = 0
         self.walk = Walkers(self)
         self._git = None
+        self._cli = None
+        self.segment_env: list[str] = []   # variables assigned in front of the command being read
+        self.lock_runs = None              # a tool that must be the whole command ran in this command line
+        self.lock_redefines = None         # ... and something in it redefines what a command runs
         self.pending_find = None  # the find whose names the next command in a pipeline reads
         self.pending_feed = None  # (name, args, cwd) of the command whose output the next one reads
 
@@ -570,6 +577,8 @@ class _Scan:
             else:
                 segments[-1].append((value, operator))
         cdpath = "CDPATH" in text
+        saved = (self.lock_runs, self.lock_redefines)
+        self.lock_runs, self.lock_redefines = None, ("a function definition" if FUNCTION_DEF_RE.search(text) else None)
         for index, segment in enumerate(segments):
             if not segment:
                 continue
@@ -579,6 +588,11 @@ class _Scan:
             self.budget.check()
             cwd = self.segment(segment, separators[index - 1] if index else None,
                                separators[index] if index < len(separators) else None, cwd, depth, cdpath)
+        if self.lock_runs and self.lock_redefines:
+            self.facts.append(Fact("cli.refused", {
+                "cli": self.lock_runs, "why": f"it runs outside the sandbox, so it cannot share a command line with "
+                                              f"{self.lock_redefines}, which could change what it runs; make it the whole command"}))
+        self.lock_runs, self.lock_redefines = saved
         return cwd
 
     def prefixes(self, words: list, cwd):
@@ -595,6 +609,7 @@ class _Scan:
                     count += 1
                 for word in words[:count]:
                     self.assign(word)
+                    self.segment_env.append(word.partition("=")[0].rstrip("+"))
                 del words[:count]
             elif name in ("command", "env", "builtin"):
                 words.pop(0)
@@ -656,8 +671,14 @@ class _Scan:
     def chdir(self, target: str, cwd):
         if cwd is None or _dynamic(target):
             return None
-        return str((Path(os.path.expanduser(target)) if os.path.isabs(os.path.expanduser(target))
-                    else Path(cwd) / os.path.expanduser(target)).resolve())
+        joined = (Path(os.path.expanduser(target)) if os.path.isabs(os.path.expanduser(target))
+                  else Path(cwd) / os.path.expanduser(target))
+        if self.sec.proc_chain(joined, links=True):
+            # /proc/<pid>/root and fd/N are links: resolved, the directory is somewhere the path no longer says, so
+            # the spelled path is kept (names below it are then read as /proc names) or, when even that is gone, unknown
+            plain = os.path.normpath(str(joined))
+            return plain if plain.startswith("/proc/") else None
+        return str(joined.resolve())
 
     def strip_wrappers(self, words: list) -> list:
         """A multicall-binary or package-runner or process-wrapper prefix reduced to the command it launches."""
@@ -748,8 +769,17 @@ class _Scan:
                     self.secret(target, cwd, "a redirect", forbid_dynamic=True)
             elif operator is False:
                 words.append(value)
+        original_first = next((w for w in words if not ASSIGNMENT_RE.match(w)), "")
+        for position, word in enumerate(words):  # a tracer is also a wrapper: look before the wrappers are stripped
+            if Path(word).name in TRACERS:
+                why = self.process_reader(Path(word).name, words[position + 1:])
+                if why:
+                    self.facts.append(Fact("secret.access", {"via": Path(word).name, "arg": " ".join(words[position + 1:])[:120], "why": why}))
+        self.segment_env = []
         words, effective, replace = self.prefixes(words, cwd)
         t = self.t
+        if any(key in REDEFINING_ENV for key in self.segment_env):
+            self.lock_redefines = self.lock_redefines or "a change to PATH or another variable that decides what runs"
         if not words:
             for body in bodies:
                 self.command(body, effective, depth + 1)
@@ -761,6 +791,10 @@ class _Scan:
         if _dynamic(base) or (glob.has_magic(base) and base not in ("[", "[[")):
             self.facts.append(Fact("shell.dynamic_command", {"raw": words[0][:80]}))
             return cwd
+        if words[0] in REDEFINING or name in REDEFINING:
+            self.lock_redefines = self.lock_redefines or f"`{words[0]}`"
+        self.cli.check(words, effective, original_first, self.segment_env)
+        self.system_commands(words, args, effective)
         if name in ("export", "declare", "local", "readonly", "typeset"):
             for arg in args:
                 if ASSIGNMENT_RE.match(arg):
@@ -821,6 +855,30 @@ class _Scan:
             walk.archive_and_copy(name, args, cwd)
         if via_xargs or walk.reads_names_from_stdin(name, args):
             walk.reader_after_find(name, *feeders, preceding, stdin_redirected, via_xargs)
+
+    def system_commands(self, words: list, args: list, cwd) -> None:
+        """The installer of a shapa checkout and ``uv tool`` run outside the sandbox: only reviewed code, only shapa."""
+        options = args[:args.index("--")] if "--" in args else args
+        if any(a in ("--help", "--version") for a in options):
+            return
+        script = installer_script(words, cwd)
+        if script is not None:
+            problem = installer_problem(self, script)
+            if problem:
+                self.facts.append(Fact("cli.refused", {
+                    "cli": "installer", "why": f"the installer runs outside the sandbox, so it only runs reviewed code: {problem}"}))
+        if Path(words[0]).name == "uv" and args[:1] == ["tool"]:
+            rest = [a for a in args[1:] if not a.startswith("-")]
+            if rest[:1] in (["install"], ["upgrade"]):
+                problem = uv_problem(self, args[1:], cwd)
+                if problem:
+                    self.facts.append(Fact("cli.refused", {"cli": "uv tool", "why": problem}))
+
+    @property
+    def cli(self) -> Cli:
+        if self._cli is None:
+            self._cli = Cli(self)
+        return self._cli
 
     @property
     def git(self) -> Git:
@@ -909,6 +967,28 @@ class _Scan:
             for arg in args:
                 if arg.startswith("if="):
                     self.secret(arg[3:], cwd, "dd", forbid_dynamic=True)
+        reason = self.process_reader(name, args)
+        if reason:
+            self.facts.append(Fact("secret.access", {"via": name, "arg": " ".join(args)[:120], "why": reason}))
+
+    def process_reader(self, name: str, args: list):
+        """A command that shows what another process holds: ``ps`` with BSD's ``e`` (the environment after each
+        command), and a debugger or tracer attached to a running process."""
+        if name == "ps":
+            skip = False
+            for arg in args:
+                if skip:
+                    skip = False
+                elif arg.startswith("-"):
+                    skip = arg in ("-p", "-o", "-C", "-u", "-U", "-G", "-g", "-t", "-s", "-q", "--pid", "--sort", "--format")
+                elif arg.isalpha() and "e" in arg and set(arg) <= set("aAcCeEfFhHjlLmMnNOopqrSsTuUvVwWxXyZ"):
+                    return "prints the environment of the processes it lists"
+        if name in ("strace", "ltrace", "gdb", "lldb", "gcore", "pstack", "pmap", "perf", "bpftrace", "ptrace"):
+            if (any(a == "-p" or a.startswith("--pid") or (a.startswith("-p") and a[2:3].isdigit()) or a == "attach"
+                    for a in args)
+                    or name in ("gcore", "pstack")):
+                return "attaches to a running process, whose memory and environment it can read"
+        return None
 
     def file_operands(self, name: str, args: list) -> list:
         """The files a file-touching command names. The program of sed and awk and the pattern of grep are text,
@@ -970,7 +1050,7 @@ class _Scan:
                 for option in options:
                     if _dynamic(option):
                         tail = option.rstrip("/").rpartition("/")[2]
-                        if sec.is_token_name(tail) or sec.is_secret_name(tail):
+                        if sec.is_token_name(tail) or sec.is_secret_name(tail) or sec.proc_dynamic(option):
                             self.facts.append(Fact("secret.dynamic", {"via": via, "arg": arg[:120]}))
                         continue
                     if sec.reference_hits(option, cwd, directories=directories):

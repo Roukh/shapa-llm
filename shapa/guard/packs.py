@@ -151,17 +151,19 @@ def _file(path: Path) -> tuple[list[Rule], dict]:
     return [_rule(raw, name, source) for raw in raw_rules], tables
 
 
-def load(dirs) -> PackSet:
-    """Every ``*.toml`` of the given directories, in name order. Raises :class:`PackError` on anything wrong."""
+def load(dirs, private=()) -> PackSet:
+    """Every ``*.toml`` of the given directories, in name order, then of the ``private`` ones (the operator's own
+    packs, which must not be writable by others). Raises :class:`PackError` on anything wrong."""
     rules, tables, seen = [], {}, set()
     found = 0
-    for directory in dirs:
-        directory = Path(directory)
+    for directory in (*map(Path, dirs), *map(Path, private)):
         if not directory.is_dir():
             raise PackError(f"{directory}: not a directory")
         for path in sorted(directory.glob("*.toml")):
             if path.is_symlink() or not path.is_file():
                 raise PackError(f"{path.name}: a pack must be a regular file")
+            if directory in map(Path, private) and path.stat().st_mode & 0o022:
+                raise PackError(f"{path.name}: a private pack must not be writable by others (chmod 600)")
             found += 1
             file_rules, file_tables = _file(path)
             for rule in file_rules:
@@ -179,7 +181,13 @@ def load(dirs) -> PackSet:
 
 
 def load_default() -> PackSet:
-    return load([default_dir()])
+    """The shipped packs and, when the directory exists, the operator's private ones (see ``scope.private_pack_dir``)."""
+    from shapa.guard import scope
+    try:
+        private = scope.private_pack_dir()
+    except OSError:
+        private = None
+    return load([default_dir()], [private] if private is not None and private.is_dir() else [])
 
 
 def render_reason(rule: Rule, attrs: dict) -> str:

@@ -111,6 +111,8 @@ class Walkers:
             real = Path(root).resolve(strict=False)
         except (OSError, RuntimeError, ValueError):
             real = Path(root)
+        if S.proc_dir(real):
+            return str(real), None
         if known:
             if S.is_secret_path(real) and os.path.lexists(real):
                 return str(real), None
@@ -135,6 +137,8 @@ class Walkers:
         seen, visited = 0, set()
         for current, dirs, files in os.walk(real, followlinks=follow):
             self.budget.check()
+            if S.proc_dir(current):
+                return current, None
             if follow:
                 resolved = os.path.realpath(current)
                 if resolved in visited:
