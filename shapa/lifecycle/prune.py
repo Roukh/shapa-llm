@@ -38,6 +38,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from shapa import hookpayload
+
 from . import safe
 
 TTL_SECONDS = 48 * 3600
@@ -496,6 +498,8 @@ def main(argv: list[str]) -> int:
         payload = loaded if isinstance(loaded, dict) else {}
     except (ValueError, OSError):
         payload = {}
+    if args.stop and hookpayload.is_subagent(payload):
+        return 0  # the stop of a subagent is not the end of the turn the housekeeping is for
     try:
         if args.session_start:
             text = "\n".join(session_start(payload))

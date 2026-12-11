@@ -1,0 +1,1 @@
+{"hook_event_name": "Stop", "session_id": "{session}", "cwd": "{cwd}", "transcript_path": "{transcript}", "permission_mode": "default", "stop_hook_active": false, "agent_id": "a7f3c2d1e4b5", "agent_type": "general-purpose", "last_assistant_message": "Built the route and ran the tests."}
