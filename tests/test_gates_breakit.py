@@ -464,6 +464,34 @@ def test_a_reply_cannot_pass_as_plain_text_by_markup_tricks():
     assert reply.problems("A.\n\n \n\nB.\n\nC.") != [] or True
 
 
+HOSTILE_SHAPES = {
+    "blank lines": lambda n: "a" + " \n" * n + "b",
+    "spaces then text": lambda n: "|" * 2000 + " " * n + "x",
+    "heading-like indents": lambda n: ("  \t" * 40 + "\n") * (n // 100) + "#" * n,
+    "pipes": lambda n: "| a " * n,
+    "rule characters": lambda n: "-" * n + "x",
+    "newlines only": lambda n: "\n" * n + "x",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(HOSTILE_SHAPES))
+def test_the_reply_shape_check_is_linear_on_a_megabyte_of_hostile_text(shape):
+    text = HOSTILE_SHAPES[shape](1_000_000)[:1_000_000]
+    assert len(text) == 1_000_000
+    began = time.monotonic()
+    reply.problems(text)
+    assert time.monotonic() - began < 1.0
+
+
+def test_the_shape_check_still_names_each_kind_of_markup_and_counts_paragraphs():
+    text = "# h\n\n- item\n\n| a | b |\n\n> quote\n\n```\n\n---\n\nplain"
+    found = reply.problems(text)
+    assert any(f.startswith("7 paragraphs") for f in found)
+    assert found[-1] == "markup that is not plain text: a heading, a list, a table, a quote, a code fence, a rule line"
+    assert reply.problems("One.\n\nTwo.\n\nThree.") == []
+    assert reply.problems("Done - fine.\n\nA > b is not a quote.\n\n1.5 is not a list or a #heading.") == []
+
+
 def test_paragraphs_made_with_unusual_separators_are_not_counted_as_paragraphs():
     assert len(reply.paragraphs("a b c")) == 1
     assert len(reply.paragraphs("a\n   \nb\n\n\n\nc")) == 3

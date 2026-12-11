@@ -44,19 +44,53 @@ EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 #: A command that STARTS a shell segment (after ``;``, ``&``, ``|``, ``(`` or a newline), so a word in an ``echo`` is none.
 JOB_END_COMMAND = re.compile(r"(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:git\s+(?:-[Cc]\s+\S+\s+)*commit|gh\s+pr\s+create|"
                              r"(?:\S*/)?shapa\s+ledger\b[^;&|\n]*\bclose)(?![\w-])")
+#: One test per kind, run on one line at a time: a pattern that starts at ``^`` with ``\s*`` in multiline mode can
+#: run on across the newlines that follow, which costs time quadratic in the number of blank lines. A line is read once.
 STRUCTURE = (
-    (re.compile(r"^\s{0,3}#{1,6}\s", re.M), "a heading"),
-    (re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+\S", re.M), "a list"),
-    (re.compile(r"^\s*\|.*\|\s*$", re.M), "a table"),
-    (re.compile(r"^\s*>\s?\S", re.M), "a quote"),
-    (re.compile(r"^\s*(?:```|~~~)", re.M), "a code fence"),
-    (re.compile(r"^\s*(?:={3,}|-{3,}|\*{3,}|_{3,})\s*$", re.M), "a rule line"),
+    (re.compile(r"\s{0,3}#{1,6}\s"), "a heading"),
+    (re.compile(r"(?:[-*+]|\d{1,3}[.)])\s+\S"), "a list"),
+    (re.compile(r">\s?\S"), "a quote"),
+    (re.compile(r"(?:```|~~~)"), "a code fence"),
+    (re.compile(r"(?:={3,}|-{3,}|\*{3,}|_{3,})\Z"), "a rule line"),
 )
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+TABLE_KIND = "a table"
 
 
 def paragraphs(text: str) -> list[str]:
-    return [p for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    """The blocks of *text* between blank (whitespace-only) lines, in one pass."""
+    blocks: list[str] = []
+    current: list[str] = []
+    for line in text.strip().split("\n"):
+        if line.strip():
+            current.append(line)
+        elif current:
+            blocks.append("\n".join(current))
+            current = []
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+def markup(text: str) -> list[str]:
+    """The kinds of markup *text* holds, in the order of :data:`STRUCTURE` (a table after the list), one pass over its lines."""
+    seen: set[str] = set()
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if STRUCTURE[0][0].match(line):
+            seen.add(STRUCTURE[0][1])
+        loose = line.lstrip()
+        for pattern, name in STRUCTURE[1:4]:
+            if pattern.match(loose):
+                seen.add(name)
+        if len(stripped) >= 2 and stripped[0] == "|" and stripped[-1] == "|":
+            seen.add(TABLE_KIND)
+        if STRUCTURE[4][0].fullmatch(stripped):
+            seen.add(STRUCTURE[4][1])
+    order = ["a heading", "a list", TABLE_KIND, "a quote", "a code fence", "a rule line"]
+    return [name for name in order if name in seen]
 
 
 def problems(text: str, want_paragraphs: int = PARAGRAPHS, max_chars: int = MAX_CHARS) -> list[str]:
@@ -68,7 +102,7 @@ def problems(text: str, want_paragraphs: int = PARAGRAPHS, max_chars: int = MAX_
     size = len(text.strip())
     if size > max_chars:
         found.append(f"{size} characters (at most {max_chars})")
-    kinds = [name for pattern, name in STRUCTURE if pattern.search(text)]
+    kinds = markup(text)
     if kinds:
         found.append("markup that is not plain text: " + ", ".join(kinds))
     return found
