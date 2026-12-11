@@ -109,6 +109,15 @@ IDEA_TAG = "idea"
 DECISION_TAG = "decision"
 #: Memories carrying one of these are kept by the sweep (they are written to be kept).
 KEPT_MEMORY_TAGS = (IDEA_TAG, DECISION_TAG)
+#: Rows the guard engine and the policy compiler read (tag ``guard`` or ``policy``, or ``guard:...`` /
+#: ``policy:...``). The sweep never expires one, never takes one as a stale memory or a learned correction,
+#: and never merges one into a near-duplicate: a near-identical rule with the opposite decision is not a copy.
+GUARD_TAGS = ("guard", "policy")
+GUARD_TAG_PREFIXES = ("guard:", "policy:")
+
+
+def is_guard_row(tags) -> bool:
+    return any(t in GUARD_TAGS or t.startswith(GUARD_TAG_PREFIXES) for t in tags)
 #: The learning loop's own tags (``shapa learn`` writes them; see ``learn.py``): the correction marker
 #: (an issue row the prompt hook filed), the principle marker, its counters, the repeat and learned
 #: states. They are system tags like the rest (never a topic,
@@ -548,8 +557,17 @@ def write(conn: sqlite3.Connection):
 def _next_id(conn: sqlite3.Connection, kind: str) -> str:
     row = conn.execute("SELECT next FROM counters WHERE kind = ?", (kind,)).fetchone()
     n = int(row[0]) if row else 1
+    # A counter behind the file (a restored or merged database) must not hand out an id a record or a
+    # tombstone already holds: a clash is an IntegrityError at best, a deleted record's id come back at worst.
+    while _id_taken(conn, f"{kind}{n}"):
+        n += 1
     conn.execute("INSERT OR REPLACE INTO counters(kind, next) VALUES (?, ?)", (kind, n + 1))
     return f"{kind}{n}"
+
+
+def _id_taken(conn: sqlite3.Connection, record_id: str) -> bool:
+    return any(conn.execute(f"SELECT 1 FROM {table} WHERE id = ?", (record_id,)).fetchone()
+               for table in ("mri", "items", "docs", "tombstones") if _has_table(conn, table))
 
 
 def kind_of(item_id: str) -> str | None:
@@ -1836,7 +1854,9 @@ def sweep(conn: sqlite3.Connection, *, vectors: dict[str, list[float]] | None = 
 
     with write(conn):   # a learned correction is kept as evidence inside its principle: the row itself goes
         report.learned = [r[0] for r in conn.execute(
-            "SELECT t.id FROM tags t JOIN mri m ON m.id = t.id WHERE t.tag = 'learned' AND m.kind = 'I'")]
+            "SELECT t.id FROM tags t JOIN mri m ON m.id = t.id WHERE t.tag = 'learned' AND m.kind = 'I' "
+            "AND NOT EXISTS (SELECT 1 FROM tags g WHERE g.id = t.id AND (g.tag IN ('guard', 'policy') "
+            "OR g.tag LIKE 'guard:%' OR g.tag LIKE 'policy:%'))")]
     delete(conn, report.learned)
 
     all_rows = rows(conn)
@@ -1869,6 +1889,12 @@ def sweep(conn: sqlite3.Connection, *, vectors: dict[str, list[float]] | None = 
                     elif ("principle" in newer.tags and "principle" not in older.tags
                           and f"{STAGE_PREFIX}0" not in older.tags):
                         keep, drop = newer, older   # the evidence rides on the principle
+                    old_guard, new_guard = is_guard_row(older.tags), is_guard_row(newer.tags)
+                    if old_guard or new_guard:
+                        if older.hash != newer.hash:
+                            continue  # a guard or policy row is never merged into a near-duplicate's text
+                        if new_guard and not old_guard and f"{STAGE_PREFIX}0" not in older.tags:
+                            keep, drop = newer, older   # of identical copies the guard row stays
                     if "principle" in drop.tags and older.hash != newer.hash:
                         continue  # a principle's evidence is never dropped with a near-duplicate
                     _merge_into(conn, drop.id, keep.id)
@@ -1891,6 +1917,8 @@ def sweep(conn: sqlite3.Connection, *, vectors: dict[str, list[float]] | None = 
             last_dt = _parse_iso(last)
             if any(t in KEPT_MEMORY_TAGS or t.startswith(STAGE_PREFIX) for t in r.tags):
                 continue  # ideas and decisions are written to be kept; a staged memory is served
+            if is_guard_row(r.tags):
+                continue  # a guard or policy row is read by the engine, whether or not a session recalls it
             if created and created < stale_cut and (last_dt is None or last_dt < stale_cut) and not count:
                 report.stale_memories.append(r.id)
         delete(conn, report.stale_memories)
