@@ -91,3 +91,60 @@ def test_the_pack_is_shipped_listed_and_its_rule_exists():
     assert "orchestrator" in policypacks.PUBLIC_DIR.joinpath("orchestrator.toml").read_text(encoding="utf-8")
     loaded = policypacks.load(["orchestrator"], strict=True)
     assert [r.id for r in loaded.rules] == ["orchestrator.code-edit"] and loaded.tables["orchestrator_plan"]["globs"]
+
+
+# --- break-it: every way the main session could still change code ---------------------------------------------------
+
+CODE_WRITERS = [
+    "git apply fix.diff", "git apply --3way fix.diff", "git am fix.patch", "patch -p1 < fix.diff", "git stash pop", "git stash apply",
+    "git cherry-pick abc1234", "git revert abc1234", "git checkout -- src/app.py", "git checkout abc1234 -- src/app.py",
+    "git restore src/app.py", "git restore --source=HEAD~1 src/app.py",
+    "npx prettier --write src/app.py", "prettier --write .", "black src", "ruff format src", "ruff check --fix src", "eslint --fix src",
+    "gofmt -w src", "rustfmt src/main.rs", "cargo fmt", "go fmt ./...", "isort src", "autopep8 -i src/app.py", "deno fmt src",
+    "sed -i s/a/b/ src/app.py", "perl -pi -e s/a/b/ src/app.py", "echo x | tee src/app.py", "echo x > src/app.py", "echo x >> src/app.py",
+    "cp notes.txt src/app.py", "mv notes.txt src/app.py", "git apply fix.diff && git status",
+]
+
+READ_ONLY_OR_PLANNING = [
+    "git status", "git diff", "git stash list", "git stash show", "git log --oneline -3", "git add docs/plan.md", "git commit -m x",
+    "git checkout main", "git switch main", "git restore --staged src/app.py", "git apply --check fix.diff", "git apply --stat fix.diff",
+    "black --check src", "ruff format --check src", "ruff format --diff src", "prettier --check src", "eslint src", "gofmt -l src",
+    "cargo fmt --check", "cargo fmt -- --check", "sed -n 1,5p src/app.py", "echo x | tee docs/plan.md", "echo x > docs/plan.md",
+    "cp notes.txt docs/plan.md", "git gc",
+]
+
+
+@pytest.mark.parametrize("command", CODE_WRITERS)
+def test_every_way_of_writing_code_is_refused_for_the_main_session(repo, command):
+    agents.start(SESSION, "agent-a")
+    code, why = call(repo, "Bash", {"command": command})
+    assert code == 2 and ("main session" in why or "subagent" in why), (command, code, why)
+    assert "main session" not in call(repo, "Bash", {"command": command}, agent_id="agent-a")[1], command   # a subagent is never judged here
+
+
+@pytest.mark.parametrize("command", READ_ONLY_OR_PLANNING)
+def test_what_writes_no_code_stays_allowed_for_the_main_session(repo, command):
+    agents.start(SESSION, "agent-a")
+    code, why = call(repo, "Bash", {"command": command})
+    assert not (code == 2 and "main session" in why), (command, why)
+
+
+@pytest.mark.parametrize("rel", ["src/planner.py", "src/todo_list.py", "docs/conf.py", "src/Notes.ts", "src/roadmap_api.go", "src/PLANNER.py",
+                                 "plans/gen.py", "notes/x.sh", "src/App.PY", "docs/build.sql"])
+def test_a_planning_name_or_folder_never_makes_code_a_planning_file(repo, rel):
+    agents.start(SESSION, "agent-a")
+    code, why = write(repo, rel)
+    assert code == 2 and "main session" in why, (rel, why)
+
+
+@pytest.mark.parametrize("rel", ["PLAN", "PLAN.json", "TODO", "TODO.yaml", "NOTES", "ROADMAP.toml", "docs/plan.md", "docs/arch.png",
+                                 "plans/q1.txt", "notes/a.csv", ".shapa/x.json", "README.md"])
+def test_planning_files_of_any_name_stay_allowed(repo, rel):
+    agents.start(SESSION, "agent-a")
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+    assert write(repo, rel)[0] == 0, rel
+
+
+def test_the_pack_code_extensions_are_the_services_code_extensions():
+    from shapa import services
+    assert set(policypacks.load(["orchestrator"], strict=True).tables["orchestrator_plan"]["code_ext"]) == set(services.CODE_EXT)

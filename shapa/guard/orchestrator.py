@@ -50,32 +50,43 @@ def _regex(pattern: str) -> re.Pattern:
         else:
             out.append(re.escape(pattern[i]))
             i += 1
-    return re.compile("".join(out) + r"\Z", re.I)
+    return re.compile("".join(out) + r"\Z")
 
 
 def matches(rel: str, patterns) -> bool:
     return any(_regex(str(p)).match(rel) for p in patterns)
 
 
+def is_plan(rel: str, table: dict) -> bool:
+    """*rel* is a file the main session may write: the wiki or a folder of a harness, or a prose planning file that is not code."""
+    if matches(rel, table.get("globs", ())):
+        return True
+    return os.path.splitext(rel)[1].lower() not in set(table.get("code_ext", ())) and matches(rel, table.get("prose", ()))
+
+
 def analyze(event: Event, found: list, budget: Budget) -> list[Fact]:
-    """``agent.main_edit`` facts for the code files the main session's call writes while a subagent of the session runs."""
+    """``agent.main_edit`` facts for what the main session's call writes while a subagent of the session runs: one for each written
+    path that is no planning file, and one for each command that rewrites files it does not name (``shell.repo_write``)."""
     if event.harness != "claude" or event.agent or not event.session or event.kind not in ("write", "shell"):
         return []
     paths = [f.attrs.get("path") for f in found if f.kind in WRITE_FACTS and isinstance(f.attrs.get("path"), str)]
-    if not paths or not event.roots:
+    unnamed = [f.attrs.get("tool") for f in found if f.kind == "shell.repo_write"]
+    if not (paths or unnamed) or not event.roots:
         return []
     from shapa.gates import agents
 
     working = agents.active(event.session)
     if not working:
         return []
-    plan = list((budget.tables or {}).get("orchestrator_plan", {}).get("globs", ()))
+    table = (budget.tables or {}).get("orchestrator_plan", {})
     root = event.roots[0].rstrip(os.sep)
     out: list[Fact] = []
     for path in dict.fromkeys(paths):
         if not path.startswith(root + os.sep):
             continue                       # outside the launch folder: the write-roots rule judges it
         rel = path[len(root) + 1:]
-        if not matches(rel, plan):
+        if not is_plan(rel, table):
             out.append(Fact("agent.main_edit", {"path": rel, "agents": str(len(working))}))
+    for tool in dict.fromkeys(unnamed):
+        out.append(Fact("agent.main_edit", {"path": f"the files `{tool}` changes", "agents": str(len(working))}))
     return out

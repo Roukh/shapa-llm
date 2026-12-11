@@ -575,6 +575,28 @@ class _Scan:
     def writer_program(self, tool: str, detail: str) -> None:
         self.facts.append(Fact("shell.writer_program", {"tool": tool, "detail": detail}))
 
+    def repo_write(self, key: str, args: list) -> bool:
+        """A command that rewrites files of the checkout without naming them (``git apply``, a formatter's write flag): one
+        ``shell.repo_write`` fact when the pack's ``orchestrator_writers`` row for *key* says these arguments write. True when
+        *key* has a row."""
+        spec = (self.budget.tables.get("orchestrator_writers") or {}).get(key)
+        if not isinstance(spec, dict):
+            return False
+        flags = [str(getattr(a, "raw", a)) for a in args if str(getattr(a, "raw", a)).startswith("-")]
+        has = lambda wanted: any(f == w or f.startswith(w + "=") for f in flags for w in wanted)  # noqa: E731
+        if has(spec["write"]) if "write" in spec else not has(spec.get("read", ())):
+            self.facts.append(Fact("shell.repo_write", {"tool": key, "detail": f"{key} rewrites files of the checkout"}))
+        return True
+
+    def repo_writers(self, name: str, args: list) -> None:
+        raw = [str(getattr(a, "raw", a)) for a in args]
+        if normalize_interpreter(name) == "python" and raw[:1] == ["-m"] and len(raw) > 1:
+            name, raw = raw[1], raw[2:]
+        sub = next((a for a in raw if not a.startswith("-")), "")
+        for key in (f"{name} {sub}", name):
+            if self.repo_write(key, raw):
+                return
+
     def write(self, raw, cwd, via: str, *, create: bool = True, recursive: bool = False, removal: bool = False,
               extract: bool = False) -> None:
         raw = str(raw)
@@ -929,6 +951,7 @@ class _Scan:
             return cwd
         if args in HELP_ONLY:
             return cwd
+        self.repo_writers(name, args)
         if shellish:
             self.installers(name, args, effective, replace)  # python -m pip install --user
             self.python_archive(name, args, effective)

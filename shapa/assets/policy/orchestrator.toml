@@ -2,21 +2,93 @@
 # service folder. While a subagent of the session runs, the main session may not write a code file. How the main session is told
 # from a subagent, and what "while" means: shapa/guard/orchestrator.py. Format: shapa/policypacks.py.
 #
-#   orchestrator_plan   repo-relative globs the main session may write at any time: planning and notes files, the wiki, the
-#                       harnesses' own folders. `*` stays inside a folder, `**` crosses folders. A private pack cannot
-#                       replace this table; relax the rule itself with [guard.severity] "orchestrator.code-edit" in the policy.
+#   orchestrator_plan   repo-relative globs the main session may write at any time. `*` stays inside a folder, `**` crosses
+#                       folders, and a glob is case-sensitive. `globs` are the wiki and the folders of the harnesses, whatever
+#                       the file; `prose` are planning and notes files, and a file whose extension is in `code_ext` is never
+#                       one of them (src/planner.py and docs/conf.py are code). A private pack cannot replace this table;
+#                       relax the rule itself with [guard.severity] "orchestrator.code-edit" in the policy.
+#   orchestrator_writers  commands that rewrite files of the checkout without naming them, so no path can be judged: the shell
+#                       analyzer reads a row by `program` or `program subcommand`. `write`: the command writes only with one of
+#                       these flags; no `write`: it writes unless one of `read` is given.
 
 [pack]
 name = "orchestrator"
 version = 1
 
 [tables.orchestrator_plan]
-globs = [
-  ".shapa/**", "shapa/**.md", ".claude/**", ".codex/**", ".opencode/**", ".gemini/**", ".cursor/**",
+globs = [".shapa/**", ".claude/**", ".codex/**", ".opencode/**", ".gemini/**", ".cursor/**"]
+prose = [
   "**/*.md", "**/*.mdx", "**/*.txt", "**/*.rst",
   "docs/**", "doc/**", "plans/**", ".plans/**", "notes/**",
   "**/PLAN*", "**/TODO*", "**/NOTES*", "**/ROADMAP*",
 ]
+code_ext = [".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".swift", ".rb", ".php",
+            ".c", ".cc", ".cpp", ".h", ".cs", ".sh", ".sql", ".vue", ".svelte"]
+
+[tables.orchestrator_writers."git apply"]
+read = ["--check", "--stat", "--numstat", "--summary"]
+[tables.orchestrator_writers."git am"]
+read = ["--show-current-patch", "--quit"]
+[tables.orchestrator_writers."git cherry-pick"]
+read = ["--quit"]
+[tables.orchestrator_writers."git revert"]
+read = ["--quit"]
+[tables.orchestrator_writers."git stash pop"]
+read = []
+[tables.orchestrator_writers."git stash apply"]
+read = []
+[tables.orchestrator_writers."git stash branch"]
+read = []
+[tables.orchestrator_writers.patch]
+read = ["--dry-run"]
+[tables.orchestrator_writers.prettier]
+write = ["--write", "-w"]
+[tables.orchestrator_writers.black]
+read = ["--check", "--diff"]
+[tables.orchestrator_writers."ruff format"]
+read = ["--check", "--diff"]
+[tables.orchestrator_writers."ruff check"]
+write = ["--fix", "--fix-only", "--unsafe-fixes"]
+[tables.orchestrator_writers.ruff]
+write = ["--fix", "--fix-only", "--unsafe-fixes"]
+[tables.orchestrator_writers.isort]
+read = ["--check", "--check-only", "--diff"]
+[tables.orchestrator_writers.autopep8]
+write = ["-i", "--in-place"]
+[tables.orchestrator_writers.yapf]
+write = ["-i", "--in-place"]
+[tables.orchestrator_writers.eslint]
+write = ["--fix"]
+[tables.orchestrator_writers.gofmt]
+write = ["-w"]
+[tables.orchestrator_writers.goimports]
+write = ["-w"]
+[tables.orchestrator_writers."go fmt"]
+read = []
+[tables.orchestrator_writers.rustfmt]
+read = ["--check"]
+[tables.orchestrator_writers."cargo fmt"]
+read = ["--check"]
+[tables.orchestrator_writers."deno fmt"]
+read = ["--check"]
+[tables.orchestrator_writers."biome format"]
+write = ["--write"]
+[tables.orchestrator_writers."biome check"]
+write = ["--write", "--apply", "--apply-unsafe", "--fix"]
+[tables.orchestrator_writers."biome lint"]
+write = ["--write", "--apply", "--apply-unsafe", "--fix"]
+[tables.orchestrator_writers.shfmt]
+write = ["-w"]
+[tables.orchestrator_writers.clang-format]
+write = ["-i"]
+[tables.orchestrator_writers.rubocop]
+write = ["-a", "-A", "--autocorrect", "--autocorrect-all", "--auto-correct", "--auto-correct-all"]
+[tables.orchestrator_writers.stylua]
+read = ["--check"]
+[tables.orchestrator_writers."dprint fmt"]
+read = ["--check"]
+[tables.orchestrator_writers."php-cs-fixer fix"]
+read = ["--dry-run"]
 
 [[rule]]
 id = "orchestrator.code-edit"
