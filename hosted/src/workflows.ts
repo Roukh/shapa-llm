@@ -31,7 +31,7 @@ export interface WorkflowVersion {
   status: WorkflowStatus;
   body: string;
   id: string;
-  scopes: { action: string[]; service: string[]; folder: string[] };
+  scopes: { action: string[]; service: string[]; folder: string[]; type: string[] };
   roles: string[];
   agents: string[];
 }

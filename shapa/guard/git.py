@@ -141,6 +141,7 @@ class Git:
             return self.op(verb, "alias", f"'{verb}' is an alias in a git configuration file, and an alias can stand for any command")
         getattr(self, "verb_" + verb.replace("-", "_"), self.verb_other)(verb, flags, cwd, git_dir, work_tree)
         self.writes(verb, flags, cwd)
+        scan.repo_write(f"git {verb} {_operands(flags)[0]}" if verb == "stash" and _operands(flags) else f"git {verb}", flags)
         if verb in ("checkout", "switch"):
             self.follow_checkout(verb, flags, cwd, git_dir, work_tree)
 

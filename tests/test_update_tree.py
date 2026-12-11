@@ -25,11 +25,16 @@ WORK = "work"
 def tree_env(monkeypatch, tmp_path):
     """The classifier is fake and every wiki's state lives under tmp_path; the real model is never called."""
     monkeypatch.delenv("SHAPA_CLASSIFY_MODEL", raising=False)
-    calls: list = []
+    class Calls(list):
+        texts: list = []
+
+    calls = Calls()
+    calls.texts = []
 
     def fake_model(prompt, timeout=None):
         records = json.loads(prompt.split("RECORDS:", 1)[1].strip())
         calls.append([r["id"] for r in records])
+        calls.texts.append([r["text"] for r in records])
         return json.dumps({r["id"]: {"action": "plan" if "roadmap" in r["text"] else None, "service": None, "folder": None}
                            for r in records})
 
@@ -385,8 +390,10 @@ def test_a_wiki_of_unscopable_records_converges_over_runs_with_the_remainder_nam
     asked = []
     for _ in range(3):
         world.calls.clear()
+        world.calls.texts.clear()
         tree = by_key(run(world, capsys))
-        asked.append(sum(len(c) for c in world.calls))
+        # alpha's records only: the other wikis' records lack a type too and are asked once each
+        asked.append(sum("roadmap" in t or "honest" in t for call in world.calls.texts for t in call))
         detail = tree["alpha"]["stages"]["classify"]["detail"]
     assert asked == [6, 2, 0] and "cannot place" in detail and "left for the next run" not in detail
     assert len(actions(world.alpha)) == 7

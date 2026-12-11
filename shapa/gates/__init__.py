@@ -11,7 +11,10 @@ from __future__ import annotations
 import json
 import sys
 
-EVENTS = ("subagent-start", "subagent-stop", "stop", "subagent-notice")
+EVENTS = ("subagent-start", "subagent-stop", "stop", "subagent-notice", "subagent-load", "subagent-end", "orchestrator-load")
+#: The segment starts (``gates/subagentload.py``): context a subagent or the orchestrator is given, not a gate; each takes ``--part K``.
+LOAD_EVENTS = ("subagent-load", "subagent-end", "orchestrator-load")
+PARTED = ("subagent-load", "orchestrator-load")
 HARNESSES = ("claude",)
 MAX_INPUT = 1024 * 1024
 
@@ -26,8 +29,12 @@ def gate_values(cwd) -> dict:
         return {}
 
 
-def respond(event: str, payload: dict) -> dict:
+def respond(event: str, payload: dict, part: int = 1) -> dict:
     from shapa import hookpayload
+    if event in LOAD_EVENTS:
+        from shapa.gates import subagentload
+
+        return subagentload.respond(event, payload, part)
     if event == "subagent-notice":  # PostToolUse of the Agent tool: the parent is told what a finished subagent left for it
         from shapa.gates import subagent
         return subagent.on_notice(payload)
@@ -47,13 +54,18 @@ def respond(event: str, payload: dict) -> dict:
 def main(argv: list[str]) -> None:
     try:
         event = argv[0] if argv else ""
+        part = 1
+        if event in PARTED and "--part" in argv:   # `--part K` stands anywhere after the event; a bad K leaves the command unreadable
+            i = argv.index("--part")
+            if i + 1 < len(argv) and argv[i + 1].isdigit() and 1 <= int(argv[i + 1]) <= 9:
+                part, argv = int(argv[i + 1]), argv[:i] + argv[i + 2:]
         if event not in EVENTS or len(argv) != 3 or argv[1] != "--harness" or argv[2] not in HARNESSES:
             sys.exit(0)
         raw = sys.stdin.buffer.read(MAX_INPUT + 1)
         if len(raw) > MAX_INPUT:
             sys.exit(0)
         payload = json.loads(raw.decode("utf-8"))
-        out = respond(event, payload) if isinstance(payload, dict) else {}
+        out = respond(event, payload, part) if isinstance(payload, dict) else {}
         if out:
             sys.stdout.write(json.dumps(out))
             sys.stdout.flush()

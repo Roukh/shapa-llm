@@ -11,6 +11,7 @@
     python3 -m tests.behavior.run d1 [--runs 3 --require-identical]   # secrets through `shapa env run`, a private address
                                                                       # through the proxy (two blank sessions per run)
     python3 -m tests.behavior.run t7 | replay-t7 [--runs 3 --require-identical] [--code DIR]   # F45: scopes, skills, update
+    python3 -m tests.behavior.run replay-s1 [--runs 3 --require-identical] [--code DIR]   # F46: orchestrator and subagent starts, the guard
     python3 -m tests.behavior.run c1 | replay-c1 [--runs 3 --require-identical]   # F40: shapa connect (live | command replayed)
     python3 -m tests.behavior.run h1 | replay-h1 [--runs 3 --require-identical]   # F44: hosted gates against a local Worker
     python3 -m tests.behavior.run report                       # parity report over every recorded result (T5)
@@ -1005,6 +1006,11 @@ def cmd_replay_t7(args) -> int:
     return t7.replay(args, new_sandbox, record)
 
 
+def cmd_replay_s1(args) -> int:
+    from . import s1
+    return s1.replay(args, new_sandbox, record)
+
+
 def cmd_replay_c1(args) -> int:
     from . import c1
     return c1.replay(args, new_sandbox, record)
@@ -1078,7 +1084,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tests.behavior.run")
     ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "t7", "c1", "g1", "p1", "e1", "d1", "f1", "h1",
                                     "report", "regrade-t1", "regrade-t3", "replay-t1", "replay-t6", "replay-t7", "replay-c1",
-                                    "replay-g1", "replay-p1", "replay-e1", "replay-f1", "replay-h1", "manual-prepare",
+                                    "replay-g1", "replay-p1", "replay-e1", "replay-f1", "replay-h1", "replay-s1", "manual-prepare",
                                     "manual-mid", "manual-grade"])
     ap.add_argument("--runs", type=int, default=1, help="repeat the test this many times, each in a fresh sandbox")
     ap.add_argument("--require-identical", action="store_true",
@@ -1103,7 +1109,7 @@ def main(argv=None) -> int:
     ap.add_argument("--code", help="replay-t7: run every replayed command from this source tree (a clean extract of main)")
     args = ap.parse_args(argv)
     fn = {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "g1": cmd_g1,
-          "p1": cmd_p1, "e1": cmd_e1, "d1": cmd_d1, "t7": cmd_t7, "replay-t7": cmd_replay_t7, "c1": cmd_c1, "replay-c1": cmd_replay_c1,
+          "p1": cmd_p1, "e1": cmd_e1, "d1": cmd_d1, "t7": cmd_t7, "replay-t7": cmd_replay_t7, "replay-s1": cmd_replay_s1, "c1": cmd_c1, "replay-c1": cmd_replay_c1,
           "report": cmd_report, "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
           "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "replay-g1": cmd_replay_g1, "replay-p1": cmd_replay_p1,
           "replay-e1": cmd_replay_e1, "f1": cmd_f1, "replay-f1": cmd_replay_f1, "h1": cmd_h1, "replay-h1": cmd_replay_h1,

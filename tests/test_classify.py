@@ -54,7 +54,8 @@ def test_the_fixture_has_fifty_records_and_the_classifier_assigns_none_wrongly(g
     assert wrong == 0, [(t, a) for r, w, t in ids if (a := action_of(g, r)) not in (w, None)]
     assert correct >= 40 and unclear <= 26         # it finds most of the clear ones; the rest are left, not guessed
     assert all(action_of(g, r) is None for r, want, _ in ids if want is None)
-    assert rep.scanned == len(CASES) and len(rep.changes) == assigned and len(rep.unclear) == unclear
+    acted = [c for c in rep.changes if any(t.startswith('action:') for t in c.added)]
+    assert rep.scanned == len(CASES) and len(acted) == assigned and len(rep.unclear) == unclear
     print(f"classifier on {len(CASES)} records: assigned {assigned} (correct {correct}, wrong {wrong}), unclear {unclear}")
 
 
@@ -65,7 +66,8 @@ def test_every_unclear_record_is_reported_with_its_reason_and_left_exactly_as_it
     for u in rep.unclear:
         assert u.reason and u.id in ids
         if u.id in before:
-            assert sorted(db._tags_of(g, u.id)) == before[u.id][2] and db.get_row(g, u.id).updated == before[u.id][3]
+            assert [t for t in sorted(db._tags_of(g, u.id)) if not t.startswith('type:')] == before[u.id][2]   # a type may be added
+            assert not any(t.startswith('action:') for t in db._tags_of(g, u.id))
     assert len(rep.unclear) == len({u.id for u in rep.unclear})
 
 
@@ -106,14 +108,14 @@ def test_dry_run_reports_the_same_changes_and_writes_nothing(g):
 # --- what it leaves alone -----------------------------------------------------------------------------------------
 
 def test_a_tagged_a_baseline_and_a_non_content_record_are_left_alone(g):
-    tagged, _ = db.add_row(g, "R", "Run the tests and verify the regression with the suite", "", tags=["action:review"])
+    tagged, _ = db.add_row(g, "R", "Run the tests and verify the regression with the suite", "", tags=["action:review", "type:testing"])
     base, _ = db.add_row(g, "R", "Run the tests and verify the regression with the suite today", "", tags=["stage:0"], privileged=True)
     issue, _ = db.add_row(g, "I", "Run the tests and verify the regression with the suite again", "")
     task = db.add_item(g, "T", "Run the tests and verify the regression with the suite")
     doc = db.add_doc(g, "Run the tests and verify the regression with the suite", "x")
     rep = classify.classify_conn(g, "global", None, vectors=False)
     assert rep.scanned == 1 and rep.changes == []                       # only the tagged rule was scanned, and it has an action
-    assert tags(g, tagged) == {"action:review"} and "action:test" not in tags(g, base)
+    assert tags(g, tagged) == {"action:review", "type:testing"} and "action:test" not in tags(g, base)
     for rid in (issue, task, doc):
         assert action_of(g, rid) is None
 
@@ -122,7 +124,7 @@ def test_a_stage_is_never_invented_and_the_stage_a_record_has_is_kept(g):
     rid, _ = db.add_row(g, "R", "Run the tests and verify the regression with the suite", "", tags=["stage:3"])
     plain, _ = db.add_row(g, "R", "Deploy to staging before production and keep a rollback ready", "")
     classify.classify_conn(g, "global", None, vectors=False)
-    assert tags(g, rid) == {"stage:3", "action:test"} and tags(g, plain) == {"action:deploy"}
+    assert tags(g, rid) == {"stage:3", "action:test", "type:testing"} and tags(g, plain) == {"action:deploy", "type:deploy"}
 
 
 def test_only_the_active_version_is_classified_and_a_new_one_keeps_what_the_old_one_carried(g):
@@ -255,11 +257,11 @@ def test_the_cli_reports_a_line_per_change_and_unclear_and_supports_json_and_dry
         return capsys.readouterr().out
 
     out = cli("--dry-run", "--scope", "global")
-    assert f"would global {ok} +action:deploy" in out and f"global {vague} unclear:" in out and "1 changed, 1 unclear" in out
+    assert f"would global {ok} +action:deploy +type:deploy" in out and f"global {vague} unclear:" in out and "1 changed, 1 unclear" in out
     assert action_of(wikis.conn(wikis.global_wiki), ok) is None
     data = json.loads(cli("--scope", "global", "--json"))
     w = data["wikis"][0]
-    assert w["changes"][0]["id"] == ok and w["changes"][0]["added"] == ["action:deploy"] and w["unclear"][0]["id"] == vague
+    assert w["changes"][0]["id"] == ok and w["changes"][0]["added"] == ["action:deploy", "type:deploy"] and w["unclear"][0]["id"] == vague
     assert action_of(wikis.conn(wikis.global_wiki), ok) == "deploy"
     assert json.loads(cli("--scope", "global", "--json"))["wikis"][0]["changes"] == []
 

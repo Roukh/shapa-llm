@@ -137,15 +137,22 @@ def applies(tags, *, role: str | None = None, agent: str | None = None, actions=
     action, service and folder in which it carries a tag, the caller's active values must hold one of them; a family it
     carries no tag in does not limit it. ``hosted/src/workflows.ts`` ``workflowApplies`` is the twin
     (``hosted/test/workflow-segment-cases.json`` holds the two equal)."""
-    tags = set(tags)
-    roles, agents = _who_of(tags)
-    if roles and role not in roles:
-        return False
-    if agents and agent not in agents:
-        return False
-    scopes = db.scope_tags_of(tags)
-    return all(not wanted or set(wanted) & set(have) for wanted, have in
-               ((scopes["action"], actions), (scopes["service"], services), (scopes["folder"], folders)))
+    return fits_who(tags, role=role, agent=agent) and fits_scope(tags, actions=actions, services=services, folders=folders)
+
+
+def fits_who(tags, *, role: str | None = None, agent: str | None = None) -> bool:
+    """A role tag limits a record to that role and an ``agent:`` tag to that agent (a caller that names none gets none)."""
+    roles, agents = _who_of(set(tags))
+    return not (roles and role not in roles) and not (agents and agent not in agents)
+
+
+def fits_scope(tags, *, actions=None, services=None, folders=None) -> bool:
+    """In each family the caller names (a family left ``None`` is not asked), a record that carries a tag of the family must carry
+    one the caller holds; a family it carries no tag in does not limit it. The one test of the workflow segments and of the service
+    segment of a subagent start (``segment._ids_for``): no service gets another service's records."""
+    scopes = db.scope_tags_of(set(tags))
+    return all(not scopes[fam] or set(scopes[fam]) & set(have) for fam, have in
+               (("action", actions), ("service", services), ("folder", folders)) if have is not None)
 
 
 def versions(conn: sqlite3.Connection, name: str) -> list[WorkflowVersion]:

@@ -33,7 +33,7 @@ describe("workflow segments: tags", () => {
     const out = await sync(token, w, { ops: [put(wf(nextId(), name, 1, "active", ["role:subagent", "agent:builder", "service:hosted", "folder:hosted/src"]))] });
     expect(out.body.results[0].status).toBe("accepted");
     const list = (await get(base(w), token)).body.workflows;
-    expect(list).toEqual([{ name, active: 1, pending: [], versions: 1, steps: 3, scopes: { action: [], service: ["hosted"], folder: ["hosted/src"] }, roles: ["subagent"], agents: ["builder"] }]);
+    expect(list).toEqual([{ name, active: 1, pending: [], versions: 1, steps: 3, scopes: { action: [], service: ["hosted"], folder: ["hosted/src"], type: [] }, roles: ["subagent"], agents: ["builder"] }]);
     expect((await get(`${base(w)}/${name}`, token)).body).toMatchObject({ roles: ["subagent"], agents: ["builder"] });
   });
 

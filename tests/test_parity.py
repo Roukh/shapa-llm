@@ -295,8 +295,9 @@ def test_the_reserved_document_tags_and_the_node_alias_prefix_match():
 def test_the_action_list_scope_prefixes_and_patterns_match():
     assert _list("ACTIONS") == list(db.ACTIONS)
     consts = _consts()
-    assert (consts["ACTION_PREFIX"], consts["SERVICE_PREFIX"], consts["FOLDER_PREFIX"], consts["WORKFLOW_PREFIX"], consts["WORKFLOW_TAG"]) \
-        == (db.ACTION_PREFIX, db.SERVICE_PREFIX, db.FOLDER_PREFIX, db.WORKFLOW_PREFIX, db.WORKFLOW_TAG)
+    assert (consts["ACTION_PREFIX"], consts["SERVICE_PREFIX"], consts["FOLDER_PREFIX"], consts["TYPE_PREFIX"], consts["WORKFLOW_PREFIX"],
+            consts["WORKFLOW_TAG"]) \
+        == (db.ACTION_PREFIX, db.SERVICE_PREFIX, db.FOLDER_PREFIX, db.TYPE_PREFIX, db.WORKFLOW_PREFIX, db.WORKFLOW_TAG)
     gates = (SRC / "gates.ts").read_text(encoding="utf-8")
     for ts_name, py in (("FOLDER_RE", db._FOLDER_RE), ("SERVICE_RE", db._SERVICE_RE), ("WORKFLOW_NAME_RE", db._WORKFLOW_NAME_RE)):
         # a slash outside a class is escaped in a JavaScript regex literal and not in Python's

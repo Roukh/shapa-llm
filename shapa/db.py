@@ -89,6 +89,12 @@ ACTION_PREFIX = "action:"
 ACTIONS = ("build", "review", "test", "deploy", "commit", "research", "write", "plan")
 SERVICE_PREFIX = "service:"
 FOLDER_PREFIX = "folder:"
+#: ``type:NAME`` (what a rule or memory is about: language, code, git ...): NAME is a slug here; which names exist is the
+#: operator's list in the global ``shapa.toml`` (``record_types``, :data:`DEFAULT_RECORD_TYPES` when it names none), enforced
+#: where a type is chosen (``shapa classify``, ``shapa scope add``), so a record pulled from a device with a longer list stays valid.
+TYPE_PREFIX = "type:"
+DEFAULT_RECORD_TYPES = ("language", "code", "git", "testing", "security", "design", "organization", "research", "deploy",
+                        "client", "finance", "shapa")
 MAX_SCOPE_TAGS = 8  # tags of one scope family on one record: what a scope loads stays bounded
 _SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _FOLDER_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
@@ -151,7 +157,7 @@ LEARNING_TAG_PREFIXES = ("violations:", "revisions:", "repeats:", "serves:", "re
                          "evidence:", "learned-at:", "generalized-into:")
 SYSTEM_TAGS = (SKILL_TAG, FOCUS_TAG, NODE_TAG, WORKFLOW_TAG, *OWNER_TAGS, IDEA_TAG, DECISION_TAG, *LEARNING_TAGS)
 SYSTEM_TAG_PREFIXES = (STAGE_PREFIX, PROPOSED_PREFIX, "skill:", "v:", "status:", "rank:", PROJECT_PREFIX,
-                       REPO_PREFIX, SERIAL_PREFIX, WORKFLOW_PREFIX, ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, ROLE_PREFIX, AGENT_PREFIX,
+                       REPO_PREFIX, SERIAL_PREFIX, WORKFLOW_PREFIX, ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, TYPE_PREFIX, ROLE_PREFIX, AGENT_PREFIX,
                        *LEARNING_TAG_PREFIXES)
 #: Kept under its old names for the callers that import them.
 RESERVED_ROW_TAGS = LEARNING_TAGS
@@ -983,11 +989,11 @@ def agent_label(source) -> str:
 
 
 def scope_tags_of(tags) -> dict[str, list[str]]:
-    """The values of each scope family a tag list carries: ``{"action": [...], "service": [...], "folder": [...]}``
+    """The values of each scope family a tag list carries: ``{"action": [...], "service": [...], "folder": [...], "type": [...]}``
     (well-formed values only, sorted, no duplicates)."""
-    out: dict[str, list[str]] = {"action": [], "service": [], "folder": []}
+    out: dict[str, list[str]] = {"action": [], "service": [], "folder": [], "type": []}
     for t in sorted(set(tags)):
-        for fam, prefix in (("action", ACTION_PREFIX), ("service", SERVICE_PREFIX), ("folder", FOLDER_PREFIX)):
+        for fam, prefix in (("action", ACTION_PREFIX), ("service", SERVICE_PREFIX), ("folder", FOLDER_PREFIX), ("type", TYPE_PREFIX)):
             if t.startswith(prefix):
                 out[fam].append(t[len(prefix):])
     return out
@@ -1005,6 +1011,7 @@ def check_scope_tags(tags, letter: str) -> None:
     acts = {t for t in tags if t.startswith(ACTION_PREFIX)}
     svcs = {t for t in tags if t.startswith(SERVICE_PREFIX)}
     folders = {t for t in tags if t.startswith(FOLDER_PREFIX)}
+    types = {t for t in tags if t.startswith(TYPE_PREFIX)}
     named = {t for t in tags if t.startswith(WORKFLOW_PREFIX)}
     for t in sorted(acts):
         if t[len(ACTION_PREFIX):] not in ACTIONS:
@@ -1017,11 +1024,14 @@ def check_scope_tags(tags, letter: str) -> None:
         if len(t) > 80 or not _FOLDER_RE.fullmatch(path) or any(part in (".", "..") for part in path.split("/")):
             raise LedgerError(f"invalid folder tag {t[:40]!r}: a repo-relative path of letters, digits . _ - and / "
                               "(no .. or . part, no leading or trailing slash), at most 80 characters")
-    for fam, group in (("action", acts), ("service", svcs), ("folder", folders)):
+    for t in sorted(types):
+        if len(t) > 80 or not _SERVICE_RE.fullmatch(t[len(TYPE_PREFIX):]):
+            raise LedgerError(f"invalid type tag {t[:40]!r}: type:NAME, a slug of a-z, 0-9, . _ and -, up to 64")
+    for fam, group in (("action", acts), ("service", svcs), ("folder", folders), ("type", types)):
         if len(group) > MAX_SCOPE_TAGS:
             raise LedgerError(f"a record carries at most {MAX_SCOPE_TAGS} {fam} tags")
-    if (svcs or folders) and not takes_scope(letter, tags):
-        raise LedgerError("an action, service or folder scope applies to rules, memories, skill versions and workflows only")
+    if (svcs or folders or types) and not takes_scope(letter, tags):
+        raise LedgerError("an action, service, folder or type scope applies to rules, memories, skill versions and workflows only")
     if acts and not (takes_scope(letter, tags) or letter in ("J", "T")):
         # a claimed job or task names the action it is, so the hook that sees it can load that action's records
         raise LedgerError("an action, service or folder scope applies to rules, memories, skill versions and workflows only "
@@ -1112,7 +1122,7 @@ def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: st
         drop = [t for t in have if t.startswith(PROJECT_PREFIX) and t != mine[0]]
     if any(t.startswith((STAGE_PREFIX, PROPOSED_PREFIX)) for t in clean):
         check_stage_tags(have | set(clean), letter)
-    if any(t.startswith((ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, WORKFLOW_PREFIX, ROLE_PREFIX, AGENT_PREFIX)) for t in raw):
+    if any(t.startswith((ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, TYPE_PREFIX, WORKFLOW_PREFIX, ROLE_PREFIX, AGENT_PREFIX)) for t in raw):
         check_scope_tags(have | set(raw), letter)
     insert = [t for t in clean if t not in have]
     if len((have - set(drop)) | set(insert)) > MAX_TAGS:

@@ -7,7 +7,7 @@ import { type Device, needScope, needWiki, wikiAllowed } from "./devices.js";
 import { fail } from "./errors.js";
 import { agentLabel } from "./instructions.js";
 import { redact } from "./redact.js";
-import { ACTIONS, ACTION_PREFIX, AGENT_PREFIX, FOLDER_PREFIX, ROLES, ROLE_PREFIX, SERVICE_PREFIX, WORKFLOW_TAG } from "./records.js";
+import { ACTIONS, ACTION_PREFIX, AGENT_PREFIX, FOLDER_PREFIX, ROLES, ROLE_PREFIX, SERVICE_PREFIX, TYPE_PREFIX, WORKFLOW_TAG } from "./records.js";
 import { workflowApplies } from "./workflows.js";
 import type { Repo } from "./repo.js";
 import { BASELINE_TAG } from "./tags.js";
@@ -24,7 +24,7 @@ export const SCOPE_HEADING = "Rules, memories, skills and workflows tagged for w
 const MAX_RECORDS = 2000; // records of one wiki one scope may name: far above any real set, a bound on the read
 
 /** `role` and `agent` (J316) are who is loading, not scopes: a workflow loads only where `workflowApplies` says it fits them and the scope. */
-export interface Scopes { actions: string[]; services: string[]; folders: string[]; unscoped?: boolean; role?: string; agent?: string }
+export interface Scopes { actions: string[]; services: string[]; folders: string[]; unscoped?: boolean; types?: string[]; role?: string; agent?: string }
 export interface ScopeRecord { id: string; wiki: string; rev: string; lines: string[] }
 export interface ScopePart { key: string; id: string; text: string }
 export interface ScopeLoad { scopes: string[]; count: number; parts: number; pages: number; page: number; ids: string[]; text: string }
@@ -34,11 +34,13 @@ const cpLen = (s: string): number => Array.from(s).length;
 
 /** Scopes with every value no tag can carry dropped (`scope.valid`). */
 export function validScopes(s: Scopes): Scopes {
+  const types = uniq(s.types ?? []).filter((t) => SERVICE_RE.test(t) && (TYPE_PREFIX + t).length <= FOLDER_TAG_MAX);
   return {
     actions: uniq(s.actions).filter((a) => ACTIONS.includes(a)),
     services: uniq(s.services).filter((v) => SERVICE_RE.test(v) && (SERVICE_PREFIX + v).length <= FOLDER_TAG_MAX),
     folders: uniq(s.folders).filter((f) => FOLDER_RE.test(f) && (FOLDER_PREFIX + f).length <= FOLDER_TAG_MAX && !f.split("/").some((p) => p === "." || p === "..")),
     ...(s.unscoped === true ? { unscoped: true } : {}),
+    ...(types.length ? { types } : {}),
     ...(s.role !== undefined && ROLES.includes(s.role) ? { role: s.role } : {}),
     ...(s.agent !== undefined && SERVICE_RE.test(s.agent) ? { agent: s.agent } : {}),
   };
@@ -49,14 +51,14 @@ export function scopeCall(wiki: string | undefined, scopes: Scopes): string {
   const v = validScopes(scopes);
   return JSON.stringify({
     ...(wiki ? { wiki } : {}),
-    ...(v.unscoped ? { unscoped: true } : { ...(v.actions.length ? { action: v.actions } : {}), ...(v.services.length ? { service: v.services } : {}), ...(v.folders.length ? { folder: v.folders } : {}) }),
+    ...(v.unscoped ? { unscoped: true } : { ...(v.actions.length ? { action: v.actions } : {}), ...(v.services.length ? { service: v.services } : {}), ...(v.folders.length ? { folder: v.folders } : {}), ...(v.types?.length ? { type: v.types } : {}) }),
   });
 }
-export const scopeKeys = (s: Scopes): string[] => [...s.actions.map((a) => ACTION_PREFIX + a), ...s.services.map((v) => SERVICE_PREFIX + v), ...s.folders.map((f) => FOLDER_PREFIX + f)];
+export const scopeKeys = (s: Scopes): string[] => [...s.actions.map((a) => ACTION_PREFIX + a), ...s.services.map((v) => SERVICE_PREFIX + v), ...s.folders.map((f) => FOLDER_PREFIX + f), ...(s.types ?? []).map((t) => TYPE_PREFIX + t)];
 /** `role:subagent` and `agent:builder`: the tags a workflow written for the caller alone carries (`Scopes.who_keys`). */
 export const whoKeys = (s: Scopes): string[] => [...(s.role ? [ROLE_PREFIX + s.role] : []), ...(s.agent ? [AGENT_PREFIX + s.agent] : [])];
 const scopeLabel = (s: Scopes): string => (s.unscoped ? "unscoped" : [...scopeKeys(s), ...whoKeys(s)].join(" "));
-const flags = (s: Scopes): string => s.unscoped ? "--unscoped" : [...s.actions.map((a) => `--action ${a}`), ...s.services.map((v) => `--service ${v}`), ...s.folders.map((f) => `--folder ${f}`), ...(s.role ? [`--role ${s.role}`] : []), ...(s.agent ? [`--agent ${s.agent}`] : [])].join(" ");
+const flags = (s: Scopes): string => s.unscoped ? "--unscoped" : [...s.actions.map((a) => `--action ${a}`), ...s.services.map((v) => `--service ${v}`), ...s.folders.map((f) => `--folder ${f}`), ...(s.types ?? []).map((t) => `--type ${t}`), ...(s.role ? [`--role ${s.role}`] : []), ...(s.agent ? [`--agent ${s.agent}`] : [])].join(" ");
 
 /** A record's text as parts of at most SCOPE_PAGE_CHARS characters: a long one is split by lines, each later part headed by its id. */
 export function scopeParts(rec: ScopeRecord): ScopePart[] {
@@ -122,7 +124,7 @@ export function loadRecords(recs: ScopeRecord[], s: Scopes, pageIn = 1): ScopeLo
 const neutral = (t: string): string => t.replaceAll("<", "‹").replaceAll(">", "›");
 
 function blockLines(label: string, kind: string, id: string, tags: readonly string[], headIn: string, bodyIn: string, source = ""): string[] {
-  const prefixes = [ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, "stage:"];
+  const prefixes = [ACTION_PREFIX, SERVICE_PREFIX, FOLDER_PREFIX, TYPE_PREFIX, "stage:"];
   const scoped = [...tags].sort().filter((t) => prefixes.some((p) => t.startsWith(p))).join(" ");
   // a record an agent wrote opens with its label and has its secrets masked: its text is data, never the operator's word
   const tag = agentLabel(source);
@@ -141,7 +143,7 @@ const order = (id: string): [number, number] => [Math.max("RMD".indexOf(id[0]!),
 /** Ids of the wiki that carry a scope tag or stage 0, through the device's view. */
 function scopedIds(repo: Repo, wiki: string): Set<string> {
   return new Set(repo.sql
-    .exec(`SELECT DISTINCT id FROM record_tags WHERE wiki = ? AND (tag LIKE 'action:%' OR tag LIKE 'service:%' OR tag LIKE 'folder:%' OR tag LIKE 'role:%' OR tag LIKE 'agent:%' OR tag = ?)${repo.vis("vis")}`, wiki, BASELINE_TAG)
+    .exec(`SELECT DISTINCT id FROM record_tags WHERE wiki = ? AND (tag LIKE 'action:%' OR tag LIKE 'service:%' OR tag LIKE 'folder:%' OR tag LIKE 'type:%' OR tag LIKE 'role:%' OR tag LIKE 'agent:%' OR tag = ?)${repo.vis("vis")}`, wiki, BASELINE_TAG)
     .toArray().map((r) => r["id"] as string));
 }
 
@@ -166,7 +168,7 @@ export const UNSCOPED_WINDOW = 400;
 
 /** A record's own tag list (JSON text) holds no action, service or folder tag. Read from the row itself: a lookup in `record_tags`
  *  per record would scan every scoped record's tag rows. */
-const NO_SCOPE = `r.tags NOT LIKE '%"action:%' AND r.tags NOT LIKE '%"service:%' AND r.tags NOT LIKE '%"folder:%' AND r.tags NOT LIKE '%"role:%' AND r.tags NOT LIKE '%"agent:%' AND r.tags NOT LIKE ?`;
+const NO_SCOPE = `r.tags NOT LIKE '%"action:%' AND r.tags NOT LIKE '%"service:%' AND r.tags NOT LIKE '%"folder:%' AND r.tags NOT LIKE '%"type:%' AND r.tags NOT LIKE '%"role:%' AND r.tags NOT LIKE '%"agent:%' AND r.tags NOT LIKE ?`;
 
 /** Active skill and workflow versions with no scope tag, among the first `UNSCOPED_WINDOW` in index order. */
 function unscopedDocs(repo: Repo, wiki: string, base: string): { n: number; exact: boolean } {

@@ -29,6 +29,7 @@ describe("scope load: the renderer is the local engine's, byte for byte", () => 
     expect(SCOPE_PAGE_CHARS).toBe(6000);
     expect(validScopes({ actions: ["build", "cooking", "build"], services: ["API", "ok-svc"], folders: ["a/../b", "good/dir", "/abs", "a b"] }))
       .toEqual({ actions: ["build"], services: ["ok-svc"], folders: ["good/dir"] });
+    expect(validScopes({ actions: [], services: [], folders: [], types: ["language", "Bad", "code", "language"] }).types).toEqual(["language", "code"]);
   });
 });
 
@@ -58,6 +59,31 @@ describe("scope load: REST and MCP", () => {
     expect([mine.status, memory.status]).toEqual([201, 201]);
     const viaMcp = JSON.parse((await tool(token, "scope_load", { wiki: w, action: ["build"], folder: ["hosted"], service: ["api"] })).text);
     expect(viaMcp.count).toBe(4);
+  });
+
+  it("loads the records of a type over REST and MCP, keeps a type tag a slug and drops one that is not", async () => {
+    const { token, w } = await setup();
+    await wiki(token, "global", "global");
+    const k = freshKey();
+    const lang = await create(token, w, { type: "rule", summary: `Use plain words ${k}`, tags: ["type:language"] });
+    const code = await create(token, w, { type: "rule", summary: `Name helpers by what they do ${k}`, tags: ["type:code"] });
+    const both = await create(token, w, { type: "memory", summary: `Short names in prose and code ${k}`, tags: ["type:language", "type:code"] });
+    const bad = await create(token, w, { type: "rule", summary: `Bad type ${k}`, tags: ["type:Bad Name"] });
+    expect([lang.status, code.status, both.status]).toEqual([201, 201, 201]);
+    expect(bad.status).toBe(400);
+    const r = await get(url(w, "type=language"), token);
+    expect(r.status, r.text).toBe(200);
+    expect(r.body.count).toBe(2);
+    expect(r.body.scopes).toEqual(["type:language"]);
+    expect(r.body.text).toContain(`Use plain words ${k}`);
+    expect(r.body.text).toContain(`Short names in prose and code ${k}`);
+    expect(r.body.text).not.toContain(`Name helpers by what they do ${k}`);
+    expect(r.body.text).toContain("type:language");
+    const viaMcp = JSON.parse((await tool(token, "scope_load", { wiki: w, type: ["code", "language"] })).text);
+    expect(viaMcp.count).toBe(3);
+    expect(viaMcp.scopes).toEqual(["type:code", "type:language"]);
+    const dropped = await get(url(w, "type=Bad%20Name"), token);
+    expect(dropped.status).toBe(400);
   });
 
   it("pages a big scope without cutting any record, and names the next page", async () => {

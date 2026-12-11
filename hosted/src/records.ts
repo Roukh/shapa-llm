@@ -509,6 +509,9 @@ export const ACTION_PREFIX = "action:";
 export const ACTIONS: readonly string[] = ["build", "review", "test", "deploy", "commit", "research", "write", "plan"];
 export const SERVICE_PREFIX = "service:";
 export const FOLDER_PREFIX = "folder:";
+/** `type:NAME` (what a record is about: language, code, git ...): the name is a slug here; which names exist is the operator's list
+ *  in the local global config (`record_types`), enforced where a type is chosen, so a record from a longer list stays valid. */
+export const TYPE_PREFIX = "type:";
 /** Who a workflow is for (the local `db.ROLE_PREFIX`, `db.ROLES`, `db.AGENT_PREFIX`): `role:orchestrator` or `role:subagent` and `agent:NAME`, on a workflow document only. */
 export const ROLE_PREFIX = "role:";
 export const ROLES: readonly string[] = ["orchestrator", "subagent"];
@@ -582,7 +585,7 @@ export const SkillVersionOut = z.object({
   description: z.string(), id: z.string(), body: z.string(),
 }).openapi("SkillVersion");
 
-const WorkflowScopes = z.object({ action: z.array(z.string()), service: z.array(z.string()), folder: z.array(z.string()) });
+const WorkflowScopes = z.object({ action: z.array(z.string()), service: z.array(z.string()), folder: z.array(z.string()), type: z.array(z.string()) });
 export const WorkflowSummary = z.object({
   name: z.string(), active: z.number().int().nullable(), pending: z.array(z.number().int()), versions: z.number().int(),
   steps: z.number().int(), scopes: WorkflowScopes, roles: z.array(z.string()), agents: z.array(z.string()),

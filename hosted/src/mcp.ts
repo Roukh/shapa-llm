@@ -185,12 +185,13 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
     {
       title: "Load the records of a scope",
       description:
-        "Rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut (one marked [agent:NAME] was written by an agent): `action` (build, review, test, deploy, commit, research, write, plan), `service` and `folder` (a repo-relative path; name each parent folder you want) load the records tagged for them from the global wiki and `wiki` (name the repo wiki you work in; omitted, a device limited to one repo wiki gets that one, any other gets `global`). Never a stage-0 record (the session start has those). `unscoped: true` lists the records that carry no scope tag, which no scope brings. `role` (orchestrator or subagent) and `agent` say who is loading: a workflow bound to a role or an agent loads only for it. The answer is paged: `pages` says how many, `page` picks one, and a `SCOPE MORE` line in the text names the next call. Call it when you start a task, after any summary of your context, when you enter a folder, and for the next page.",
+        "Rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut (one marked [agent:NAME] was written by an agent): `action` (build, review, test, deploy, commit, research, write, plan), `service`, `folder` (a repo-relative path; name each parent folder you want) and `type` (what a record is about: language, code, git, testing ... the operator's list) load the records tagged for them from the global wiki and `wiki` (name the repo wiki you work in; omitted, a device limited to one repo wiki gets that one, any other gets `global`). Never a stage-0 record (the session start has those). `unscoped: true` lists the records that carry no scope tag, which no scope brings. `role` (orchestrator or subagent) and `agent` say who is loading: a workflow bound to a role or an agent loads only for it. The answer is paged: `pages` says how many, `page` picks one, and a `SCOPE MORE` line in the text names the next call. Call it when you start a task, after any summary of your context, when you enter a folder, and for the next page.",
       inputSchema: z.object({
         wiki: wikiKey.optional(),
         action: z.array(z.string().max(32)).max(8).default([]),
         service: z.array(z.string().max(80)).max(8).default([]),
         folder: z.array(z.string().max(120)).max(8).default([]),
+        type: z.array(z.string().max(80)).max(8).default([]),
         unscoped: z.boolean().default(false),
         role: z.enum(["orchestrator", "subagent"]).optional(),
         agent: z.string().max(64).optional(),
@@ -198,7 +199,7 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
       }),
       annotations: READ,
     },
-    ({ wiki, action, service, folder, unscoped, role, agent, page }) => guarded(async () => json(await unwrap(s.scopeLoad(as("scope_load"), wiki, { actions: action, services: service, folders: folder, unscoped, role, agent }, page)))),
+    ({ wiki, action, service, folder, type, unscoped, role, agent, page }) => guarded(async () => json(await unwrap(s.scopeLoad(as("scope_load"), wiki, { actions: action, services: service, folders: folder, types: type, unscoped, role, agent }, page)))),
   );
 
   register(

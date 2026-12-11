@@ -43,6 +43,9 @@ from shapa import config, db
 
 CONFIG_NAME = "shapa.toml"
 BINDINGS_NAME = "bindings.toml"
+#: The segment data of F46, in a file of its own beside the config: the global ``record_types`` and a repo wiki's ``[[service]]``
+#: tables. A key the policy loader of an older shapa does not know fails the whole policy closed, so it never goes in ``shapa.toml``.
+SEGMENTS_NAME = "segments.toml"
 STORES = ("local", "hosted")
 #: A group, level or type name, written as a quoted TOML key: no space, quote, dot or slash can break the file.
 #: ``\Z``, not ``$``: ``$`` also matches before a trailing newline, which would reach the session text.
@@ -69,8 +72,8 @@ def _group() -> dict:
 
 
 def empty_global() -> dict:
-    return {"global_store": "local", "levels": [], "types": [], "max_depth": None, "max_children": None,
-            "tree": _group(), "bindings": {}}
+    return {"global_store": "local", "levels": [], "types": [], "record_types": list(db.DEFAULT_RECORD_TYPES),
+            "max_depth": None, "max_children": None, "tree": _group(), "bindings": {}}
 
 
 # --- reading and writing the files -------------------------------------------------------------------
@@ -168,6 +171,9 @@ def load_global(root=None) -> dict:
     cfg["global_store"] = store
     cfg["levels"] = _names(raw.get("levels", []), "levels")
     cfg["types"] = _names(raw.get("types", []), "types")
+    segments = read_toml(Path(root if root is not None else config.global_root()) / SEGMENTS_NAME)
+    if "record_types" in segments:
+        cfg["record_types"] = _names(segments["record_types"], "record_types")
     cfg["max_depth"] = _limit(raw.get("max_depth"), "max_depth")
     cfg["max_children"] = _limit(raw.get("max_children"), "max_children")
     try:
@@ -295,6 +301,14 @@ def save_global(root, cfg: dict, policy: dict | None = None) -> None:
     path = Path(root if root is not None else config.global_root()) / CONFIG_NAME
     write_file(path, dumps_global(cfg, carried_policy(path) if policy is None else policy))
     save_bindings(root, cfg)
+    save_record_types(root, cfg)
+
+
+def save_record_types(root, cfg: dict) -> None:
+    """Write the global ``record_types`` to ``segments.toml``; the built-in list needs no file, and a file that is there is kept in step."""
+    path = Path(root if root is not None else config.global_root()) / SEGMENTS_NAME
+    if cfg["record_types"] != list(db.DEFAULT_RECORD_TYPES) or path.exists():
+        write_file(path, f"# shapa record types: edited by `shapa hierarchy recordtype`.\nrecord_types = {_array(cfg['record_types'])}\n")
 
 
 def save_bindings(root, cfg: dict) -> None:
@@ -307,7 +321,7 @@ def save_bindings(root, cfg: dict) -> None:
 
 
 def load_repo(root) -> dict:
-    """A repo wiki's own config: ``{type, global_access, read_stage}``."""
+    """A repo wiki's own config: ``{type, global_access, read_stage}`` (the declared services are :func:`load_services`)."""
     raw = read_toml(Path(root) / CONFIG_NAME)
     typ = raw.get("type")
     if typ is not None and not (isinstance(typ, str) and NAME_RE.match(typ)):
@@ -319,6 +333,15 @@ def load_repo(root) -> dict:
     if not _stage_ok(read):
         raise HierarchyError(f"read_stage must be a whole number from 0 to {db.STAGE_MAX}")
     return {"type": typ, "global_access": access, "read_stage": read}
+
+
+def load_services(root) -> list[dict]:
+    """The ``[[service]]`` tables of a repo wiki's ``segments.toml``, each ``{name, folder}`` (a missing or non-text field is left out):
+    the declaration of the repo's service folders, unchecked here (``shapa.services`` validates them and says what is wrong)."""
+    declared = read_toml(Path(root) / SEGMENTS_NAME).get("service", [])
+    if not isinstance(declared, list) or not all(isinstance(t, dict) for t in declared):
+        raise HierarchyError("service must be a list of [[service]] tables with a name and a folder")
+    return [{k: t[k] for k in ("name", "folder") if isinstance(t.get(k), str)} for t in declared]
 
 
 def _stage_ok(n) -> bool:
@@ -482,6 +505,20 @@ def add_level(cfg: dict, name: str) -> None:
     cfg["levels"].append(name)
 
 
+def add_record_type(cfg: dict, name: str) -> None:
+    _names([*cfg["record_types"], name], "record_types")
+    cfg["record_types"].append(name)
+
+
+def record_types(root=None) -> list[str]:
+    """The names a ``type:NAME`` tag may take (the operator's ``record_types`` in the global config; the built-in list when it
+    names none or the file cannot be read)."""
+    try:
+        return list(load_global(root)["record_types"])
+    except (HierarchyError, OSError):
+        return list(db.DEFAULT_RECORD_TYPES)
+
+
 def add_type(cfg: dict, name: str) -> None:
     _names([*cfg["types"], name], "types")
     cfg["types"].append(name)
@@ -593,14 +630,14 @@ def show(cfg: dict, as_json: bool) -> str:
 def edit(cfg: dict, cmd: str, a: dict, cwd=None) -> None:
     """One edit of the global config (the CLI and the MCP tool both call it). *a* holds what the command
     names: ``action``, ``name``, ``path``, ``repo``, ``remove``, ``value``. Raises :class:`HierarchyError`."""
-    if cmd in ("level", "type"):
-        what = "levels" if cmd == "level" else "types"
+    if cmd in ("level", "type", "recordtype"):
+        what = {"level": "levels", "type": "types", "recordtype": "record_types"}[cmd]
         if not a.get("name"):
             raise HierarchyError(f"{cmd} {a.get('action')} needs a NAME")
         if a.get("action") == "rm":
             _drop(cfg, what, a["name"])
         else:
-            (add_level if what == "levels" else add_type)(cfg, a["name"])
+            {"levels": add_level, "types": add_type, "record_types": add_record_type}[what](cfg, a["name"])
     elif cmd == "group":
         (remove_group if a.get("remove") else add_group)(cfg, split_path(a.get("path", "")))
     elif cmd == "link":
@@ -648,8 +685,9 @@ def set_repo(wiki, cmd: str, value) -> dict:
 def run(argv: list[str], cwd=None) -> int:
     p = argparse.ArgumentParser(prog="shapa hierarchy", description="The tree of repos, in the global config.")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for what in ("level", "type"):
-        s = sub.add_parser(what, help=f"list or edit the {what} names")
+    for what in ("level", "type", "recordtype"):
+        s = sub.add_parser(what, help=f"list or edit the {what} names" if what != "recordtype" else
+                           "list or edit the names a type:NAME tag of a rule, memory, skill or workflow may take")
         s.add_argument("action", nargs="?", choices=("add", "rm"))
         s.add_argument("name", nargs="?")
     g = sub.add_parser("group", help="create (or with --rm remove an empty) group")
@@ -675,8 +713,8 @@ def run(argv: list[str], cwd=None) -> int:
             print(json.dumps({"ok": not problems, "problems": problems}) if args.json
                   else ("ok" if not problems else "\n".join(problems)))
             return 1 if problems else 0
-        elif args.cmd in ("level", "type") and args.action is None:
-            print("\n".join(cfg["levels" if args.cmd == "level" else "types"]))
+        elif args.cmd in ("level", "type", "recordtype") and args.action is None:
+            print("\n".join(cfg[{"level": "levels", "type": "types", "recordtype": "record_types"}[args.cmd]]))
         elif args.cmd == "store" and args.value is None:
             print(cfg["global_store"])
         else:

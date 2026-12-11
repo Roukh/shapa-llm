@@ -58,7 +58,7 @@ from pathlib import Path
 from shapa import config, db
 from shapa.policy import SERVICE_FILE  # the service folder's marker is the policy's file: one name
 
-FAMILIES = {"action": db.ACTION_PREFIX, "service": db.SERVICE_PREFIX, "folder": db.FOLDER_PREFIX}
+FAMILIES = {"action": db.ACTION_PREFIX, "service": db.SERVICE_PREFIX, "folder": db.FOLDER_PREFIX, "type": db.TYPE_PREFIX}
 #: Characters of one page of a load: under the hook cap (``hookcap.HOOK_CAP``, 8,000) with the heading and the more-line.
 PAGE_CHARS = 6000
 OPEN = "<shapa-scope>"
@@ -108,6 +108,13 @@ def tag_of(family: str, value: str) -> str:
 def add_scope(conn: sqlite3.Connection, ident: str, family: str, value: str, *, privileged: bool = True) -> str:
     """Give a record one more scope tag (an existing one is kept); returns its id."""
     tag = tag_of(family, value)
+    if family == "type":
+        from shapa import hierarchy
+
+        known = hierarchy.record_types()
+        if value not in known:
+            raise db.LedgerError(f"{value!r} is not one of the record types ({', '.join(known)}); "
+                                 "`shapa hierarchy recordtype add NAME` extends the list")
     rid = _resolve(conn, ident)
     if not (db.takes_scope(rid[:1], db._tags_of(conn, rid)) or (family == "action" and rid[:1] in ("J", "T"))):
         raise db.LedgerError("a scope applies to rules, memories, skill versions and workflows only (and an action to a job or task)")
@@ -151,18 +158,21 @@ class Scopes:
     folders: list[str] = field(default_factory=list)
     #: the records that carry NO scope tag (``shapa scope load --unscoped``): no scope names them, so no hook ever asks for them
     unscoped: bool = False
+    #: ``type:language``: what a record is about (a name of the operator's ``record_types``); never inferred from a tool call,
+    #: only named: by the subagent start, ``scope_load`` or ``shapa scope load --type``
+    types: list[str] = field(default_factory=list)
     #: the role (``orchestrator`` or ``subagent``) and agent name the load is for: a workflow bound to a role or an agent loads
     #: only for it (``workflow.applies``); neither is a scope, so they change no key and no record that is not a workflow
     role: str | None = None
     agent: str | None = None
 
     def keys(self) -> list[str]:
-        """``action:build``, ``service:api``, ``folder:hosted/src``: the tags a record carries for them, in a fixed order."""
+        """``action:build``, ``service:api``, ``folder:hosted/src``, ``type:code``: the tags a record carries for them, in a fixed order."""
         return [*(db.ACTION_PREFIX + a for a in self.actions), *(db.SERVICE_PREFIX + s for s in self.services),
-                *(db.FOLDER_PREFIX + f for f in self.folders)]
+                *(db.FOLDER_PREFIX + f for f in self.folders), *(db.TYPE_PREFIX + t for t in self.types)]
 
     def __bool__(self) -> bool:
-        return bool(self.actions or self.services or self.folders or self.unscoped or self.role or self.agent)
+        return bool(self.actions or self.services or self.folders or self.types or self.unscoped or self.role or self.agent)
 
     def who_keys(self) -> list[str]:
         """``role:subagent`` and ``agent:builder``: the tags a workflow written for the caller alone carries."""
@@ -175,8 +185,8 @@ class Scopes:
         if self.unscoped:
             return "--unscoped"
         return " ".join([*(f"--action {a}" for a in self.actions), *(f"--service {s}" for s in self.services),
-                         *(f"--folder {f}" for f in self.folders), *([f"--role {self.role}"] if self.role else []),
-                         *([f"--agent {self.agent}"] if self.agent else [])])
+                         *(f"--folder {f}" for f in self.folders), *(f"--type {t}" for t in self.types),
+                         *([f"--role {self.role}"] if self.role else []), *([f"--agent {self.agent}"] if self.agent else [])])
 
 
 def _uniq(items) -> list[str]:
@@ -190,6 +200,7 @@ def valid(scopes: Scopes) -> Scopes:
         [s for s in _uniq(scopes.services) if db._SERVICE_RE.fullmatch(s) and len(db.SERVICE_PREFIX + s) <= 80],
         [f for f in _uniq(scopes.folders) if db._FOLDER_RE.fullmatch(f) and len(db.FOLDER_PREFIX + f) <= 80
          and not any(p in (".", "..") for p in f.split("/"))], scopes.unscoped,
+        [t for t in _uniq(scopes.types) if db._SERVICE_RE.fullmatch(t) and len(db.TYPE_PREFIX + t) <= 80],
         scopes.role if scopes.role in db.ROLES else None,
         scopes.agent if scopes.agent and db._SERVICE_RE.fullmatch(scopes.agent) else None)
 
@@ -424,6 +435,11 @@ def service_of(rel: str, root: Path | None) -> str | None:
     only looked for, never read."""
     if root is None:
         return None
+    from shapa import services
+
+    mapped = services.service_map(root).of_path(rel.rsplit("/", 1)[0] if "/" in rel else "")
+    if mapped is not None:
+        return mapped.name
     parts = rel.split("/")[:-1]
     for i in range(len(parts), 0, -1):
         f = root.joinpath(*parts[:i]) / SERVICE_FILE
@@ -521,7 +537,7 @@ def _version_info(tags) -> tuple[str, str, str]:
 
 
 #: The tag families that scope a record: where it applies (action, service, folder) and who it is for (role, agent).
-_SCOPE_FAMILIES = ("action", "service", "folder", "role", "agent")
+_SCOPE_FAMILIES = ("action", "service", "folder", "type", "role", "agent")
 
 
 def _scoped_ids(conn: sqlite3.Connection) -> set[str]:
@@ -555,8 +571,9 @@ def unscoped_count(conn: sqlite3.Connection) -> int:
     return n + len([i for i in _active_version_ids(conn) if i not in scoped])
 
 
-def _card(label: str, kind: str, rid: str, tag_list, head: str, source: str = "") -> list[str]:
-    """One record as ONE line (:data:`CARD_CHARS` at most, whatever it holds): the hook's form of a memory, a skill or a workflow."""
+def _card(label: str, kind: str, rid: str, tag_list, head: str, source: str = "", limit: int = CARD_CHARS) -> list[str]:
+    """One record as ONE line (*limit* characters at most, :data:`CARD_CHARS` by default, whatever it holds): the form of a memory, a
+    skill or a workflow where the body is not wanted (the hook's, and a segment's skills)."""
     scoped = " ".join(t for t in tag_list if t.startswith(tuple(FAMILIES.values())) or t.startswith(db.STAGE_PREFIX))
     tag = db.agent_label(source)
     text = " ".join(str(head).split())
@@ -564,8 +581,8 @@ def _card(label: str, kind: str, rid: str, tag_list, head: str, source: str = ""
         from shapa import redact
 
         text = redact.scrub(text)[0]
-    if len(text) > CARD_CHARS:
-        text = text[:CARD_CHARS - 1].rstrip() + "…"
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + "…"
     return [f"[{rid} {kind} {label}{(' ' + scoped) if scoped else ''}] {tag}{_neutral(text)}"]
 
 
@@ -580,6 +597,47 @@ def _steps(body: str) -> str:
 
     n = len(workflow.ITEM_RE.findall(body or ""))
     return f"{n} steps" if n else "a checklist"
+
+
+#: The kinds the hook sends as one line (:func:`_card`) rather than whole: every one but a rule.
+CARD_KINDS = frozenset({"memory", "skill", "workflow"})
+
+
+def record_of(conn: sqlite3.Connection, wiki: str, rid: str, *, cards=frozenset(), card_chars: int = CARD_CHARS, keys=()) -> dict | None:
+    """One rule, memory or ACTIVE skill or workflow version of an open wiki as ``{id, wiki, type, kind, rev, lines, principle, agent,
+    scopes}`` (*wiki* is its ``kind``, ``global`` or ``repo``), or ``None`` for a stage-0 record, a record of another kind or a
+    version that is not active. The kinds named in *cards* are one line of at most *card_chars* characters (a skill's description,
+    a workflow's step count, a memory's summary), never their body; every other kind is whole. *keys*: the scope tags to list."""
+    tag_list = db._tags_of(conn, rid)
+    if f"{db.STAGE_PREFIX}0" in tag_list:
+        return None
+    if rid[:1] in ("R", "M"):
+        row = db.get_row(conn, rid)
+        if row is None:
+            return None
+        what = db.KIND_NAMES[row.kind]
+        source = row.source
+        lines = (_card(wiki, what, rid, tag_list, row.summary, source, card_chars) if what in cards
+                 else _block(wiki, what, rid, tag_list, row.summary, row.body, source))
+    elif rid[:1] == db.DOC_KIND:
+        if "status:active" not in tag_list or not (db.SKILL_TAG in tag_list or db.WORKFLOW_TAG in tag_list):
+            return None
+        doc = db.get_doc(conn, rid)
+        if doc is None:
+            return None
+        name, ver, what = _version_info(tag_list)
+        label = f"{what} {name} v{ver}".strip()
+        source = doc.source
+        if what in cards:
+            gist = _skill_description(doc.body) if what == "skill" else _steps(doc.body)
+            lines = _card(wiki, label, rid, tag_list, gist or doc.title, source, card_chars)
+        else:
+            lines = _block(wiki, label, rid, tag_list, doc.title, doc.body, source)
+    else:
+        return None
+    rev = hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()[:6]
+    return {"id": rid, "wiki": wiki, "type": what, "kind": lines[0].split("]")[0][1:], "rev": rev, "lines": lines,
+            "principle": "principle" in tag_list, "agent": bool(db.agent_label(source)), "scopes": [k for k in keys if k in tag_list]}
 
 
 def records_for(roots, scopes: Scopes, *, cards: bool = False) -> list[dict]:
@@ -612,42 +670,15 @@ def records_for(roots, scopes: Scopes, *, cards: bool = False) -> list[dict]:
                         found.add(rid)
             ids = sorted(found, key=lambda i: ("RMD".find(i[:1]), int(i[1:] or 0)))
             for rid in ids:
+                # a workflow is segmented: the one test of `workflow.applies`, so no service gets another's workflows
                 tag_list = db._tags_of(conn, rid)
-                if f"{db.STAGE_PREFIX}0" in tag_list:
+                if db.WORKFLOW_TAG in tag_list and not workflow.applies(
+                        tag_list, role=scopes.role, agent=scopes.agent, actions=scopes.actions,
+                        services=scopes.services, folders=scopes.folders):
                     continue
-                if rid[:1] in ("R", "M"):
-                    row = db.get_row(conn, rid)
-                    if row is None:
-                        continue
-                    kind_name = db.KIND_NAMES[row.kind]
-                    lines = (_card(wr.kind, kind_name, rid, tag_list, row.summary, row.source) if cards and row.kind == "M"
-                             else _block(wr.kind, kind_name, rid, tag_list, row.summary, row.body, row.source))
-                    what = kind_name
-                elif rid[:1] == db.DOC_KIND:
-                    if "status:active" not in tag_list or not (db.SKILL_TAG in tag_list or db.WORKFLOW_TAG in tag_list):
-                        continue
-                    # a workflow is segmented: the one test of `workflow.for_segment`, so no service gets another's workflows
-                    if db.WORKFLOW_TAG in tag_list and not workflow.applies(
-                            tag_list, role=scopes.role, agent=scopes.agent, actions=scopes.actions,
-                            services=scopes.services, folders=scopes.folders):
-                        continue
-                    doc = db.get_doc(conn, rid)
-                    if doc is None:
-                        continue
-                    name, ver, what = _version_info(tag_list)
-                    label = f"{what} {name} v{ver}".strip()
-                    if cards:
-                        gist = _skill_description(doc.body) if what == "skill" else _steps(doc.body)
-                        lines = _card(wr.kind, label, rid, tag_list, gist or doc.title, doc.source)
-                    else:
-                        lines = _block(wr.kind, label, rid, tag_list, doc.title, doc.body, doc.source)
-                else:
-                    continue
-                rev = hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()[:6]
-                src = row.source if rid[:1] in ("R", "M") else doc.source
-                out.append({"id": rid, "wiki": wr.kind, "type": what, "kind": lines[0].split("]")[0][1:], "rev": rev, "lines": lines,
-                            "root": str(wr.path), "principle": "principle" in tag_list, "agent": bool(db.agent_label(src)),
-                            "scopes": [k for k in keys if k in tag_list]})
+                rec = record_of(conn, wr.kind, rid, cards=CARD_KINDS if cards else frozenset(), keys=keys)
+                if rec is not None:
+                    out.append({**rec, "root": str(wr.path)})
         except sqlite3.Error:
             continue
         finally:
@@ -815,9 +846,8 @@ def fit(todo: Scopes, recs: list[dict], budget: int = HOOK_BUDGET) -> tuple[str,
         lines = [OPEN, head, *(texts[i] for i in sent)]
         if owed:
             keys = _uniq(k for i in owed for k in ordered[i]["scopes"])
-            flags = Scopes([k[len(db.ACTION_PREFIX):] for k in keys if k.startswith(db.ACTION_PREFIX)],
-                           [k[len(db.SERVICE_PREFIX):] for k in keys if k.startswith(db.SERVICE_PREFIX)],
-                           [k[len(db.FOLDER_PREFIX):] for k in keys if k.startswith(db.FOLDER_PREFIX)]).flags()
+            flags = Scopes(**{fam + "s": [k[len(prefix):] for k in keys if k.startswith(prefix)]
+                              for fam, prefix in FAMILIES.items()}).flags()
             if len(flags) > _CUT_FLAGS_MAX:
                 flags = flags[:_CUT_FLAGS_MAX].rsplit(" --", 1)[0]
             named = [f"{ordered[i]['wiki']}/{ordered[i]['id']}" for i in owed[:_CUT_IDS]]
@@ -894,11 +924,9 @@ def _todo(conn: sqlite3.Connection, session: str, scopes: Scopes) -> tuple[set[s
     (``again:`` mark) or still owes rules (``owed:`` mark) is part of every call until it is delivered whole."""
     done = {r[0] for r in conn.execute("SELECT key FROM s_scope WHERE session = ?", (session,))}
     again = [k.split(":", 1)[1] for k in sorted(done) if k.startswith((AGAIN, OWED))]
-    merged = Scopes(*(_uniq([*getattr(scopes, fam + "s"), *[k[len(prefix):] for k in again if k.startswith(prefix)]])
-                      for fam, prefix in FAMILIES.items()))
-    return done, Scopes([a for a in merged.actions if "scope:" + db.ACTION_PREFIX + a not in done],
-                        [v for v in merged.services if "scope:" + db.SERVICE_PREFIX + v not in done],
-                        [f for f in merged.folders if "scope:" + db.FOLDER_PREFIX + f not in done])
+    merged = {fam + "s": _uniq([*getattr(scopes, fam + "s"), *[k[len(prefix):] for k in again if k.startswith(prefix)]])
+              for fam, prefix in FAMILIES.items()}
+    return done, Scopes(**{name: [v for v in values if "scope:" + FAMILIES[name[:-1]] + v not in done] for name, values in merged.items()})
 
 
 def hook(data: dict) -> str:
@@ -966,7 +994,7 @@ def hook(data: dict) -> str:
 
 def _scopes_from_args(args) -> Scopes:
     return Scopes(list(args.action or []), list(args.service or []), list(args.folder or []), bool(getattr(args, "unscoped", False)),
-                  getattr(args, "role", None), getattr(args, "agent", None))
+                  list(getattr(args, "type", None) or []), getattr(args, "role", None), getattr(args, "agent", None))
 
 
 def run_scope(argv: list[str]) -> int:
@@ -991,6 +1019,7 @@ def run_scope(argv: list[str]) -> int:
     ld.add_argument("--action", action="append", choices=list(db.ACTIONS))
     ld.add_argument("--service", action="append")
     ld.add_argument("--folder", action="append")
+    ld.add_argument("--type", action="append", help="a record type (language, code, git ...)")
     ld.add_argument("--unscoped", action="store_true", help="the records that carry no scope tag (the ones no load brings)")
     ld.add_argument("--role", choices=list(db.ROLES), help="the role loading: a workflow bound to a role loads only for it")
     ld.add_argument("--agent", help="the agent loading: a workflow bound to an agent loads only for it")

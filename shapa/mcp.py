@@ -665,10 +665,10 @@ def tool_scope(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
         page = int(args.get("page") or 1)
     except (TypeError, ValueError):
         return {"error": "page is a number, 1 upward"}
-    scopes = scope.Scopes(many("action"), many("service"), many("folder"), args.get("unscoped") is True,
+    scopes = scope.Scopes(many("action"), many("service"), many("folder"), args.get("unscoped") is True, many("type"),
                           str(args.get("role") or "") or None, str(args.get("agent") or "") or None)
     if not scope.valid(scopes):
-        return {"error": f"name at least one scope: action (one of {', '.join(scope.db.ACTIONS)}), service or folder, a role or an agent, or unscoped: true"}
+        return {"error": f"name at least one scope: action (one of {', '.join(scope.db.ACTIONS)}), service, folder or type, a role or an agent, or unscoped: true"}
     return scope.load(config.wiki_roots(args.get("root") or cwd), scopes, page)
 
 
@@ -1216,7 +1216,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut (one marked [agent:NAME] was written by an agent): "
             "`action` (build, review, test, deploy, commit, research, write, plan), `service` (a service folder) and `folder` "
-            "(a repo-relative path; its parent folders are not added, name each) load the records tagged for them from the "
+            "(a repo-relative path; its parent folders are not added, name each) and `type` (what a record is about: language, "
+            "code, git, testing ... the operator's list) load the records tagged for them from the "
             "global and this repo's wiki. The result is paged: `pages` says how many, `page` picks one, and a `SCOPE MORE` line "
             "in the text names the next call. Call it when you start on an action or enter a folder, and for the next page; "
             "a harness with hooks delivers it by itself. `unscoped: true` lists the records that carry no scope tag, which no "
@@ -1228,6 +1229,7 @@ TOOLS: list[dict[str, Any]] = [
                 "action": {"type": ["string", "array"], "items": {"type": "string", "enum": ["build", "review", "test", "deploy", "commit", "research", "write", "plan"]}},
                 "service": {"type": ["string", "array"], "items": {"type": "string"}},
                 "folder": {"type": ["string", "array"], "items": {"type": "string"}},
+                "type": {"type": ["string", "array"], "items": {"type": "string"}},
                 "unscoped": {"type": "boolean"},
                 "role": {"type": "string", "enum": ["orchestrator", "subagent"]}, "agent": {"type": "string"},
                 "page": {"type": "integer"}, "root": {"type": "string"},

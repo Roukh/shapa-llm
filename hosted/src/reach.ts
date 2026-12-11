@@ -12,7 +12,7 @@
 
 import type { Device } from "./devices.js";
 import { ApiError } from "./errors.js";
-import { ACTION_PREFIX, FOLDER_PREFIX, LIMITS, NODE_TAG, PROJECT_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, isNodeAlias, normTags, type Kind } from "./records.js";
+import { ACTION_PREFIX, FOLDER_PREFIX, LIMITS, NODE_TAG, PROJECT_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, TYPE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, isNodeAlias, normTags, type Kind } from "./records.js";
 import type { Stored } from "./repo.js";
 import { BASELINE_TAG, DECISION_TAG, IDEA_TAG, LEARNING_PREFIXES, LEARNING_TAGS, bucketOf, hasBaseline, isResearchNote, isSystemTag } from "./tags.js";
 
@@ -122,7 +122,7 @@ const BASELINE_ENGINE_TAGS: ReadonlySet<string> = new Set([IDEA_TAG, DECISION_TA
  *  operator's `serves:` tag on a task is not an add); `held` is the record's tags before the write, [] for a create. */
 export function baselineKeepsEngineTags(d: Device, held: readonly string[], next: readonly string[], kind?: Kind): void {
   if (!isAgent(d)) return;
-  const bad = next.find((t) => !held.includes(t) && isSystemTag(t) && !BASELINE_ENGINE_TAGS.has(t) && !t.startsWith(PROJECT_PREFIX) && !t.startsWith(ACTION_PREFIX) && !t.startsWith(SERVICE_PREFIX) && !t.startsWith(FOLDER_PREFIX) && !((kind === "N" || kind === "R") && t === BASELINE_TAG));
+  const bad = next.find((t) => !held.includes(t) && isSystemTag(t) && !BASELINE_ENGINE_TAGS.has(t) && !t.startsWith(PROJECT_PREFIX) && !t.startsWith(ACTION_PREFIX) && !t.startsWith(SERVICE_PREFIX) && !t.startsWith(FOLDER_PREFIX) && !t.startsWith(TYPE_PREFIX) && !((kind === "N" || kind === "R") && t === BASELINE_TAG));
   if (bad !== undefined) throw new ApiError("forbidden", `this device does not set engine tags (${JSON.stringify(bad.slice(0, 40))}): only idea, decision, the task owner, one project, and action, service and folder scopes`);
   // An issue row is the learning loop's record: its counters and states (`soft`, `learned`, `repeat-of:` ...) are the
   // engine's, so an edit may not drop one either (a dropped `soft` would count a throwaway remark as a correction).

@@ -38,6 +38,8 @@ KNOWN: dict[str, tuple[str, ...]] = {
     "shell.writer_program": ("tool", "detail"),
     "shell.parse_error": ("detail",),
     "shell.too_deep": ("detail",),
+    "shell.repo_write": ("tool", "detail"),
+    "agent.main_edit": ("path", "agents"),
 }
 
 

@@ -28,7 +28,7 @@ from shapa import __version__, config, registry
 
 _SUBMODULES = (
     "bootstrap", "fetch", "capture", "save", "maintain", "heartbeat", "score",
-    "validate", "serve", "mcp", "upgrade", "get", "status", "commit", "update", "batch",
+    "validate", "serve", "mcp", "upgrade", "get", "status", "commit", "update", "services", "batch",
 )
 
 #: Docs shipped with the tool and installed into a wiki by ``shapa init``:
@@ -212,6 +212,9 @@ commands:
                  add NAME --scope S --body TEXT [--role R] [--agent A]
                  [--service S] [--folder P], edit NAME (a new version,
                  the old one kept), activate NAME
+  services [--json]
+                 the service folders of this repo: declared in its segments.toml
+                 ([[service]] name, folder) or derived from the checkout
   classify [--dry-run] [--json] [--scope global|repo|all]
                  give every rule, memory, skill and workflow the action,
                  service and folder scopes its text shows; an unclear one is

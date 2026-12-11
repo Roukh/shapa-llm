@@ -188,6 +188,21 @@ agent never made is `blocked`, not a pass. `replay-g1` grades the refusals from 
 hook process time per call; what an allowed call then does is not replayed. `--runs N --require-identical` works for it
 (see E1); `tests/guard/test_behavior_replay.py` runs `replay-g1` in the suite.
 
+### S1 (F46: segment starts)
+
+`python3 -m tests.behavior.run replay-s1 --runs 3 --require-identical [--code DIR]` replays the real hook commands, no
+model: a repo `orders` with two service folders (`api`, `worker`) and records for each, one repo rule with no service,
+one global `type:language` rule. It starts the orchestrator (`hook orchestrator-load --part 1..3`), then one subagent in
+each folder (`hook subagent-load --part 1..4` with `agent_id`), and sends a main-agent code edit, a planning-file edit
+and a subagent edit through `hook pretool` while both subagents are registered as running, then again after
+`hook subagent-end`. Graded from what the hooks printed and their exit codes: the orchestrator holds stage 0, the
+service list and the main set and none of a service's records; each subagent holds stage 0 and exactly its own service's
+set (every record, a skill as name and description only, nothing cut), no other service's, nothing of the main set; every
+hook output is under Claude Code's 10,000-character cap; the main agent's code edit is refused (exit 2) only while the
+subagents run, its planning-file edit and a subagent's own edit never. `--code DIR` runs the commands from another
+source tree (a clean extract of `origin/main`): every check on the new behavior must fail there.
+`SHAPA_BEHAVIOR=1 python -m pytest tests/behavior/test_graders_s1_selfcheck.py` shows each grader can fail.
+
 ## Grok Bots and Cursor (manual; not run from this machine)
 
 Nothing here starts those agents. The adapter prepares the world, you run the sessions, you bring back evidence.

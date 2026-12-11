@@ -8,7 +8,7 @@
 // text ever serves, and an edit of a stored stage:0 record is refused.
 
 import type { Device } from "./devices.js";
-import { ACTIONS, ACTION_PREFIX, AGENT_PREFIX, FOLDER_PREFIX, Invalid, LIMITS, MAX_SCOPE_TAGS, ROLES, ROLE_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
+import { ACTIONS, ACTION_PREFIX, AGENT_PREFIX, FOLDER_PREFIX, Invalid, LIMITS, MAX_SCOPE_TAGS, ROLES, ROLE_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, TYPE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
 import type { Repo, Stored } from "./repo.js";
 import { splitSkill } from "./skills.js";
 import {
@@ -81,6 +81,7 @@ function scopeProblem(tags: string[], c: TagCtx): string | null {
   const acts = [...new Set(tags.filter((t) => t.startsWith(ACTION_PREFIX)))];
   const svcs = [...new Set(tags.filter((t) => t.startsWith(SERVICE_PREFIX)))];
   const folders = [...new Set(tags.filter((t) => t.startsWith(FOLDER_PREFIX)))];
+  const types = [...new Set(tags.filter((t) => t.startsWith(TYPE_PREFIX)))];
   const named = [...new Set(tags.filter((t) => t.startsWith(WORKFLOW_PREFIX)))];
   const roles = [...new Set(tags.filter((t) => t.startsWith(ROLE_PREFIX)))];
   const agentTags = [...new Set(tags.filter((t) => t.startsWith(AGENT_PREFIX)))];
@@ -96,10 +97,13 @@ function scopeProblem(tags: string[], c: TagCtx): string | null {
       return `invalid folder tag ${JSON.stringify(t.slice(0, 40))}: a repo-relative path of letters, digits . _ - and / (no .. or . part, no leading or trailing slash), at most ${FOLDER_TAG_MAX} characters`;
     }
   }
-  for (const [fam, group] of [["action", acts], ["service", svcs], ["folder", folders]] as const) {
+  for (const t of types) {
+    if (t.length > FOLDER_TAG_MAX || !SERVICE_RE.test(t.slice(TYPE_PREFIX.length))) return `invalid type tag ${JSON.stringify(t.slice(0, 40))}: type:NAME, a slug of a-z, 0-9, . _ and -, up to 64`;
+  }
+  for (const [fam, group] of [["action", acts], ["service", svcs], ["folder", folders], ["type", types]] as const) {
     if (group.length > MAX_SCOPE_TAGS) return `a record carries at most ${MAX_SCOPE_TAGS} ${fam} tags`;
   }
-  if ((svcs.length || folders.length) && !stagedKind(c.kind, tags)) return "an action, service or folder scope applies to rules, memories, skill versions and workflows only";
+  if ((svcs.length || folders.length || types.length) && !stagedKind(c.kind, tags)) return "an action, service, folder or type scope applies to rules, memories, skill versions and workflows only";
   if (acts.length && !stagedKind(c.kind, tags) && c.kind !== "J" && c.kind !== "T") return "an action, service or folder scope applies to rules, memories, skill versions and workflows only (and an action to a job or task)";
   const isWorkflowDoc = c.kind === "D" && tags.includes(WORKFLOW_TAG);
   if (named.length && !(c.kind === "R" || c.kind === "M" || c.kind === "I" || isWorkflowDoc)) return "a workflow:NAME tag goes on a workflow document, or on a rule, memory or issue that names it";
