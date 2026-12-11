@@ -615,6 +615,23 @@ def test_e1_live_hook_wiring_gives_the_first_session_no_reaper_at_its_end(tmp_pa
     assert _json.loads(_json.dumps(cc.hook_settings(sb, True, r.E1_HOOKS)))     # serialisable, as written to disk
 
 
+def test_the_driver_wires_the_hooks_connect_writes_and_no_other_table(tmp_path):
+    import types
+
+    from shapa import connect, connectclaude
+
+    from .drivers import claude_code as cc
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sb = types.SimpleNamespace(root=tmp_path, bin=bin_dir, launcher=bin_dir / "shapa")
+    written = {c for groups in cc.hook_settings(sb, True)["hooks"].values() for g in groups for h in g["hooks"] for c in [h["command"]]}
+    wanted = {sp.command.replace("shapa ", f"{sb.launcher} ") for sp in connectclaude.table(connect.Ctx(connect.Opts()), False)
+              if " lifecycle " not in f" {sp.command} "}
+    assert written == wanted
+    assert any("remote sync" in c for c in written)  # the sync of the session start: the old hand-copied table had none
+
+
 def test_repeat_requires_identical_outcomes_across_runs(capsys):
     import types
 

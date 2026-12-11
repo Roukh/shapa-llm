@@ -125,7 +125,7 @@ Live commands for the three drivers (each runs in a fresh sandbox, never the ope
 
 The session is blank: `--setting-sources project --disable-slash-commands --strict-mcp-config`, the machine's
 CLAUDE.md files and auto-memory switched off, no resumed context. What a normal install adds is wired back from the
-sandbox only: the hooks of `install.sh`, the `shapa` MCP server, and shapa's own system prompt
+sandbox only: the hooks of `shapa connect`, the `shapa` MCP server, and shapa's own system prompt
 (`shapa harness` append text). Model `claude-sonnet-5-5`, closed stdin, `--max-turns`, `--max-budget-usd` per session,
 `--max-sessions` across the results directory.
 

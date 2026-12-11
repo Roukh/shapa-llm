@@ -76,6 +76,13 @@ def test_a_harness_is_detected_by_its_binary_or_its_config_folder(fake):
     assert all(r.action == "wired" for r in reports)
 
 
+def test_connect_reads_the_harness_tables_of_harness_py_and_keeps_none_of_its_own(fake):
+    assert all(h in harness.BINARIES for h in connect.HARNESSES)  # one table of binaries
+    assert connect.normalize("Qwen") == "qwen-code" and connect.normalize("claude") == "claude-code"  # one table of spellings
+    assert connect.CORE == harness.SUPPORTED
+    assert not hasattr(connect, "ALIASES") and not hasattr(connect, "BINARIES")
+
+
 def test_harness_names_are_checked_and_an_explicit_one_is_wired_even_when_not_detected(fake):
     reports, status = go(harnesses=["claude"])
     assert [r.harness for r in reports] == ["claude-code"] and status == 0

@@ -75,12 +75,16 @@ except ImportError:  # pragma: no cover
 ASSETS = Path(__file__).resolve().parent / "assets" / "prompts"
 
 HARNESSES = ("claude-code", "codex", "opencode", "gemini", "cursor")
-ALIASES = {"claude": "claude-code", "claudecode": "claude-code", "gemini-cli": "gemini"}
+#: Spellings and binaries of every harness shapa knows, the prompt-capable ones above and the tier-2 harnesses that
+#: ``shapa connect`` only gives hooks and MCP servers (``connect.TIER2``): the one table both read.
+ALIASES = {"claude": "claude-code", "claudecode": "claude-code", "gemini-cli": "gemini", "qwen": "qwen-code",
+           "droid": "factory-droid", "factory": "factory-droid", "copilot": "copilot-cli"}
 SUPPORTED = ("claude-code", "codex", "opencode", "gemini")
 MODES = ("append", "replace", "default")
 DEFAULT_MODE = "append"
 BINARIES = {"claude-code": "claude", "codex": "codex", "opencode": "opencode",
-            "gemini": "gemini", "cursor": "cursor-agent"}
+            "gemini": "gemini", "cursor": "cursor-agent", "qwen-code": "qwen", "factory-droid": "droid",
+            "copilot-cli": "copilot"}
 OPENCODE_AGENTS = ("build", "plan", "general", "explore")
 
 AGENT_NAME = "shapa"
@@ -169,20 +173,21 @@ def config_root(harness: str) -> Path:
     return Path.home() / ".cursor"
 
 
-def detected(harness: str) -> str | None:
-    """Where the harness binary is, or the config dir when only that exists."""
-    found = shutil.which(BINARIES[harness])
+def detected(harness: str, root=...) -> str | None:
+    """Where the harness binary is, or the config dir when only that exists (*root*, ``None`` for a harness with no
+    config folder of its own; by default ``config_root``)."""
+    found = shutil.which(BINARIES.get(harness, harness))
     if found:
         return found
-    root = config_root(harness)
-    return str(root) if root.is_dir() else None
+    root = config_root(harness) if root is ... else root
+    return str(root) if root is not None and root.is_dir() else None
 
 
-def normalize(name: str) -> str:
+def normalize(name: str, known=HARNESSES) -> str:
     n = ALIASES.get(name.strip().lower(), name.strip().lower())
-    if n not in HARNESSES:
+    if n not in known:
         raise HarnessError(f"unknown harness {name!r}",
-                           f"one of: {', '.join(HARNESSES)}, all")
+                           f"one of: {', '.join(known)}, all")
     return n
 
 

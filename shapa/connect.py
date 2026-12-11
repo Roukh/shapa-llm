@@ -59,13 +59,9 @@ MIN_MARKER = 4
 #: The modules whose import registers a wirer (see :func:`register`).
 WIRER_MODULES = ("connectclaude", "connectothers", "connectmcp", "connecthost")
 #: The harnesses connect knows, by the name ``--harness`` takes. The first four also take shapa's prompt (``harness.py``).
-CORE = ("claude-code", "codex", "opencode", "gemini")
+CORE = harness.SUPPORTED
 TIER2 = ("cursor", "qwen-code", "factory-droid", "copilot-cli")
-HARNESSES = CORE + TIER2
-ALIASES = {"claude": "claude-code", "claudecode": "claude-code", "gemini-cli": "gemini", "qwen": "qwen-code",
-           "droid": "factory-droid", "factory": "factory-droid", "copilot": "copilot-cli"}
-BINARIES = {"claude-code": "claude", "codex": "codex", "opencode": "opencode", "gemini": "gemini", "cursor": "cursor-agent",
-            "qwen-code": "qwen", "factory-droid": "droid", "copilot-cli": "copilot"}
+HARNESSES = CORE + TIER2  # their spellings and binaries are harness.ALIASES and harness.BINARIES
 ENV_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SPEC_DEFAULT = "shapa @ git+https://github.com/Roukh/shapa-llm.git"  # the core: hooks need no extra, and 60 s is the budget
 INSTALL_TIMEOUT = 300
@@ -155,11 +151,7 @@ class Wirer:
     id = ""
 
     def detected(self, ctx: "Ctx") -> str | None:
-        found = shutil.which(BINARIES.get(self.id, self.id))
-        if found:
-            return found
-        root = self.root()
-        return str(root) if root is not None and root.is_dir() else None
+        return harness.detected(self.id, self.root())
 
     def root(self) -> Path | None:
         return None
@@ -300,10 +292,10 @@ def legacy_markers(ctx: Ctx) -> list[str]:
 # --- harness detection and the shapa invocation ------------------------------------------------------------------
 
 def normalize(name: str) -> str:
-    n = ALIASES.get(name.strip().lower(), name.strip().lower())
-    if n not in HARNESSES:
-        raise ConnectError(f"unknown harness {name!r}", f"one of: {', '.join(HARNESSES)}")
-    return n
+    try:
+        return harness.normalize(name, HARNESSES)
+    except HarnessError:
+        raise ConnectError(f"unknown harness {name!r}", f"one of: {', '.join(HARNESSES)}") from None
 
 
 def repo_with_wiki(ctx: Ctx) -> Path | None:
