@@ -3,6 +3,8 @@
   shapa tool install NAME [--check]   install the pinned package of NAME (rea or browser) from the tool pack
   shapa tool status                   the pack, each tool, its pin and whether it is installed
   shapa tool rea                      the binary-analysis MCP server in a bubblewrap sandbox (stdio)
+  shapa tool browser -- ARGS...       the browser behind the launcher (policy, pinned config, safe environment)
+  shapa tool browser-check -- ARGS... would the launcher accept this command line? (exit 1 and the reason if not)
 
 The engine carries no pin: ``$SHAPA_TOOL_PACK`` (default ``~/.shapa/tool-pack``) holds them; see ``toolpack``.
 """
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 from shapa import toolpack
 
@@ -54,5 +57,20 @@ def main(argv: list[str] | None = None) -> int:
         from shapa import toolrea
 
         return toolrea.main(rest)
+    if sub == "browser":
+        from shapa import toolbrowser
+
+        return toolbrowser.main(rest)
+    if sub == "browser-check":
+        from shapa import envsecrets, toolbrowser
+
+        args = rest[1:] if rest[:1] == ["--"] else rest
+        cwd = Path.cwd()
+        reason = toolbrowser.check(args, path_problem=toolbrowser.path_policy(
+            [envsecrets.repo_root(cwd), toolpack.prefix("browser") / "downloads"], cwd))
+        if reason:
+            print(reason, file=sys.stderr)
+            return 1
+        return 0
     print(f"shapa tool: unknown subcommand '{sub}'\n\n{USAGE}", file=sys.stderr)
     return 2

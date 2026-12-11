@@ -1,0 +1,54 @@
+{
+  "_comment": "Policy of the browser tool as data: which verbs and options an agent may use through `shapa tool browser`, which environment variables reach it, and which paths it may read or write. A guard reads this file; nothing here is code. A verb or option not listed is refused until someone checks it.",
+  "verbs": [
+    "open", "goto", "navigate", "back", "forward", "reload", "close", "click", "dblclick", "type", "fill",
+    "press", "keyboard", "keydown", "keyup", "hover", "focus", "check", "uncheck", "select", "drag", "upload",
+    "download", "scroll", "scrollintoview", "wait", "screenshot", "pdf", "snapshot", "eval", "get", "is",
+    "find", "mouse", "set", "network", "cookies", "storage", "tab", "window", "frame", "dialog", "diff",
+    "trace", "profiler", "record", "console", "errors", "highlight", "inspect", "react", "vitals",
+    "pushstate", "addinitscript", "removeinitscript", "batch", "confirm", "deny", "session", "skills",
+    "install", "doctor", "profiles", "device", "state", "help"
+  ],
+  "operator_verbs": {
+    "connect": "attaches to another browser (the operator's own Chrome and its logins)",
+    "auth": "stores and replays credentials",
+    "chat": "hands the browser to another model through a gateway",
+    "clipboard": "reads and writes the host clipboard",
+    "stream": "serves the live session over a WebSocket",
+    "dashboard": "starts a local web server with its own AI chat",
+    "upgrade": "replaces the pinned install"
+  },
+  "operator_options": {
+    "--executable-path": "runs another binary as the browser",
+    "--args": "passes raw Chrome flags (some launch arbitrary commands)",
+    "--auto-connect": "attaches to the operator's running Chrome",
+    "--cdp": "attaches to another browser over CDP",
+    "--allow-file-access": "lets pages read local files",
+    "--config": "loads a config file in place of the pinned one",
+    "--proxy": "routes the session's traffic, logins included, through another server",
+    "--provider": "runs the session in a third-party cloud browser",
+    "-p": "runs the session in a third-party cloud browser"
+  },
+  "value_options": [
+    "--session", "--session-name", "--profile", "--state", "--headers", "--executable-path", "--extension",
+    "--init-script", "--enable", "--args", "--user-agent", "--proxy", "--proxy-bypass", "-p", "--provider",
+    "--device", "--screenshot-dir", "--screenshot-quality", "--screenshot-format", "--cdp", "--color-scheme",
+    "--download-path", "--max-output", "--allowed-domains", "--action-policy", "--confirm-actions", "--engine",
+    "--model", "--config"
+  ],
+  "read_options": ["--state", "--extension", "--init-script", "--action-policy", "--curl", "--baseline"],
+  "write_options": ["--screenshot-dir", "--download-path", "-o", "--output"],
+  "safe_env": [
+    "AGENT_BROWSER_SESSION", "AGENT_BROWSER_SESSION_NAME", "AGENT_BROWSER_HEADED", "AGENT_BROWSER_JSON",
+    "AGENT_BROWSER_ANNOTATE", "AGENT_BROWSER_DEBUG", "AGENT_BROWSER_DEFAULT_TIMEOUT", "AGENT_BROWSER_MAX_OUTPUT",
+    "AGENT_BROWSER_CONTENT_BOUNDARIES", "AGENT_BROWSER_IDLE_TIMEOUT_MS", "AGENT_BROWSER_COLOR_SCHEME",
+    "AGENT_BROWSER_SCREENSHOT_FORMAT", "AGENT_BROWSER_SCREENSHOT_QUALITY", "AGENT_BROWSER_NO_AUTO_DIALOG"
+  ],
+  "drop_env_prefixes": [
+    "AGENT_BROWSER_", "CHROME_", "CHROMIUM_", "PUPPETEER_", "PLAYWRIGHT_", "LD_", "DYLD_", "NODE_", "NPM_CONFIG_"
+  ],
+  "drop_env_names": [
+    "BASH_ENV", "ENV", "PYTHONSTARTUP", "PYTHONPATH", "PERL5OPT", "RUBYOPT",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"
+  ]
+}
