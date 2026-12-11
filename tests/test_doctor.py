@@ -165,6 +165,41 @@ class TestBrokenHarness(DoctorCase):
         self.assertIn("does not resolve", out)
 
 
+class TestCompoundHookCommand(DoctorCase):
+    """The snippet install.sh writes for the SessionStart hook: variable assignments, `command -v` guards, pipes."""
+
+    INSTALLED = ("in=$(cat); command -v shapa >/dev/null 2>&1 && printf '%s' \"$in\" | shapa remote sync --hook "
+                 ">/dev/null 2>&1; command -v shapa >/dev/null 2>&1 && printf '%s' \"$in\" | "
+                 "SHAPA_SERVE_AUTOSTART=1 shapa bootstrap; exit 0")
+
+    def on_path(self):
+        self.fake_shapa()
+        return mock.patch.dict(os.environ, {"PATH": str(self.tmp / "bin") + os.pathsep + os.environ.get("PATH", "")})
+
+    def test_the_installed_session_start_snippet_resolves_when_shapa_is_on_path(self):
+        with self.on_path():
+            self.assertTrue(status._resolves(self.INSTALLED))
+
+    def test_the_installed_snippet_does_not_resolve_without_shapa(self):
+        with mock.patch.dict(os.environ, {"PATH": str(self.tmp / "empty")}):
+            self.assertFalse(status._resolves(self.INSTALLED))
+
+    def test_a_missing_shapa_path_in_a_later_pipe_stage_is_not_accepted(self):
+        cmd = ("in=$(cat); command -v shapa >/dev/null 2>&1 && printf '%s' \"$in\" | shapa remote sync --hook; "
+               "printf '%s' \"$in\" | /nonexistent/shapa bootstrap; exit 0")
+        with self.on_path():
+            self.assertFalse(status._resolves(cmd))
+
+    def test_doctor_accepts_the_installed_snippet(self):
+        self.create_global_wiki()
+        self.create_repo_wiki()
+        self.wire_claude_hook(self.INSTALLED)
+        with self.on_path():
+            code, out = self.run_doctor()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("does not resolve", out)
+
+
 class TestJsonShape(DoctorCase):
     def test_json_report_has_the_new_sections(self):
         self.create_global_wiki()

@@ -111,8 +111,13 @@ def checkout(tmp_path):
 def make_ctx(cwd, runner=None, *, environ=None, interactive=False, found=("uv", "npx", "node", "bash", "jq", "shapa"),
              confirm=True, exec_calls=None):
     env = {"PATH": "/usr/bin", **(environ or {})}
+    now = {"t": 0.0}
+
+    def sleep(seconds):  # the poll never really waits: the fake clock moves instead
+        now["t"] += seconds
+
     ctx = update.Ctx(update.Opts(), Path(cwd), update.Redactor(env), runner=runner or good_runner(),
-                     environ=env, interactive=interactive,
+                     environ=env, interactive=interactive, sleep=sleep, clock=lambda: now["t"],
                      which=lambda n: f"/fake/bin/{n}" if n in found else None,
                      prompt_secret=lambda label: None, confirm=lambda q: confirm,
                      exec_fn=(lambda exe, argv, e: exec_calls.append((exe, argv, e))) if exec_calls is not None
@@ -132,13 +137,20 @@ def report(capsys):
 
 @pytest.fixture
 def fake_transport(monkeypatch):
-    """The hosted API: GET /admin/totp answers from ``state``; every request is kept."""
-    state = {"enrolled": True, "pending": False, "key_configured": True, "seen": []}
+    """The hosted API: GET /admin/totp answers from ``state``; every request is kept. ``enroll_open`` is a bool, or
+    a function of the number of status reads so far (a rollout that takes a while); None from it is a 503."""
+    state = {"enrolled": True, "pending": False, "key_configured": True, "enroll_open": True, "seen": []}
 
     def transport(method, url, headers, body, timeout):
         state["seen"].append((method, url, dict(headers)))
         if method == "GET" and url.endswith("/admin/totp"):
-            return 200, {}, json.dumps({k: state[k] for k in ("enrolled", "pending", "key_configured")}).encode()
+            state["reads"] = state.get("reads", 0) + 1
+            flag = state["enroll_open"]
+            body = {k: state[k] for k in ("enrolled", "pending", "key_configured")}
+            body["enroll_open"] = flag(state["reads"]) if callable(flag) else flag
+            if body["enroll_open"] is None:
+                return 503, {}, b'{"error":{"code":"unavailable","message":"rolling over"}}'
+            return 200, {}, json.dumps(body).encode()
         return 404, {}, b"{}"
 
     monkeypatch.setattr(remote, "TRANSPORT", transport)
@@ -581,6 +593,63 @@ def test_enrolment_opens_the_window_runs_the_enrol_at_the_terminal_and_closes_it
     assert enrol["capture"] is False and enrol["argv"][-2:] == ["--url", TRANSPORT_URL]
     assert OWNER not in " ".join(enrol["argv"]) and enrol["env"][update.OWNER_KEY] == OWNER
     assert "enrolment window closed" in res.details
+
+
+def test_enrolment_waits_until_the_worker_reports_the_window_open(checkout, fake_transport):
+    # read 1 is the second-factor check; the rollout shows open on the 3rd read after the deploy; read 5 follows the close
+    fake_transport.update(enrolled=False, enroll_open=lambda n: n >= 4)
+    runner = good_runner()
+    ctx = enrol_ctx(checkout, runner)
+    slept: list = []
+    real = ctx.sleep
+    ctx.sleep = lambda s: (slept.append(s), real(s))
+    res = update.step_worker(ctx)
+    assert res.status == "done", res.reason
+    assert fake_transport["reads"] == 5 and slept == [update.WINDOW_POLL_S] * 2
+    assert runner.index("enroll") > runner.index("deploy", "--var")
+    assert runner.count("enroll") == 1 and "enrolment window reported open" in " ".join(res.details)
+    assert len(deploys(runner)) == 3 and "--var" not in deploys(runner)[-1]
+
+
+def test_a_window_the_worker_never_reports_open_fails_without_enrolling_and_still_closes(checkout, fake_transport):
+    fake_transport.update(enrolled=False, enroll_open=False)
+    runner = good_runner()
+    res = update.step_worker(enrol_ctx(checkout, runner))
+    assert res.status == "failed"
+    assert "did not report the enrolment window open within 90 s" in res.reason
+    assert runner.count("enroll") == 0
+    assert len(deploys(runner)) == 3 and "--var" not in deploys(runner)[-1]  # the close deploy still ran
+    assert "enrolment window closed" in res.details
+    assert fake_transport["reads"] <= 3 + update.WINDOW_WAIT_S // update.WINDOW_POLL_S  # bounded: first, the wait, the last
+
+
+def test_a_failing_status_read_during_the_rollout_is_waited_out_not_fatal(checkout, fake_transport):
+    def flaky(n):
+        if n in (2, 3):
+            return None  # the Worker answers 503 while it rolls over
+        return n >= 4
+
+    fake_transport.update(enrolled=False, enroll_open=flaky)
+    runner = good_runner()
+    res = update.step_worker(enrol_ctx(checkout, runner))
+    assert res.status == "done", res.reason
+    assert fake_transport["reads"] == 5 and runner.count("enroll") == 1
+
+
+def test_the_owner_key_never_reaches_a_poll_url_argv_or_the_reported_reason(checkout, fake_transport):
+    fake_transport.update(enrolled=False, enroll_open=False)
+    runner = good_runner()
+    res = update.step_worker(enrol_ctx(checkout, runner))
+    assert OWNER not in res.reason and OWNER not in " ".join(res.details)
+    assert all(OWNER not in " ".join(a) for a in runner.argvs())
+    assert all(OWNER not in url for _, url, _ in fake_transport["seen"])
+
+
+def test_a_window_still_reported_open_after_the_close_is_noted_not_failed(checkout, fake_transport):
+    fake_transport.update(enrolled=False, enroll_open=True)  # the old version keeps answering for a while
+    res = update.step_worker(enrol_ctx(checkout, good_runner()))
+    assert res.status == "done", res.reason
+    assert any("may take a minute to close" in d for d in res.details)
 
 
 @pytest.mark.parametrize("failure", ["open-deploy", "enrol-exit", "enrol-raises"])

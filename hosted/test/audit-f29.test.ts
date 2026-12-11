@@ -168,6 +168,19 @@ describe("M3: the second factor is enrolled only inside a window the Worker's ow
     await setEnrol(undefined);
   });
 
+  it("reports the window in the status answer, true only for exactly open, so `shapa update` can wait for the rollout", async () => {
+    for (const v of [undefined, "", "closed", "1", "OPEN", "open "]) {
+      await setEnrol(v);
+      expect((await send("GET", "/admin/totp", { token: OWNER })).body.enroll_open, String(v)).toBe(false);
+    }
+    await setEnrol("open");
+    const r = await send("GET", "/admin/totp", { token: OWNER });
+    expect(r.body.enroll_open).toBe(true);
+    expect(Object.keys(r.body).sort()).toEqual(["enroll_open", "enrolled", "key_configured", "pending"]); // still no seed
+    expect((await send("GET", "/admin/totp", {})).status).toBe(401);
+    await setEnrol(undefined);
+  });
+
   it("never overwrites a pending seed without the window, and confirming needs no window", async () => {
     await sql((s) => s.exec(`DELETE FROM totp`));
     await setEnrol("open");
