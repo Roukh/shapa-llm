@@ -159,6 +159,8 @@ BUDGET_CALLS = [
     ("git push", "Bash", {"command": "git push origin HEAD"}, "repeat", None),
     ("fetch the docs", "WebFetch", {"url": "https://example.com/docs"}, "deliver", "action:research"),
     ("curl health probe again", "Bash", {"command": "curl -s http://localhost:8787/health"}, "readonly", None),
+    ("git status after the fetch", "Bash", {"command": "git status"}, "readonly", None),
+    ("gh pr checks 47 once more", "Bash", {"command": "gh pr checks 47"}, "readonly", None),
 ]
 
 

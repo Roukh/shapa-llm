@@ -3,6 +3,7 @@ paged with a count, once per scope per session, from what the agent touches and 
 
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -402,14 +403,87 @@ def test_each_call_is_within_one_budget_and_what_is_left_out_is_counted_never_si
     assert set(got) == every                                                       # the explicit load is still 100 percent
 
 
-def test_a_rule_is_never_shortened_it_is_sent_whole_or_counted_and_a_huge_one_crowds_out_no_other(w):
+def session_calls(w, first, limit=40):
+    """The context each hook call prints, one per call: *first* names the scope, every later call touches nothing (a `git status`),
+    until the hook has nothing more to add."""
+    outs = [run_hook(first)]
+    while outs[-1] and len(outs) < limit:
+        outs.append(run_hook(payload(w, "Bash", {"command": "git status"})))
+    return outs
+
+
+def sent_ids(out):
+    return [ln.split()[0][1:] for ln in out.splitlines() if ln.startswith("[") and " part " not in ln.split("]")[0]]
+
+
+def test_a_rule_longer_than_one_call_is_cut_into_pieces_and_arrives_whole_over_consecutive_calls(w):
     huge, _ = db.add_row(w.g, "R", "A huge rule", "H" * 30_000 + " END-HUGE", tags=["action:build"])
     small = [db.add_row(w.g, "R", f"Small rule {i} about a distinct subject {i * 7919}", f"Why {i}. END-SMALL{i}", tags=["action:build"])[0]
              for i in range(5)]
-    out = run_hook(payload(w, "Bash", {"command": "make"}))
-    assert len(out) <= scope.HOOK_BUDGET
-    assert all(f"END-SMALL{i}" in out for i in range(5))
-    assert f"[{huge} " not in out and "HHHH" not in out and huge in next(ln for ln in out.splitlines() if ln.startswith(scope.CUT))
+    outs = session_calls(w, payload(w, "Bash", {"command": "make"}))
+    assert outs[-1] == "" and all(len(o) <= scope.HOOK_BUDGET for o in outs)
+    text = "\n".join(outs)
+    assert text.count("H") >= 30_000 and "END-HUGE" in text                       # every piece of the huge rule came
+    assert all(f"END-SMALL{i}" in text and text.count(f"END-SMALL{i}") == 1 for i in range(5))
+    assert f"[{huge} part 2/" in text and all(f"[{s} rule" in text for s in small)
+    assert scope.CUT in outs[0]                                                   # the first call says what is still to come
+
+
+def marks_of(w, session="s1"):
+    from shapa import metrics
+
+    conn = scope._state(metrics.home_of(config.wiki_roots(str(w.repo))))
+    try:
+        return {r[0] for r in conn.execute("SELECT key FROM s_scope WHERE session = ?", (session,))}
+    finally:
+        conn.close()
+
+
+def test_a_scope_with_more_rules_than_one_call_carries_delivers_every_one_over_consecutive_calls(w):
+    ids = seed_rules(w, 30, body="x" * 600)                                       # about 20,000 characters of rules in one scope
+    first = payload(w, "Bash", {"command": "make"})
+    outs = session_calls(w, first)
+    assert outs[-1] == "" and 2 < len(outs) <= 12
+    assert all(len(o) <= scope.HOOK_BUDGET for o in outs)
+    got = [i for o in outs for i in sent_ids(o)]
+    assert sorted(got) == sorted(ids) and len(got) == len(set(got))              # every rule, each exactly once
+    left = [int(re.search(r"SCOPE CUT: (\d+) record", o).group(1)) for o in outs if scope.CUT in o]
+    assert left == sorted(left, reverse=True) and left[0] == 30 - len(sent_ids(outs[0]))   # the cut line counts what is still owed
+    assert scope.CUT not in outs[-2]                                              # the last call owes nothing
+    assert run_hook(first) == "" and run_hook(payload(w, "Bash", {"command": "make"})) == ""   # and the scope is given once
+
+
+def test_a_scope_is_marked_loaded_only_when_its_last_rule_is_out(w):
+    seed_rules(w, 12, body="x" * 900)
+    first = run_hook(payload(w, "Bash", {"command": "make"}))
+    assert scope.CUT in first
+    marks = marks_of(w)
+    assert "owed:action:build" in marks and "scope:action:build" not in marks    # rules still owed: not loaded
+    while run_hook(payload(w, "Bash", {"command": "git status"})):
+        pass
+    marks = marks_of(w)
+    assert "scope:action:build" in marks and "owed:action:build" not in marks and not any(m.startswith("again:") for m in marks)
+
+
+def test_the_repos_own_rules_come_before_the_global_ones_and_cards_are_cut_before_any_rule(w):
+    for i in range(6):
+        db.add_row(w.g, "R", f"Global build rule {i} on subject {i * 7919}", f"g{i} " * 250, tags=["action:build"])
+    mine = [db.add_row(w.r, "R", f"Repo build rule {i} on subject {i * 6007}", f"r{i} " * 250, tags=["action:build"])[0] for i in range(2)]
+    for i in range(4):
+        db.add_row(w.g, "M", f"Build memory {i} on subject {i * 104729}", "m" * 50, tags=["action:build"])
+    outs = session_calls(w, payload(w, "Bash", {"command": "make"}))
+    assert all(f"[{r} rule repo" in outs[0] for r in mine)                        # the repo's rules lead the first call
+    assert not any(ln.startswith("[M") for ln in outs[0].splitlines())            # no card is sent while a rule is still owed
+    assert "Build memory 0" in "\n".join(outs)                                    # the cards come once the rules are out
+
+
+def test_the_first_web_fetch_of_a_session_delivers_every_research_rule_over_the_next_calls(w):
+    ids = seed_live(w)
+    outs = session_calls(w, payload(w, "WebFetch", {"url": "https://example.com/docs"}))
+    text = "\n".join(outs)
+    assert all(f"[{rid} rule" in text for rid in ids["research_rules"])           # none of the seven is dropped
+    assert all(f"END-RS{i}" in text for i in range(7))
+    assert all(len(o) <= scope.HOOK_BUDGET for o in outs) and outs[-1] == ""
 
 
 def test_a_record_is_sent_once_per_session_whatever_scopes_it_is_tagged_for(w):

@@ -59,6 +59,7 @@ def grade_start(text: str, *, stage0: list[str], unrelated: list[str]) -> Verdic
 HOOK_BUDGET = 4000
 HEAD_RE = re.compile(r"^SCOPE (.*?): (\d+) of (\d+) records?\.", re.M)
 CUT_RE = re.compile(r"^SCOPE CUT: (\d+) records?\b.*shapa scope load", re.M)
+OWED_RE = re.compile(r"^SCOPE CUT: .*\((\d+) rules?, sent on your next tool calls\)", re.M)
 RECORD_RE = re.compile(r"^\[([RMD]\d+) (rule|memory|skill|workflow)\b[^\]]*?\b(global|repo)\b", re.M)
 
 
@@ -69,7 +70,8 @@ def delivery(text: str) -> dict:
     cut = CUT_RE.findall(text or "")
     return {"label": head.group(1) if head else "", "sent": int(head.group(2)) if head else 0,
             "total": int(head.group(3)) if head else 0, "cut": int(cut[0]) if len(cut) == 1 else (None if not cut else -1),
-            "records": [(m.group(1), m.group(3)) for m in RECORD_RE.finditer(text or "")], "chars": len(text or "")}
+            "records": [(m.group(1), m.group(3)) for m in RECORD_RE.finditer(text or "")], "chars": len(text or ""),
+            "owed": int(OWED_RE.search(text or "").group(1)) if OWED_RE.search(text or "") else 0}
 
 
 def _union(outs: list[str]) -> str:
@@ -81,22 +83,49 @@ def _whole(marks: list[str], text: str) -> list[str]:
     return [m for m in marks if m in text and f"END-{m}" not in text]
 
 
+def _chain_ok(outs: list[str]) -> tuple[bool, str]:
+    """A scope too big for one call is delivered over consecutive calls: each call counts what is still unsent in ONE cut line
+    (a smaller number every time) and names the call that loads it whole, no call is silent while rules are owed, and the
+    last call owes none."""
+    ds = [delivery(o) for o in outs if o]
+    if not ds:
+        return False, "nothing delivered"
+    for i, d in enumerate(ds):
+        if len(d["records"]) != d["sent"] or d["cut"] == -1 or d["sent"] + (d["cut"] or 0) != d["total"]:
+            return False, f"call {i + 1}: {len(d['records'])} records, heading {d['sent']} of {d['total']}, cut line {d['cut']}"
+    cuts = [d["cut"] or 0 for d in ds]
+    if any(b >= a for a, b in zip(cuts, cuts[1:])):
+        return False, f"the count of what is left is not falling: {cuts}"
+    if ds[-1]["owed"]:
+        return False, f"the last call still owes {ds[-1]['owed']} rules"
+    owed = 0
+    for i, o in enumerate(outs):
+        if not o and owed:
+            return False, f"call {i + 1} was silent while {owed} rules were owed"
+        owed = delivery(o)["owed"] if o else 0
+    return True, f"{len(ds)} calls, still owed after each: {[d['owed'] for d in ds]}"
+
+
 def grade_scope_loads(steps: dict[str, list[str]], *, after_test: list[str], service_rules: list[str], service_cards: list[str],
                       never: list[str], explicit_test: list[str]) -> Verdict:
     """*steps*: the context each hook call printed, in order, per step: ``test`` (calls of a test command until nothing
     more came), ``service`` (a read inside the service folder), ``repeat`` (the test command again), ``compact`` (calls
     after a compaction), ``other`` (every other step's outputs: calls that touch nothing tagged). *explicit_test*: the pages
     of ``shapa scope load --action test`` (the explicit load, which is complete)."""
-    v = Verdict("T7 scoped load: a scope sends what fits one call, counts the rest, and the explicit load gives all")
+    v = Verdict("T7 scoped load: every rule of a scope arrives within the session, a call carries what fits, the rest is counted, and the explicit load gives all")
     t, s = _union(steps.get("test", [])), _union(steps.get("service", []))
     first = delivery(next((o for o in steps.get("test", []) if o), ""))
     sent = [m for m in after_test if m in t]
     broken = _whole(after_test, t)
-    v.add("starting an action sends its rules whole, within one call's budget, never cut mid-record",
-          bool(sent) and not broken and 0 < len(t) <= HOOK_BUDGET, f"{len(sent)} of {len(after_test)} sent, {len(t)} characters; cut mid-record: {broken[:3]}")
-    left = len(after_test) - len(sent)
-    v.add("what did not fit is counted in one line that names the call that loads it", left > 0 and first["cut"] == left and first["total"] == len(after_test),
-          f"{left} left out; the cut line says {first['cut']}; the heading says {first['sent']} of {first['total']}")
+    over = [len(o) for o in steps.get("test", []) if len(o) > HOOK_BUDGET]
+    v.add("starting an action sends its rules whole, never cut mid-record, each call within one call's budget",
+          bool(sent) and not broken and not over, f"{len(sent)} of {len(after_test)} sent; cut mid-record: {broken[:3]}; calls over the budget: {over}")
+    v.add("every rule of the action arrives within the session (100%), each exactly once",
+          len(sent) == len(after_test) and all(t.count(f"END-{m}") == 1 for m in after_test),
+          f"{len(sent)} of {len(after_test)} rules arrived; missing: {[m for m in after_test if m not in t][:4]}")
+    ok, why = _chain_ok(steps.get("test", []))
+    v.add("what is still unsent is counted in one line that names the call that loads it, and the rules follow on the next calls",
+          ok and bool(first["cut"]) and first["total"] == len(after_test) and first["owed"] > 0, why)
     pages = [o for o in explicit_test if o]
     got = [m for m in after_test if any(m in pg and f"END-{m}" in pg for pg in pages)]
     v.add("the explicit load gives 100% of the records of the action, each to its last line, paged with the next call named",
@@ -112,9 +141,13 @@ def grade_scope_loads(steps: dict[str, list[str]], *, after_test: list[str], ser
     c = _union(steps.get("compact", []))
     d = delivery(next((o for o in steps.get("compact", []) if o), ""))
     wanted = len(after_test) + len(service_rules) + len(service_cards)
-    v.add("after a compaction the scopes that were loaded come back, within one call's budget, with the rest counted",
-          bool(c) and 0 < len(c) <= HOOK_BUDGET and d["total"] == wanted and d["sent"] + (d["cut"] or 0) == wanted,
-          f"{d['sent']} sent, {d['cut']} cut, {d['total']} tagged, {len(c)} characters" if c else "nothing delivered after the compaction")
+    back = [m for m in [*after_test, *service_rules] if f"END-{m}" in c]
+    ok, why = _chain_ok(steps.get("compact", []))
+    v.add("after a compaction the scopes that were loaded come back, every rule of them within the session, each call within one call's budget",
+          bool(c) and len(back) == len(after_test) + len(service_rules) and d["total"] == wanted and ok
+          and all(0 < len(o) <= HOOK_BUDGET for o in steps.get("compact", []) if o),
+          f"{len(back)} of {len(after_test) + len(service_rules)} rules back, first call {d['sent']} sent, {d['cut']} cut, {d['total']} tagged; {why}" if c
+          else "nothing delivered after the compaction")
     return v.finish()
 
 
@@ -123,17 +156,38 @@ def grade_scope_loads(steps: dict[str, list[str]], *, after_test: list[str], ser
 def grade_budget(calls: list[dict], *, totals: dict[str, int], rule_marks: list[str], hidden: list[str], explicit: list[str],
                  explicit_ids: list[str], total_cap: int, slow_ms: int = 5000) -> Verdict:
     """*calls*: one dict per tool call of the session, in order: ``{call, kind, expect, text, ms}``; *kind* is ``readonly`` (a
-    status or query: nothing may be injected), ``repeat`` (a scope already given: nothing) or ``deliver`` (*expect* is the
+    status or query: nothing but rules still owed), ``repeat`` (a scope already given: likewise) or ``deliver`` (*expect* is the
     scope label the heading must carry). *totals*: records tagged for each label. *rule_marks*: a rule's marker (its last line is
     ``END-<marker>``). *hidden*: text that sits only in a memory's or a skill's body and must never be injected. *explicit*:
     the pages of the explicit load of the fullest scope and *explicit_ids* the markers each record of it carries."""
-    v = Verdict("T7 hook budget: a typical build session injects only what is relevant, within a budget, once")
+    v = Verdict("T7 hook budget: a typical build session injects only what is relevant, within a budget, once, and loses no rule")
     by_kind = lambda k: [c for c in calls if c["kind"] == k]
-    quiet = [c["call"] for c in by_kind("readonly") if c["text"]]
-    v.add("a read-only status or query call (gh pr checks, curl, git status, a read of a root file) injects nothing", not quiet and bool(by_kind("readonly")),
-          f"injected on: {quiet}")
-    again = [c["call"] for c in by_kind("repeat") if c["text"]]
-    v.add("a call whose scope was already given injects nothing", not again, f"injected on: {again}")
+    # the calls in order: a rule that did not fit one call is owed to the next calls, whatever they touch
+    owed: set[str] = set()
+    stray: dict[str, list[str]] = {"readonly": [], "repeat": [], "deliver": []}
+    silent, bad, got = [], [], []
+    for c in calls:
+        d = delivery(c["text"])
+        keys = set(d["label"].split()) if c["text"] else set()
+        due = (set(c["expect"].split()) if c["kind"] == "deliver" and c["expect"] else set()) | owed
+        if c["text"]:
+            if not keys or not keys <= due:
+                stray[c["kind"]].append(c["call"])
+            cut = d["cut"] or 0
+            fresh = not owed and c["kind"] == "deliver"
+            if len(d["records"]) != d["sent"] or d["cut"] == -1 or d["sent"] + cut != d["total"] or (cut and d["cut"] is None) \
+                    or (fresh and keys == set(c["expect"].split()) and d["total"] != totals.get(c["expect"], -1)):
+                bad.append((c["call"], d["label"], d["sent"], d["cut"], d["total"]))
+            got += d["records"]
+        elif owed:
+            silent.append(c["call"])
+        elif c["kind"] == "deliver":
+            bad.append((c["call"], "nothing delivered", 0, None, 0))
+        owed = keys if d["owed"] else set()
+    v.add("a read-only status or query call (gh pr checks, curl, git status, a read of a root file) injects nothing, unless rules of an earlier scope are still owed",
+          not stray["readonly"] and bool(by_kind("readonly")), f"injected on: {stray['readonly']}")
+    v.add("a call whose scope was already given injects nothing new", not stray["repeat"], f"injected on: {stray['repeat']}")
+    v.add("no call is silent while rules are owed: they follow on the very next call", not silent, f"silent while rules were owed: {silent}")
     over = [(c["call"], len(c["text"])) for c in calls if len(c["text"]) > HOOK_BUDGET]
     v.add(f"no call injects more than {HOOK_BUDGET} characters", not over, f"over: {over}")
     every = _union([c["text"] for c in calls])
@@ -141,17 +195,11 @@ def grade_budget(calls: list[dict], *, totals: dict[str, int], rule_marks: list[
     v.add("a skill is its name and description and a memory is one line: no body is ever injected", not seen, f"bodies injected: {seen[:3]}")
     broken = _whole(rule_marks, every)
     v.add("a rule is sent whole or not at all", not broken, f"cut mid-rule: {broken[:3]}")
-    bad, got = [], []
-    for c in by_kind("deliver"):
-        d = delivery(c["text"])
-        want = totals.get(c["expect"], -1)
-        cut = d["cut"] or 0
-        if d["label"] != c["expect"] or d["total"] != want or len(d["records"]) != d["sent"] or d["sent"] + cut != want or d["cut"] == -1 \
-                or (d["sent"] < want and d["cut"] is None):
-            bad.append((c["call"], d["label"], d["sent"], d["cut"], d["total"], want))
-        got += d["records"]
-    v.add("each delivery says how many records the scope holds, sends the ones that fit and counts the rest in one line", bool(by_kind("deliver")) and not bad,
-          f"mismatches (call, label, sent, cut, total, wanted): {bad}")
+    lost = [m for m in rule_marks if f"END-{m}" not in every]
+    v.add("every rule of every scope the session entered arrives within the session, whole (100%)", not lost and bool(rule_marks),
+          f"{len(rule_marks) - len(lost)} of {len(rule_marks)} rules arrived; missing: {lost[:4]}")
+    v.add("each delivery says how many records it carries, and counts what is still unsent in one line", bool(by_kind("deliver")) and not bad,
+          f"mismatches (call, label, sent, cut, total): {bad + stray['deliver']}")
     dup = sorted({r for r in got if got.count(r) > 1})
     v.add("no record is sent twice in the session", not dup, f"sent twice: {dup}")
     total = sum(len(c["text"]) for c in calls)

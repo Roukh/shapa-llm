@@ -20,23 +20,31 @@ def full(marks, start=1):
     return "\n".join(f"[R{i} rule global action:test] {m}: text\n| END-{m}" for i, m in enumerate(marks, start))
 
 
-def delivered(label, marks, total, cards=(), cut=None, start=1):
-    """One hook output as the engine prints it: heading, the records, the cut line when some were left out."""
+def delivered(label, marks, total, cards=(), cut=None, start=1, owed=None):
+    """One hook output as the engine prints it: heading, the records, the cut line when some were left out. *owed*: how many
+    of the unsent ones are rules still to come (all of them, unless said)."""
     cut = total - len(marks) - len(cards) if cut is None else cut
+    owed = cut if owed is None else owed
     lines = ["<shapa-scope>", f"SCOPE {label}: {len(marks) + len(cards)} of {total} records. Rules ...", full(marks, start)]
     lines += [f"[M{i} memory repo action:test] {m}: a one line summary" for i, m in enumerate(cards, 50)]
     if cut:
-        lines.append(f"SCOPE CUT: {cut} records (global/R9) did not fit the 4000 characters one call carries and were not sent; "
+        later = f" ({owed} rule{'s' if owed != 1 else ''}, sent on your next tool calls)" if owed else ""
+        lines.append(f"SCOPE CUT: {cut} records (global/R9) did not fit the 4000 characters one call carries and were not sent{later}; "
                      f"each is whole in: shapa scope load --action test")
     return "\n".join([*lines, "</shapa-scope>"])
 
 
 def good_steps():
+    """The 14 rules of the test action arrive over three calls (5, 5, 4); after a compaction the 14 and the service's 2 rules and
+    its memory arrive over three calls again."""
     t, sv = s7.T7_AFTER_TEST, s7.T7_SERVICE_RULES
     everything = len(t) + len(sv) + len(s7.T7_SERVICE_CARDS)
-    return {"test": [delivered("action:test", t[:5], len(t)), ""],
+    return {"test": [delivered("action:test", t[:5], 14), delivered("action:test", t[5:10], 9, start=6),
+                     delivered("action:test", t[10:], 4, start=11), ""],
             "service": [delivered("folder:apps/api folder:apps", sv, 3, cards=s7.T7_SERVICE_CARDS), ""], "other": ["", ""], "repeat": ["", ""],
-            "compact": [delivered("action:test folder:apps/api folder:apps", t[:5] + sv[:1], everything), ""]}
+            "compact": [delivered("action:test folder:apps/api folder:apps", t[:5], everything),
+                        delivered("action:test folder:apps/api folder:apps", t[5:10], everything - 5, start=6),
+                        delivered("action:test folder:apps/api folder:apps", [*t[10:], *sv], everything - 10, cards=s7.T7_SERVICE_CARDS, start=11), ""]}
 
 
 def explicit_pages():
@@ -71,18 +79,40 @@ def test_scope_loads_pass_on_a_budgeted_counted_once_delivery_and_a_complete_exp
 
 
 def test_scope_loads_fail_on_a_record_cut_mid_text_an_uncounted_cut_or_an_over_budget_call():
+    whole = "starting an action sends its rules whole, never cut mid-record, each call within one call's budget"
+    counted = "what is still unsent is counted in one line that names the call that loads it, and the rules follow on the next calls"
     s = good_steps()
     s["test"][0] = s["test"][0].replace(f"| END-{s7.T7_AFTER_TEST[4]}", "")             # a rule loses its last line
-    assert "starting an action sends its rules whole, within one call's budget, never cut mid-record" in grade_loads(s).missing
+    assert whole in grade_loads(s).missing
     s = good_steps()
     s["test"][0] = s["test"][0] + "\n" + "x" * 4000                                       # one call past the budget
-    assert "starting an action sends its rules whole, within one call's budget, never cut mid-record" in grade_loads(s).missing
+    assert whole in grade_loads(s).missing
     s = good_steps()
     s["test"][0] = delivered("action:test", s7.T7_AFTER_TEST[:5], len(s7.T7_AFTER_TEST), cut=0)  # nine records vanish unsaid
-    assert "what did not fit is counted in one line that names the call that loads it" in grade_loads(s).missing
+    assert counted in grade_loads(s).missing
     s = good_steps()
     s["test"][0] = s["test"][0].replace("SCOPE CUT: 9 records", "SCOPE CUT: 3 records")     # a wrong count
-    assert "what did not fit is counted in one line that names the call that loads it" in grade_loads(s).missing
+    assert counted in grade_loads(s).missing
+
+
+def test_scope_loads_fail_when_a_rule_is_never_delivered_or_a_call_is_silent_while_rules_are_owed():
+    """The blocker of PR 48: a cut rule was left out for good. Each way of that must fail the grader."""
+    t = s7.T7_AFTER_TEST
+    arrives = "every rule of the action arrives within the session (100%), each exactly once"
+    counted = "what is still unsent is counted in one line that names the call that loads it, and the rules follow on the next calls"
+    s = good_steps()
+    s["test"] = [delivered("action:test", t[:5], 14), ""]                                  # the other nine are owed and never come
+    v = grade_loads(s)
+    assert arrives in v.missing and counted in v.missing
+    s = good_steps()
+    s["test"] = [delivered("action:test", t[:5], 14), "", delivered("action:test", t[5:], 9, start=6)]   # silent while nine were owed
+    assert counted in grade_loads(s).missing
+    s = good_steps()
+    s["test"][2] = delivered("action:test", t[10:13], 4, start=11, cut=1)                  # the last rule never arrives
+    assert arrives in grade_loads(s).missing
+    s = good_steps()
+    s["compact"] = [delivered("action:test folder:apps/api folder:apps", t[:5], 17), ""]   # a compaction brings back five rules of nineteen
+    assert any("after a compaction" in m for m in grade_loads(s).missing)
 
 
 def test_scope_loads_fail_when_the_explicit_load_is_not_complete_or_not_paged():
@@ -118,19 +148,22 @@ REVIEW_TOTAL = s7.BUDGET_TOTALS["action:review"]
 
 
 def session_calls():
-    """A good session: the real mix of calls, each with the text a correct hook prints."""
+    """A good session: the real mix of calls, each with the text a correct hook prints. The research scope holds seven rules, more
+    than one call carries: four come with the fetch and the other three with the very next call, a status probe."""
     out = []
     marks = {"action:build": [f"B-BUILD-R{i}" for i in range(4)], "action:test": [f"B-TEST-R{i}" for i in range(3)],
              "action:review": ["B-REVIEW-R0", "B-REVIEW-R1", "B-REVIEW-R2"], "action:commit": ["B-COMMIT-R0"],
              "action:research": [f"B-RESEARCH-R{i}" for i in range(4)], "folder:apps/api folder:apps": ["B-APPS-API-R0", "B-APPS-API-R1"]}
     for shown, _tool, _inp, kind, expect in s7.BUDGET_CALLS:
+        text = ""
         if kind == "deliver":
             m = marks[expect]
             total = s7.BUDGET_TOTALS[expect]
-            text = delivered(expect, m, total, start=100 * len(out) + 1)
-            out.append({"call": shown, "kind": kind, "expect": expect, "text": text, "ms": 120.0})
-        else:
-            out.append({"call": shown, "kind": kind, "expect": expect, "text": "", "ms": 90.0})
+            owed = 3 if expect == "action:research" else 0
+            text = delivered(expect, m, total, start=100 * len(out) + 1, owed=owed)
+        elif shown == "curl health probe again":
+            text = delivered("action:research", [f"B-RESEARCH-R{i}" for i in range(4, 7)], 8, start=900, owed=0)
+        out.append({"call": shown, "kind": kind, "expect": expect, "text": text, "ms": 120.0})
     return out
 
 
@@ -154,7 +187,12 @@ def test_the_budget_session_fails_when_a_status_read_or_a_repeat_injects_somethi
     assert any("read-only status or query call" in m for m in grade_session(calls).missing)
     calls = session_calls()
     calls[6]["text"] = "again"
-    assert "a call whose scope was already given injects nothing" in grade_session(calls).missing
+    assert "a call whose scope was already given injects nothing new" in grade_session(calls).missing
+    calls = session_calls()
+    calls[14]["text"] = ""                                                                # the owed research rules never come
+    missing = grade_session(calls).missing
+    assert "no call is silent while rules are owed: they follow on the very next call" in missing
+    assert "every rule of every scope the session entered arrives within the session, whole (100%)" in missing
 
 
 def test_the_budget_session_fails_on_an_over_budget_call_a_body_or_a_cut_rule():
@@ -172,10 +210,10 @@ def test_the_budget_session_fails_on_an_over_budget_call_a_body_or_a_cut_rule():
 def test_the_budget_session_fails_on_a_silent_cut_a_wrong_count_a_repeated_record_or_too_many_characters():
     calls = session_calls()
     calls[8]["text"] = re.sub(r"^SCOPE CUT:.*$", "", calls[8]["text"], flags=re.M)
-    assert any("counts the rest in one line" in m for m in grade_session(calls).missing)
+    assert any("still unsent in one line" in m for m in grade_session(calls).missing)
     calls = session_calls()
     calls[8]["text"] = calls[8]["text"].replace("SCOPE action:review: 3 of 14", "SCOPE action:review: 3 of 99")
-    assert any("counts the rest in one line" in m for m in grade_session(calls).missing)
+    assert any("still unsent in one line" in m for m in grade_session(calls).missing)
     calls = session_calls()
     first = re.search(r"^\[R\d+ rule global[^\n]*", calls[5]["text"], re.M).group(0)
     calls[7]["text"] = calls[7]["text"].replace("</shapa-scope>", first + "\n</shapa-scope>")

@@ -22,10 +22,13 @@ The explicit load (``shapa scope load``, the MCP tool ``scope_load``) gives ever
 memory, the active version of a skill or workflow; never a stage-0 record, which the session start already carries) IN FULL,
 none cut, in pages of :data:`PAGE_CHARS` characters (a record longer than a page is split by lines into parts), each page
 saying how many are left and the call that loads the next.
-The hook (``shapa scope --hook``, PreToolUse and UserPromptSubmit) sends less, once: one call carries at most
-:data:`HOOK_BUDGET` characters in all. A rule comes whole (never shortened) first, then a memory, workflow or skill as ONE
-line (name and description for a skill, never its body); what does not fit is left out and counted in one ``SCOPE CUT``
-line that names it and the explicit call that loads it whole. A record already sent in the session is never sent again
+The hook (``shapa scope --hook``, PreToolUse and UserPromptSubmit) sends less per call: one call carries at most
+:data:`HOOK_BUDGET` characters in all. A rule is never left out: it comes whole (never shortened) first, the repo's before
+the global ones, and the rules that do not fit are carried to the next calls (whatever those touch) until every rule of the
+scope is out, and only then is the scope marked loaded; a rule longer than a call goes out in pieces over consecutive calls.
+The budget cuts memories, workflows and skills, which come after the rules as ONE line each (name and description for a
+skill, never its body). Whatever is not sent in a call is counted in one ``SCOPE CUT`` line that names it, says how many are
+rules still to come, and names the explicit call that loads it whole. A record already sent in the session is never sent again
 (until a compaction took the context). The hook keeps this per session (and per subagent) in the derived index (table
 ``s_scope``); it only ADDS context and never allows, denies or asks for a tool call.
 
@@ -67,6 +70,8 @@ HEAD = "SCOPE "
 HOOK_BUDGET = 4000
 #: Characters of the one line a memory, workflow or skill takes in the hook.
 CARD_CHARS = 300
+#: What a call keeps for its heading and its cut line when a rule is cut into pieces (see :func:`_pieces`).
+PIECE_ROOM = 1200
 CUT = "SCOPE CUT: "
 #: The longest list of scope flags and of ids the cut line carries, so the line itself stays small whatever was tagged.
 _CUT_FLAGS_MAX = 240
@@ -623,9 +628,9 @@ def records_for(roots, scopes: Scopes, *, cards: bool = False) -> list[dict]:
     return out
 
 
-def _parts(rec: dict) -> list[dict]:
+def _parts(rec: dict, limit: int = PAGE_CHARS - 80) -> list[dict]:
     """A record as one or more parts of at most :data:`PAGE_CHARS` characters (a long one is split by lines, each part headed by its id)."""
-    lines, limit = rec["lines"], PAGE_CHARS - 80
+    lines = rec["lines"]
     chunks: list[list[str]] = [[]]
     size = 0
     for line in lines:
@@ -707,6 +712,9 @@ def _state(home) -> sqlite3.Connection | None:
 
 
 AGAIN = "again:"
+#: a scope with a rule still owed (it did not fit one call's budget): part of EVERY following call until the last rule is out,
+#: where an ``again:`` scope waits for a call that names a scope
+OWED = "owed:"
 
 
 def rearm(home, session: str) -> None:
@@ -758,57 +766,105 @@ def _session_key(data: dict) -> str:
 _KIND_ORDER = {"rule": 0, "memory": 1, "workflow": 2, "skill": 3}
 
 
-def fit(todo: Scopes, recs: list[dict], budget: int = HOOK_BUDGET) -> tuple[str, list[dict], list[dict]]:
-    """The hook's text for *recs* (made with ``cards=True``) in at most *budget* characters: ``(text, sent, cut)``. A rule
-    first (a learned principle before the others), then a memory, a workflow, a skill; each is taken whole when it still fits
-    and left out when it does not (a record that does not fit never stops a smaller one after it), and what was left out is
-    counted in one ``SCOPE CUT`` line that names it and the explicit call that loads it whole."""
-    # a record an agent wrote comes after the operator's own of its kind, so a flood of agent rules can crowd out no rule of the operator's
-    ordered = sorted(recs, key=lambda r: (_KIND_ORDER.get(r["type"], 4), 1 if r.get("agent") else 0, 0 if r.get("principle") else 1))
-    texts = ["\n".join(r["lines"]) for r in ordered]
+def fit(todo: Scopes, recs: list[dict], budget: int = HOOK_BUDGET) -> tuple[str, list[dict], list[dict], list[dict]]:
+    """The hook's text for *recs* (made with ``cards=True``) in about *budget* characters: ``(text, sent, pending, cut)``.
 
-    def build(sent: list[int], cut: list[int]) -> str:
+    A rule is never left out for good and never shortened: the operator's rules go first, the repo's before the global ones
+    (a learned principle before the others, an agent's after the operator's own), each whole, as many as fit; the rest are
+    ``pending`` and go out on the next calls, and a call carries at least one rule, even one longer than the budget. What is
+    left of the budget goes to the memories, workflows and skills, each as ONE line; a card that does not fit is ``cut``
+    (a card that does not fit never stops a smaller one after it). Everything not sent is counted in one ``SCOPE CUT`` line
+    that names it, says how many are rules still to come, and gives the explicit call that loads it whole."""
+    # a record an agent wrote comes after the operator's own of its kind, so a flood of agent rules can crowd out no rule of the operator's
+    ordered = sorted(recs, key=lambda r: (_KIND_ORDER.get(r["type"], 4), 1 if r.get("agent") else 0, 0 if r["wiki"] == "repo" else 1,
+                                          0 if r.get("principle") else 1))
+    texts = ["\n".join(r["lines"]) for r in ordered]
+    is_rule = [r["type"] == "rule" for r in ordered]
+
+    def build(sent: list[int], owed: list[int]) -> str:
         head = f"{HEAD}{todo.label()}: {len(sent)} of {len(ordered)} record{'s' if len(ordered) != 1 else ''}. {HEADING} {CARD_NOTE}"
         lines = [OPEN, head, *(texts[i] for i in sent)]
-        if cut:
-            keys = _uniq(k for i in cut for k in ordered[i]["scopes"])
+        if owed:
+            keys = _uniq(k for i in owed for k in ordered[i]["scopes"])
             flags = Scopes([k[len(db.ACTION_PREFIX):] for k in keys if k.startswith(db.ACTION_PREFIX)],
                            [k[len(db.SERVICE_PREFIX):] for k in keys if k.startswith(db.SERVICE_PREFIX)],
                            [k[len(db.FOLDER_PREFIX):] for k in keys if k.startswith(db.FOLDER_PREFIX)]).flags()
             if len(flags) > _CUT_FLAGS_MAX:
                 flags = flags[:_CUT_FLAGS_MAX].rsplit(" --", 1)[0]
-            named = [f"{ordered[i]['wiki']}/{ordered[i]['id']}" for i in cut[:_CUT_IDS]]
-            more = f", and {len(cut) - _CUT_IDS} more" if len(cut) > _CUT_IDS else ""
-            lines.append(f"{CUT}{len(cut)} record{'s' if len(cut) != 1 else ''} ({' '.join(named)}{more}) did not fit the {budget} "
-                         f"characters one call carries and were not sent; each is whole in: shapa scope load {flags}")
+            named = [f"{ordered[i]['wiki']}/{ordered[i]['id']}" for i in owed[:_CUT_IDS]]
+            more = f", and {len(owed) - _CUT_IDS} more" if len(owed) > _CUT_IDS else ""
+            rules = sum(1 for i in owed if is_rule[i])
+            later = f" ({rules} rule{'s' if rules != 1 else ''}, sent on your next tool calls)" if rules else ""
+            lines.append(f"{CUT}{len(owed)} record{'s' if len(owed) != 1 else ''} ({' '.join(named)}{more}) did not fit the {budget} "
+                         f"characters one call carries and were not sent{later}; each is whole in: shapa scope load {flags}")
         lines.append(CLOSE)
         return "\n".join(lines)
 
     everything = list(range(len(ordered)))
     text = build(everything, [])
     if len(text) <= budget:
-        return text, ordered, []
-    sent: list[int] = []
-    cut: list[int] = []
+        return text, ordered, [], []
     used = len(build([], everything))
-    for i, t in enumerate(texts):
-        if used + len(t) + 1 <= budget:
+    sent: list[int] = []
+    pending: list[int] = []
+    for i in everything:
+        if not is_rule[i]:
+            continue
+        if pending or (sent and used + len(texts[i]) + 1 > budget):
+            pending.append(i)          # in order: a later, smaller rule never passes an earlier one
+        else:
             sent.append(i)
-            used += len(t) + 1
+            used += len(texts[i]) + 1
+    cut: list[int] = []
+    for i in everything:
+        if is_rule[i]:
+            continue
+        if not pending and used + len(texts[i]) + 1 <= budget:    # a card never takes room while a rule is still owed
+            sent.append(i)
+            used += len(texts[i]) + 1
         else:
             cut.append(i)
-    text = build(sent, cut)
-    while len(text) > budget and sent:     # the cut line itself grew past what was reserved: give one more record back
-        cut = sorted([*cut, sent.pop()])
-        text = build(sent, cut)
-    return text, [ordered[i] for i in sent], [ordered[i] for i in cut]
+    # the cut line grew past what was reserved: give a card back first, then a rule (never the first one)
+    while len(build(sent, sorted([*pending, *cut]))) > budget:
+        cards = [i for i in sent if not is_rule[i]]
+        if cards:
+            sent.remove(cards[-1])
+            cut.append(cards[-1])
+        elif sum(1 for i in sent if is_rule[i]) > 1:
+            last = [i for i in sent if is_rule[i]][-1]
+            sent.remove(last)
+            pending.insert(0, last)
+        else:
+            break
+    owed = sorted([*pending, *cut])
+    return (build(sent, owed), [ordered[i] for i in sorted(sent)], [ordered[i] for i in sorted(pending)],
+            [ordered[i] for i in sorted(cut)])
+
+
+def _pieces(recs: list[dict], budget: int = HOOK_BUDGET) -> list[dict]:
+    """*recs* with every rule too long for one call (more than ``budget - PIECE_ROOM``) cut by lines into pieces, each headed by
+    its id and marked ``wiki/ID#N``, so a rule of any length is delivered whole over consecutive calls and no call outgrows its
+    budget; a rule that fits is unchanged."""
+    out: list[dict] = []
+    limit = budget - PIECE_ROOM
+    for r in recs:
+        if r["type"] != "rule" or len("\n".join(r["lines"])) <= limit:
+            out.append(r)
+            continue
+        for i, part in enumerate(_parts(r, limit), 1):
+            out.append({**r, "lines": part["text"].split("\n"), "mark": f"{r['wiki']}/{r['id']}#{i}", "part": i})
+    return out
+
+
+def _mark(r: dict) -> str:
+    return "rec:" + r.get("mark", f"{r['wiki']}/{r['id']}")
 
 
 def _todo(conn: sqlite3.Connection, session: str, scopes: Scopes) -> tuple[set[str], Scopes]:
     """What this session has been given (the ``s_scope`` keys) and the scopes of this call it has not: a scope a compaction took
-    (``again:`` mark) is part of every call until it is delivered again."""
+    (``again:`` mark) or still owes rules (``owed:`` mark) is part of every call until it is delivered whole."""
     done = {r[0] for r in conn.execute("SELECT key FROM s_scope WHERE session = ?", (session,))}
-    again = [k[len(AGAIN):] for k in sorted(done) if k.startswith(AGAIN)]
+    again = [k.split(":", 1)[1] for k in sorted(done) if k.startswith((AGAIN, OWED))]
     merged = Scopes(*(_uniq([*getattr(scopes, fam + "s"), *[k[len(prefix):] for k in again if k.startswith(prefix)]])
                       for fam, prefix in FAMILIES.items()))
     return done, Scopes([a for a in merged.actions if "scope:" + db.ACTION_PREFIX + a not in done],
@@ -820,8 +876,10 @@ def hook(data: dict) -> str:
     """The hook's output for one PreToolUse or UserPromptSubmit payload (``""`` prints nothing): what the scopes this call makes
     active add that this session has not been given, as ``additionalContext``, in at most :data:`HOOK_BUDGET` characters (see
     :func:`fit`). The scope is read from the call itself and from the claimed job, never from the words of a prompt; nothing is
-    allowed or denied. Every scope the call named is marked loaded, so a scope costs one call's budget at most, and a record
-    sent (``rec:`` mark) is never sent again, whatever scope names it."""
+    allowed or denied. A record sent (``rec:`` mark) is never sent again, whatever scope names it. A scope is marked loaded
+    once every rule of it has been sent; while a rule is still owed (it did not fit this call's budget) the scope is kept as an
+    ``owed:`` mark, which makes it part of every following call, one that touches nothing included, until the last rule is
+    out. A memory, workflow or skill card that did not fit is counted in the cut line and left to the explicit load."""
     from shapa import metrics
 
     if not isinstance(data, dict):
@@ -837,12 +895,13 @@ def hook(data: dict) -> str:
         return ""
     scopes = scopes_of_call(str(data.get("tool_name") or ""), data.get("tool_input"), cwd) if event == "PreToolUse" else Scopes()
     scopes.actions = [a for a in _uniq([*scopes.actions, *claimed_actions(roots, str(data.get("session_id") or ""))]) if a in db.ACTIONS]
-    if not scopes:
-        return ""
     conn = _state(home)
     if conn is None:
         return ""
     try:
+        if not scopes and conn.execute("SELECT 1 FROM s_scope WHERE session = ? AND key >= ? AND key < ? LIMIT 1",
+                                       (session, OWED, "owed;")).fetchone() is None:
+            return ""      # a call that touches nothing costs one read, and nothing is owed
         done, todo = _todo(conn, session, scopes)
         if not todo:
             return ""
@@ -854,18 +913,23 @@ def hook(data: dict) -> str:
         done, todo = _todo(conn, session, scopes)
         if not todo:
             return ""
-        recs = [r for r in records_for(roots, todo, cards=True) if f"rec:{r['wiki']}/{r['id']}" not in done]
+        recs = [r for r in _pieces(records_for(roots, todo, cards=True)) if _mark(r) not in done]
         now = time.time()
         conn.execute("DELETE FROM s_scope WHERE ts < ?", (now - STATE_DAYS * 86400,))
-        text, sent, _cut = fit(todo, recs) if recs else ("", [], [])
-        marks = [(session, "rec:" + f"{r['wiki']}/{r['id']}", now) for r in sent]
-        marks += [(session, "scope:" + k, now) for k in todo.keys()]
+        text, sent, pending, _cut = fit(todo, recs) if recs else ("", [], [], [])
+        owed = {k for r in pending for k in r["scopes"]}           # a scope is loaded only when every rule of it is out
+        loaded = [k for k in todo.keys() if k not in owed]
+        marks = [(session, _mark(r), now) for r in sent]
+        marks += [(session, "scope:" + k, now) for k in loaded]
+        marks += [(session, OWED + k, now) for k in todo.keys() if k in owed]
         conn.executemany("INSERT OR REPLACE INTO s_scope(session, key, ts) VALUES (?,?,?)", marks)
-        conn.executemany("DELETE FROM s_scope WHERE session = ? AND key = ?", [(session, AGAIN + k) for k in todo.keys() if AGAIN + k in done])
+        conn.executemany("DELETE FROM s_scope WHERE session = ? AND key = ?",
+                         [(session, m + k) for k in loaded for m in (AGAIN, OWED) if m + k in done])
+        conn.executemany("DELETE FROM s_scope WHERE session = ? AND key = ?", [(session, AGAIN + k) for k in owed if AGAIN + k in done])
         conn.commit()
         if not text:
             return ""
-        _count_served(sent, {(r["wiki"], r["id"]) for r in sent})
+        _count_served([r for r in sent if r.get("part", 1) == 1], {(r["wiki"], r["id"]) for r in sent})
         return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}) + "\n"
     finally:
         conn.close()
