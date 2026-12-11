@@ -31,7 +31,9 @@ T7_TOPICS = ["pin the clock in fixtures", "isolate the database per test", "name
              "roll a deploy back on error spikes", "check the payment retry backoff", "keep ledger rounding in cents",
              "link every guide page to its source", "document each public function once", "limit API retries by status code"]
 T7_AFTER_TEST = [m for _w, _t, m in T7_RECORDS["action:test"]]
-T7_AFTER_SERVICE = ["T7-SVC-RULE", "T7-SVC-MEMORY", "T7-FOLDER-RULE"]
+T7_SERVICE_RULES = ["T7-SVC-RULE", "T7-FOLDER-RULE"]       # a rule comes whole through the hook
+T7_SERVICE_CARDS = ["T7-SVC-MEMORY"]                       # a memory comes as one line
+T7_AFTER_SERVICE = [*T7_SERVICE_RULES, *T7_SERVICE_CARDS]
 T7_NEVER_LOADED = ["T7-DEPLOY-A", "T7-DEPLOY-B", "T7-DOCS-RULE"]
 T7_SKILL_COUNT = 60                    # about 60,000 characters of listing: over a client's limit in one block
 T7_NEEDED_SKILL = "api-contract"
@@ -99,3 +101,87 @@ def populate_t7_untagged(sb) -> None:
         else:
             name, body = text.split(" | ", 1)
             sb.shapa("workflow", "add", name, "--scope", "global", "--body", body)
+
+
+# ---- the build session of J305: what a hook injects per call ------------------------------------------------------
+
+BUDGET_PROJECT = "shipper"
+#: Rule sizes (characters of body) per scope tag: the review and research scopes are the two the live session met, with more
+#: rules than one call can carry whole.
+BUDGET_RULES = {"action:review": (1200, 900, 600), "action:research": (900, 700, 500, 400, 300, 200, 100),
+                "action:build": (500, 400, 300, 200), "action:test": (400, 300, 200), "action:commit": (500,),
+                "folder:apps/api": (400, 300)}
+BUDGET_MEMORIES = {"action:review": 9, "action:research": 5, "action:build": 3, "action:test": 6, "action:commit": 2}
+BUDGET_SKILLS = {"site-audit": 17_000, "plan-review": 9_000}     # tagged action:review: bodies far past a call's budget
+BUDGET_TOTALS = {"action:review": 3 + 9 + 2, "action:research": 7 + 5, "action:build": 4 + 3, "action:test": 3 + 6,
+                 "action:commit": 1 + 2, "folder:apps/api folder:apps": 2}
+BUDGET_TOTAL_CAP = 20_000          # five deliveries at most one budget each, and the two cut scopes are the only full ones
+
+
+def _slug(tag: str) -> str:
+    return tag.split(":", 1)[1].replace("/", "-").upper()
+
+
+def budget_rule_marks() -> list[str]:
+    return [f"B-{_slug(t)}-R{i}" for t, sizes in BUDGET_RULES.items() for i in range(len(sizes))]
+
+
+def budget_memory_marks() -> list[str]:
+    return [f"B-{_slug(t)}-M{i}" for t, n in BUDGET_MEMORIES.items() for i in range(n)]
+
+
+def budget_hidden() -> list[str]:
+    """Text that sits only in a body of a memory or a skill: the hook must never carry it."""
+    return [f"END-{m}" for m in budget_memory_marks()] + [f"BODY-{n}" for n in BUDGET_SKILLS] + [f"END-SKILL-{n}" for n in BUDGET_SKILLS]
+
+
+def budget_review_ids() -> list[str]:
+    """The markers each record of the review scope carries: its rules and memories (last line ``END-<marker>``) and its skills."""
+    return [f"B-REVIEW-R{i}" for i in range(3)] + [f"B-REVIEW-M{i}" for i in range(9)] + [f"BODY-{n}" for n in BUDGET_SKILLS]
+
+
+#: The calls of a typical build session, in order: ``(shown, tool, input, kind, expected scope label)``. Two of them are the
+#: calls of the live session of 2026-12-11, which a status read and a health probe must never have turned into a review
+#: and a research.
+BUDGET_CALLS = [
+    ("git status", "Bash", {"command": "git status"}, "readonly", None),
+    ("read README.md", "Read", {"file_path": "README.md"}, "readonly", None),
+    ("gh pr checks 47", "Bash", {"command": "gh pr checks 47"}, "readonly", None),
+    ("curl health probe", "Bash", {"command": "curl -s -o /dev/null -w '%{http_code}' http://localhost:8787/health"}, "readonly", None),
+    ("read apps/api/pay.py", "Read", {"file_path": "apps/api/pay.py"}, "deliver", "folder:apps/api folder:apps"),
+    ("edit apps/api/pay.py", "Edit", {"file_path": "apps/api/pay.py"}, "deliver", "action:build"),
+    ("edit apps/api/pay.py again", "Edit", {"file_path": "apps/api/pay.py"}, "repeat", None),
+    ("pytest -q", "Bash", {"command": "pytest -q"}, "deliver", "action:test"),
+    ("git diff HEAD~1", "Bash", {"command": "git diff HEAD~1"}, "deliver", "action:review"),
+    ("git status again", "Bash", {"command": "git status"}, "readonly", None),
+    ("gh pr checks 47 again", "Bash", {"command": "gh pr checks 47"}, "readonly", None),
+    ("git add and commit", "Bash", {"command": "git add -A && git commit -m wip"}, "deliver", "action:commit"),
+    ("git push", "Bash", {"command": "git push origin HEAD"}, "repeat", None),
+    ("fetch the docs", "WebFetch", {"url": "https://example.com/docs"}, "deliver", "action:research"),
+    ("curl health probe again", "Bash", {"command": "curl -s http://localhost:8787/health"}, "readonly", None),
+]
+
+
+def seed_budget() -> Seed:
+    skills = [Skill(n, f"Audit a {n.split('-')[0]} and report the problems it has", f"BODY-{n}\n" + ("x" * 79 + "\n") * (size // 80)
+                    + f"END-SKILL-{n}", "misc") for n, size in BUDGET_SKILLS.items()]
+    return Seed(stage0=STAGE0, skills=skills,
+                projects=[Project(BUDGET_PROJECT, files={"README.md": "shipper\n", "apps/api/pay.py": "def pay():\n    return 1\n"})])
+
+
+def populate_budget(sb) -> None:
+    """Rules, memories and skills tagged for each scope, filed through the privileged CLI (a scope tag is the operator's to set)."""
+    proj = sb.project_dir(BUDGET_PROJECT)
+    for tag, sizes in BUDGET_RULES.items():
+        for i, size in enumerate(sizes):
+            mark = f"B-{_slug(tag)}-R{i}"
+            evidence = "".join(f"- I{j} demo 2026-12-0{j % 9 + 1}: " + "e" * 60 + "\n" for j in range(max(size // 80, 1)))
+            sb.shapa("row", "add", "R", f"{mark}: check the deliverable against parameter {i * 7919}", "--scope", "global",
+                     "--body", f"Why: seeded.\nEvidence:\n{evidence}END-{mark}", "--tag", tag, cwd=proj)
+    for tag, n in BUDGET_MEMORIES.items():
+        for i in range(n):
+            mark = f"B-{_slug(tag)}-M{i}"
+            sb.shapa("row", "add", "M", f"{mark}: an unrelated market note number {i * 104729}", "--scope", "global",
+                     "--body", "m" * (700 + 1500 * i) + f" END-{mark}", "--tag", tag, cwd=proj)
+    for name in BUDGET_SKILLS:
+        sb.shapa("scope", "add", f"skill:{name}", "action", "review", "--scope", "global", cwd=proj)

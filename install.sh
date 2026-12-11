@@ -18,7 +18,8 @@
 #                                                 gap, or a rule changed; prints nothing otherwise)
 #   SubagentStart    -> shapa reload --hook     (read: a subagent has an empty context of its own)
 #   PreToolUse       -> shapa scope --hook      (read: the records tagged for the action, service or folder this tool call
-#                                                 makes active, in full, once per session; adds context, decides nothing)
+#                                                 makes active: rules whole, other records one line, at most 4,000 characters
+#                                                 a call, a record once per session; adds context, decides nothing)
 #   UserPromptSubmit -> shapa scope --hook      (read: the action of a ledger job this session has claimed)
 #   (a SessionStart whose source is "compact" is answered by `shapa bootstrap` itself: the lean reload, logged)
 #   SessionStart     -> shapa ledger hook-start (close features whose branch merged)
@@ -599,7 +600,7 @@ if harness_in_scope claude; then
   echo "  PostToolUse/Bash -> $INV ledger hook-posttool"
   echo "  UserPromptSubmit -> $INV serial --hook (a prompt that is only a serial, S17, starts that task)"
   echo "  UserPromptSubmit, SubagentStart -> $INV reload --hook (the standing rules again; after a compaction SessionStart -> bootstrap)"
-  echo "  PreToolUse, UserPromptSubmit -> $INV scope --hook (the records tagged for the active action, service or folder, in full, once per session)"
+  echo "  PreToolUse, UserPromptSubmit -> $INV scope --hook (the relevant records tagged for the active action, service or folder, within a budget, once per session)"
   if [ "$NO_AUTO_COMMIT" -eq 0 ]; then
     echo "  SessionEnd       -> $INV commit --hook ; SessionStart -> $INV commit --hook (catch-up)"
   fi

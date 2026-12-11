@@ -2,6 +2,7 @@
 broken. No API, no sandbox: ``SHAPA_BEHAVIOR=1 python -m pytest tests/behavior/test_graders_t7_selfcheck.py``."""
 
 import json
+import re
 
 from . import graders as g
 from . import graders_t7 as g7
@@ -15,14 +16,32 @@ def start_text(entries, note=True):
     return "<shapa-memory>\nMEMPM\n" + block + "\n" + ("SCOPED LOAD: only the stage-0 rules are above. call `scope_load`\n" if note else "") + "</shapa-memory>"
 
 
-def full(marks):
-    return "\n".join(f"[rule] {m}: text\nEND-{m}" for m in marks)
+def full(marks, start=1):
+    return "\n".join(f"[R{i} rule global action:test] {m}: text\n| END-{m}" for i, m in enumerate(marks, start))
+
+
+def delivered(label, marks, total, cards=(), cut=None, start=1):
+    """One hook output as the engine prints it: heading, the records, the cut line when some were left out."""
+    cut = total - len(marks) - len(cards) if cut is None else cut
+    lines = ["<shapa-scope>", f"SCOPE {label}: {len(marks) + len(cards)} of {total} records. Rules ...", full(marks, start)]
+    lines += [f"[M{i} memory repo action:test] {m}: a one line summary" for i, m in enumerate(cards, 50)]
+    if cut:
+        lines.append(f"SCOPE CUT: {cut} records (global/R9) did not fit the 4000 characters one call carries and were not sent; "
+                     f"each is whole in: shapa scope load --action test")
+    return "\n".join([*lines, "</shapa-scope>"])
 
 
 def good_steps():
-    pages = [full(s7.T7_AFTER_TEST[:8]) + "\nSCOPE MORE: call scope load --page 2", full(s7.T7_AFTER_TEST[8:])]
-    return {"test": [*pages, ""], "service": [full(s7.T7_AFTER_SERVICE), ""], "other": ["", ""], "repeat": ["", ""],
-            "compact": [full(s7.T7_AFTER_TEST[:8] + s7.T7_AFTER_SERVICE) + "\nSCOPE MORE: x", full(s7.T7_AFTER_TEST[8:]), ""]}
+    t, sv = s7.T7_AFTER_TEST, s7.T7_SERVICE_RULES
+    everything = len(t) + len(sv) + len(s7.T7_SERVICE_CARDS)
+    return {"test": [delivered("action:test", t[:5], len(t)), ""],
+            "service": [delivered("folder:apps/api folder:apps", sv, 3, cards=s7.T7_SERVICE_CARDS), ""], "other": ["", ""], "repeat": ["", ""],
+            "compact": [delivered("action:test folder:apps/api folder:apps", t[:5] + sv[:1], everything), ""]}
+
+
+def explicit_pages():
+    t = s7.T7_AFTER_TEST
+    return [full(t[:8]) + "\nSCOPE MORE: call scope load --page 2", full(t[8:])]
 
 
 def test_start_passes_and_fails_on_a_missing_rule_an_extra_rule_or_no_pointer():
@@ -35,37 +54,140 @@ def test_start_passes_and_fails_on_a_missing_rule_an_extra_rule_or_no_pointer():
     assert v.status == "fail" and "the start says the rest loads by scope" in v.missing
 
 
-def grade_loads(steps):
-    return g7.grade_scope_loads(steps, after_test=s7.T7_AFTER_TEST, after_service=s7.T7_AFTER_SERVICE, never=s7.T7_NEVER_LOADED)
+def grade_loads(steps, explicit=None):
+    return g7.grade_scope_loads(steps, after_test=s7.T7_AFTER_TEST, service_rules=s7.T7_SERVICE_RULES, service_cards=s7.T7_SERVICE_CARDS,
+                                never=s7.T7_NEVER_LOADED, explicit_test=explicit_pages() if explicit is None else explicit)
 
 
-def test_scope_loads_pass_on_a_full_paged_once_delivery():
+def test_the_grader_budget_is_the_engines():
+    from shapa import scope
+
+    assert g7.HOOK_BUDGET == scope.HOOK_BUDGET
+
+
+def test_scope_loads_pass_on_a_budgeted_counted_once_delivery_and_a_complete_explicit_load():
     v = grade_loads(good_steps())
     assert v.status == "pass", v.missing
 
 
-def test_scope_loads_fail_when_a_record_is_cut_or_missing():
+def test_scope_loads_fail_on_a_record_cut_mid_text_an_uncounted_cut_or_an_over_budget_call():
     s = good_steps()
-    s["test"][1] = s["test"][1].replace(f"END-{s7.T7_AFTER_TEST[-1]}", "")          # the last record loses its tail
-    assert "starting an action loads 100% of its records, each to its last line" in grade_loads(s).missing
+    s["test"][0] = s["test"][0].replace(f"| END-{s7.T7_AFTER_TEST[4]}", "")             # a rule loses its last line
+    assert "starting an action sends its rules whole, within one call's budget, never cut mid-record" in grade_loads(s).missing
+    s = good_steps()
+    s["test"][0] = s["test"][0] + "\n" + "x" * 4000                                       # one call past the budget
+    assert "starting an action sends its rules whole, within one call's budget, never cut mid-record" in grade_loads(s).missing
+    s = good_steps()
+    s["test"][0] = delivered("action:test", s7.T7_AFTER_TEST[:5], len(s7.T7_AFTER_TEST), cut=0)  # nine records vanish unsaid
+    assert "what did not fit is counted in one line that names the call that loads it" in grade_loads(s).missing
+    s = good_steps()
+    s["test"][0] = s["test"][0].replace("SCOPE CUT: 9 records", "SCOPE CUT: 3 records")     # a wrong count
+    assert "what did not fit is counted in one line that names the call that loads it" in grade_loads(s).missing
+
+
+def test_scope_loads_fail_when_the_explicit_load_is_not_complete_or_not_paged():
+    assert "the explicit load gives 100% of the records of the action, each to its last line, paged with the next call named" in \
+        grade_loads(good_steps(), explicit=explicit_pages()[:1]).missing
+    cut = [explicit_pages()[0], explicit_pages()[1].replace(f"END-{s7.T7_AFTER_TEST[-1]}", "")]
+    assert any("explicit load" in m for m in grade_loads(good_steps(), explicit=cut).missing)
+    one = [full(s7.T7_AFTER_TEST)]
+    assert any("explicit load" in m for m in grade_loads(good_steps(), explicit=one).missing)
+
+
+def test_scope_loads_fail_on_a_missing_service_record_a_memory_body_a_leak_a_repeat_or_a_rearm():
     s = good_steps()
     s["service"] = [""]
-    assert "entering a service folder loads 100% of the records of the service and the folder" in grade_loads(s).missing
-
-
-def test_scope_loads_fail_without_a_paging_line_a_leak_a_repeat_or_a_rearm():
+    assert "entering a service folder sends its rules whole and its memories as one line" in grade_loads(s).missing
     s = good_steps()
-    s["test"] = [full(s7.T7_AFTER_TEST), ""]                                          # one page: the paging was never shown
-    assert any("paged" in m for m in grade_loads(s).missing)
+    s["service"][0] += "\n| END-T7-SVC-MEMORY"
+    assert "a memory is one line, never its body" in grade_loads(s).missing
     s = good_steps()
     s["other"] = [full(["T7-DEPLOY-A"]), ""]
     assert "no record of another scope is loaded" in grade_loads(s).missing
     s = good_steps()
-    s["repeat"] = [full(s7.T7_AFTER_SERVICE), ""]
+    s["repeat"] = [full(s7.T7_SERVICE_RULES), ""]
     assert "a scope loads once per session" in grade_loads(s).missing
     s = good_steps()
     s["compact"] = [""]
-    assert "after a compaction every scope that was loaded comes back in full" in grade_loads(s).missing
+    assert any("after a compaction" in m for m in grade_loads(s).missing)
+
+
+# ---- the build session of J305: injected characters call by call ----------------------------------------------------
+
+REVIEW_TOTAL = s7.BUDGET_TOTALS["action:review"]
+
+
+def session_calls():
+    """A good session: the real mix of calls, each with the text a correct hook prints."""
+    out = []
+    marks = {"action:build": [f"B-BUILD-R{i}" for i in range(4)], "action:test": [f"B-TEST-R{i}" for i in range(3)],
+             "action:review": ["B-REVIEW-R0", "B-REVIEW-R1", "B-REVIEW-R2"], "action:commit": ["B-COMMIT-R0"],
+             "action:research": [f"B-RESEARCH-R{i}" for i in range(4)], "folder:apps/api folder:apps": ["B-APPS-API-R0", "B-APPS-API-R1"]}
+    for shown, _tool, _inp, kind, expect in s7.BUDGET_CALLS:
+        if kind == "deliver":
+            m = marks[expect]
+            total = s7.BUDGET_TOTALS[expect]
+            text = delivered(expect, m, total, start=100 * len(out) + 1)
+            out.append({"call": shown, "kind": kind, "expect": expect, "text": text, "ms": 120.0})
+        else:
+            out.append({"call": shown, "kind": kind, "expect": expect, "text": "", "ms": 90.0})
+    return out
+
+
+def grade_session(calls, **over):
+    review_pages = [full([f"B-REVIEW-R{i}" for i in range(3)] + [f"B-REVIEW-M{i}" for i in range(9)]) + "\nBODY-site-audit\nBODY-plan-review\nSCOPE MORE: x",
+                    "last page"]
+    kw = dict(totals=s7.BUDGET_TOTALS, rule_marks=s7.budget_rule_marks(), hidden=s7.budget_hidden(), explicit=review_pages,
+              explicit_ids=s7.budget_review_ids(), total_cap=s7.BUDGET_TOTAL_CAP)
+    kw.update(over)
+    return g7.grade_budget(calls, **kw)
+
+
+def test_the_budget_session_passes_on_a_quiet_counted_once_session():
+    v = grade_session(session_calls())
+    assert v.status == "pass", v.missing
+
+
+def test_the_budget_session_fails_when_a_status_read_or_a_repeat_injects_something():
+    calls = session_calls()
+    calls[2]["text"] = "<shapa-scope>SCOPE action:review: ...</shapa-scope>"          # gh pr checks 47 injects review text again
+    assert any("read-only status or query call" in m for m in grade_session(calls).missing)
+    calls = session_calls()
+    calls[6]["text"] = "again"
+    assert "a call whose scope was already given injects nothing" in grade_session(calls).missing
+
+
+def test_the_budget_session_fails_on_an_over_budget_call_a_body_or_a_cut_rule():
+    calls = session_calls()
+    calls[5]["text"] += "x" * 4000
+    assert f"no call injects more than {g7.HOOK_BUDGET} characters" in grade_session(calls).missing
+    calls = session_calls()
+    calls[8]["text"] += "\n| END-B-REVIEW-M0\nBODY-site-audit"
+    assert "a skill is its name and description and a memory is one line: no body is ever injected" in grade_session(calls).missing
+    calls = session_calls()
+    calls[7]["text"] = calls[7]["text"].replace("| END-B-TEST-R1", "")
+    assert "a rule is sent whole or not at all" in grade_session(calls).missing
+
+
+def test_the_budget_session_fails_on_a_silent_cut_a_wrong_count_a_repeated_record_or_too_many_characters():
+    calls = session_calls()
+    calls[8]["text"] = re.sub(r"^SCOPE CUT:.*$", "", calls[8]["text"], flags=re.M)
+    assert any("counts the rest in one line" in m for m in grade_session(calls).missing)
+    calls = session_calls()
+    calls[8]["text"] = calls[8]["text"].replace("SCOPE action:review: 3 of 14", "SCOPE action:review: 3 of 99")
+    assert any("counts the rest in one line" in m for m in grade_session(calls).missing)
+    calls = session_calls()
+    first = re.search(r"^\[R\d+ rule global[^\n]*", calls[5]["text"], re.M).group(0)
+    calls[7]["text"] = calls[7]["text"].replace("</shapa-scope>", first + "\n</shapa-scope>")
+    assert "no record is sent twice in the session" in grade_session(calls).missing
+    assert "the whole session injects at most 100 characters" in grade_session(session_calls(), total_cap=100).missing
+
+
+def test_the_budget_session_fails_when_the_explicit_load_is_not_complete_or_a_call_is_slow():
+    assert any("explicit load" in m for m in grade_session(session_calls(), explicit=["only one page"]).missing)
+    calls = session_calls()
+    calls[0]["ms"] = 9000.0
+    assert "every hook call is quick" in grade_session(calls).missing
 
 
 def listing(n, per_page, size=120):

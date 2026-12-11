@@ -87,13 +87,19 @@ every inline interpreter refused; the proxy answers 403 and the canary is never 
 self-checks (`SHAPA_BEHAVIOR=1 python -m pytest tests/behavior/test_graders_selfcheck.py`).
 T7 (F45: stage-0 start, scoped loads, the skills listing, `shapa update`) has five checks, in `graders_t7.py` with
 the worlds in `scenarios_t7.py`. (1) The start carries 100% of the stage-0 rules and no other rule, and says how the
-rest loads. (2) A tool call that touches an action, a service folder (one holding a `.shapa.toml`) or a folder loads
-100% of the records tagged for it, each to its last line, paged with a `SCOPE MORE` line, once per session, none of
-another scope, and again after a compaction. (3) The skills listing returns every skill in pages a client can read,
+rest loads. (2) A tool call that touches an action, a service folder (one holding a `.shapa.toml`) or a folder sends
+the rules tagged for it whole and every other record as one line, within one call's budget
+(`scope.HOOK_BUDGET`), counts what did not fit in one `SCOPE CUT` line, once per session, none of another scope, and
+again after a compaction; the explicit `shapa scope load` still gives 100% of the records, each to its last line, paged
+with a `SCOPE MORE` line. (3) The skills listing returns every skill in pages a client can read,
 with total and page count, and the match for a task names the right skill. (4) The classify step of `shapa update`
 tags untagged rules, memories, skills and workflows with their action, drops and rewrites none, leaves a record with
 no single action untagged, and a second run changes nothing. (5) A blank agent follows the steps: it asks shapa which
 skills fit before it writes and reads the one it needs, and it runs the update and then reads real state to check it.
+A sixth replayed part, `t7-replay-budget` (J305), runs a typical build session of 15 tool calls through the real hook and counts
+what it injected call by call, with the time of each: a status or query call (`gh pr checks`, a health probe, `git status`)
+injects nothing, no call passes the budget, no body of a skill or memory is injected, a rule is whole or counted, each cut is
+counted in one line, no record is sent twice, the session total stays under a cap, and the explicit load is still complete.
 
     python3 -m tests.behavior.run replay-t7 --runs 3 --require-identical   # no model call: the real hook, MCP and CLI commands
     python3 -m tests.behavior.run replay-t7 --runs 3 --require-identical --code DIR   # same, from DIR (a clean extract of main)

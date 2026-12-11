@@ -55,35 +55,115 @@ def grade_start(text: str, *, stage0: list[str], unrelated: list[str]) -> Verdic
 
 # ---- 2. the scoped loads ---------------------------------------------------------------------------------------
 
+#: The most characters one hook call may add (``shapa.scope.HOOK_BUDGET``, held equal here by ``test_graders_t7_selfcheck``).
+HOOK_BUDGET = 4000
+HEAD_RE = re.compile(r"^SCOPE (.*?): (\d+) of (\d+) records?\.", re.M)
+CUT_RE = re.compile(r"^SCOPE CUT: (\d+) records?\b.*shapa scope load", re.M)
+RECORD_RE = re.compile(r"^\[([RMD]\d+) (rule|memory|skill|workflow)\b[^\]]*?\b(global|repo)\b", re.M)
+
+
+def delivery(text: str) -> dict:
+    """What one hook output says about itself: its scope label, the records it names, the count it was told it carries
+    and the count the cut line says were left out (None when there is no cut line)."""
+    head = HEAD_RE.search(text or "")
+    cut = CUT_RE.findall(text or "")
+    return {"label": head.group(1) if head else "", "sent": int(head.group(2)) if head else 0,
+            "total": int(head.group(3)) if head else 0, "cut": int(cut[0]) if len(cut) == 1 else (None if not cut else -1),
+            "records": [(m.group(1), m.group(3)) for m in RECORD_RE.finditer(text or "")], "chars": len(text or "")}
+
+
 def _union(outs: list[str]) -> str:
     return "\n".join(outs)
 
 
-def grade_scope_loads(steps: dict[str, list[str]], *, after_test: list[str], after_service: list[str],
-                      never: list[str]) -> Verdict:
+def _whole(marks: list[str], text: str) -> list[str]:
+    """The marks of the records present in *text* that are not complete: a record is complete when its last line, ``END-<mark>``, is there."""
+    return [m for m in marks if m in text and f"END-{m}" not in text]
+
+
+def grade_scope_loads(steps: dict[str, list[str]], *, after_test: list[str], service_rules: list[str], service_cards: list[str],
+                      never: list[str], explicit_test: list[str]) -> Verdict:
     """*steps*: the context each hook call printed, in order, per step: ``test`` (calls of a test command until nothing
     more came), ``service`` (a read inside the service folder), ``repeat`` (the test command again), ``compact`` (calls
-    after a compaction), ``other`` (every other step's outputs: calls that touch nothing tagged)."""
-    v = Verdict("T7 scoped load: a tagged scope loads every record, in full, once")
+    after a compaction), ``other`` (every other step's outputs: calls that touch nothing tagged). *explicit_test*: the pages
+    of ``shapa scope load --action test`` (the explicit load, which is complete)."""
+    v = Verdict("T7 scoped load: a scope sends what fits one call, counts the rest, and the explicit load gives all")
     t, s = _union(steps.get("test", [])), _union(steps.get("service", []))
-    lost = [m for m in after_test if m not in t or f"END-{m}" not in t]
-    v.add("starting an action loads 100% of its records, each to its last line", not lost,
-          f"{len(after_test) - len(lost)} of {len(after_test)} in full; missing or cut: {lost[:4]}")
-    pages = [o for o in steps.get("test", []) if o]
-    v.add("a long list is paged, with the call for the next page named, and every page is delivered",
-          len(pages) > 1 and all("SCOPE MORE" in o for o in pages[:-1]) and "SCOPE MORE" not in pages[-1],
-          f"{len(pages)} pages; more-lines on {sum('SCOPE MORE' in o for o in pages)}")
-    lost = [m for m in after_service if m not in s or f"END-{m}" not in s]
-    v.add("entering a service folder loads 100% of the records of the service and the folder", not lost,
-          f"missing or cut: {lost}")
+    first = delivery(next((o for o in steps.get("test", []) if o), ""))
+    sent = [m for m in after_test if m in t]
+    broken = _whole(after_test, t)
+    v.add("starting an action sends its rules whole, within one call's budget, never cut mid-record",
+          bool(sent) and not broken and 0 < len(t) <= HOOK_BUDGET, f"{len(sent)} of {len(after_test)} sent, {len(t)} characters; cut mid-record: {broken[:3]}")
+    left = len(after_test) - len(sent)
+    v.add("what did not fit is counted in one line that names the call that loads it", left > 0 and first["cut"] == left and first["total"] == len(after_test),
+          f"{left} left out; the cut line says {first['cut']}; the heading says {first['sent']} of {first['total']}")
+    pages = [o for o in explicit_test if o]
+    got = [m for m in after_test if any(m in pg and f"END-{m}" in pg for pg in pages)]
+    v.add("the explicit load gives 100% of the records of the action, each to its last line, paged with the next call named",
+          len(got) == len(after_test) and len(pages) > 1 and all("SCOPE MORE" in o for o in pages[:-1]) and "SCOPE MORE" not in pages[-1],
+          f"{len(got)} of {len(after_test)} in full on {len(pages)} pages")
+    lost = [m for m in service_rules if m not in s or f"END-{m}" not in s] + [m for m in service_cards if m not in s]
+    v.add("entering a service folder sends its rules whole and its memories as one line", not lost, f"missing or cut: {lost}")
+    v.add("a memory is one line, never its body", not any(f"END-{m}" in s for m in service_cards), "")
     every = _union([o for outs in steps.values() for o in outs])
     leaked = [m for m in never if m in every]
     v.add("no record of another scope is loaded", not leaked, f"loaded: {leaked}")
     v.add("a scope loads once per session", not any(steps.get("repeat", [""])), f"printed {sum(len(o) for o in steps.get('repeat', []))} characters again")
     c = _union(steps.get("compact", []))
-    lost = [m for m in [*after_test, *after_service] if m not in c]
-    v.add("after a compaction every scope that was loaded comes back in full", bool(c) and not lost,
-          f"missing: {lost[:4]}" if c else "nothing delivered after the compaction")
+    d = delivery(next((o for o in steps.get("compact", []) if o), ""))
+    wanted = len(after_test) + len(service_rules) + len(service_cards)
+    v.add("after a compaction the scopes that were loaded come back, within one call's budget, with the rest counted",
+          bool(c) and 0 < len(c) <= HOOK_BUDGET and d["total"] == wanted and d["sent"] + (d["cut"] or 0) == wanted,
+          f"{d['sent']} sent, {d['cut']} cut, {d['total']} tagged, {len(c)} characters" if c else "nothing delivered after the compaction")
+    return v.finish()
+
+
+# ---- 2b. a typical build session: what the hook injects, call by call, measured ---------------------------------------
+
+def grade_budget(calls: list[dict], *, totals: dict[str, int], rule_marks: list[str], hidden: list[str], explicit: list[str],
+                 explicit_ids: list[str], total_cap: int, slow_ms: int = 5000) -> Verdict:
+    """*calls*: one dict per tool call of the session, in order: ``{call, kind, expect, text, ms}``; *kind* is ``readonly`` (a
+    status or query: nothing may be injected), ``repeat`` (a scope already given: nothing) or ``deliver`` (*expect* is the
+    scope label the heading must carry). *totals*: records tagged for each label. *rule_marks*: a rule's marker (its last line is
+    ``END-<marker>``). *hidden*: text that sits only in a memory's or a skill's body and must never be injected. *explicit*:
+    the pages of the explicit load of the fullest scope and *explicit_ids* the markers each record of it carries."""
+    v = Verdict("T7 hook budget: a typical build session injects only what is relevant, within a budget, once")
+    by_kind = lambda k: [c for c in calls if c["kind"] == k]
+    quiet = [c["call"] for c in by_kind("readonly") if c["text"]]
+    v.add("a read-only status or query call (gh pr checks, curl, git status, a read of a root file) injects nothing", not quiet and bool(by_kind("readonly")),
+          f"injected on: {quiet}")
+    again = [c["call"] for c in by_kind("repeat") if c["text"]]
+    v.add("a call whose scope was already given injects nothing", not again, f"injected on: {again}")
+    over = [(c["call"], len(c["text"])) for c in calls if len(c["text"]) > HOOK_BUDGET]
+    v.add(f"no call injects more than {HOOK_BUDGET} characters", not over, f"over: {over}")
+    every = _union([c["text"] for c in calls])
+    seen = [h for h in hidden if h in every]
+    v.add("a skill is its name and description and a memory is one line: no body is ever injected", not seen, f"bodies injected: {seen[:3]}")
+    broken = _whole(rule_marks, every)
+    v.add("a rule is sent whole or not at all", not broken, f"cut mid-rule: {broken[:3]}")
+    bad, got = [], []
+    for c in by_kind("deliver"):
+        d = delivery(c["text"])
+        want = totals.get(c["expect"], -1)
+        cut = d["cut"] or 0
+        if d["label"] != c["expect"] or d["total"] != want or len(d["records"]) != d["sent"] or d["sent"] + cut != want or d["cut"] == -1 \
+                or (d["sent"] < want and d["cut"] is None):
+            bad.append((c["call"], d["label"], d["sent"], d["cut"], d["total"], want))
+        got += d["records"]
+    v.add("each delivery says how many records the scope holds, sends the ones that fit and counts the rest in one line", bool(by_kind("deliver")) and not bad,
+          f"mismatches (call, label, sent, cut, total, wanted): {bad}")
+    dup = sorted({r for r in got if got.count(r) > 1})
+    v.add("no record is sent twice in the session", not dup, f"sent twice: {dup}")
+    total = sum(len(c["text"]) for c in calls)
+    v.add(f"the whole session injects at most {total_cap} characters", total <= total_cap, f"{total} characters over {len(calls)} calls")
+    pages = [o for o in explicit if o]
+    full = [m for m in explicit_ids if any(m in pg and (f"END-{m}" in pg or not m.startswith("B-")) for pg in pages)]
+    v.add("the explicit load of the same scope is still complete: every record, whole, paged", len(full) == len(explicit_ids) and len(pages) > 1,
+          f"{len(full)} of {len(explicit_ids)} on {len(pages)} pages")
+    slow = [(c["call"], int(c["ms"])) for c in calls if c["ms"] > slow_ms]
+    v.add("every hook call is quick", not slow, f"over {slow_ms} ms: {slow}")
+    v.evidence = {"characters_per_call": [(c["call"], len(c["text"]), int(c["ms"])) for c in calls], "total_characters": total,
+                  "calls_that_injected": sum(1 for c in calls if c["text"])}
     return v.finish()
 
 
