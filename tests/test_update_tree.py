@@ -9,6 +9,7 @@ fake ``run_sync``. Names here are synthetic.
 import hashlib
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -36,9 +37,25 @@ def tree_env(monkeypatch, tmp_path):
     return calls
 
 
-def make_repo(tmp_path, name, *, parent=WORK, origin=True, records=(), via="bootstrap", git_file=False):
+def record_node(wiki: Path, origin: str | None = None):
+    """The node ``shapa node sync`` leaves in the global wiki for the repo of *wiki*: its key and its git origin (*origin* says another)."""
+    from shapa import node
+
+    key = hierarchy.repo_key(wiki)
+    body = {"key": key, "updated": "2026-01-01", "northstar": "", "fires": [], "principles": [], "mistakes": 0, "counts": {},
+            "path": [], "type": "", "read_stage": 0, "global_access": None,
+            "origin": remotesync.git_origin(wiki) if origin is None else origin}
+    c = db.connect(config.global_root(), create=True)
+    try:
+        node._write(c, key, body, datetime.now(timezone.utc))
+    finally:
+        c.close()
+
+
+def make_repo(tmp_path, name, *, parent=WORK, origin=True, records=(), via="bootstrap", git_file=False, node=True, node_origin=None):
     """A checkout ``<tmp>/<parent>/<name>`` with a git origin, a real wiki database and the given rows; registered the way a session
-    that merely opened it would (via=bootstrap), so only the TREE can make it trusted."""
+    that merely opened it would (via=bootstrap), so only the TREE can make it trusted. Its node (key and origin) is in the global
+    wiki, as the session-end hook leaves it (*node* False: none; *node_origin*: the origin the node records instead)."""
     root = tmp_path / parent / name
     (root).mkdir(parents=True)
     if git_file:
@@ -57,6 +74,8 @@ def make_repo(tmp_path, name, *, parent=WORK, origin=True, records=(), via="boot
     c.close()
     if via:
         registry.register([w], via=via)
+    if node:
+        record_node(w, node_origin)
     return w.resolve()
 
 
@@ -247,10 +266,11 @@ def test_keep_clones_leaves_them_in_the_registry_but_still_never_treats_them(wor
     assert sum("kept in the registry" in d for d in step["details"]) == 2
 
 
-@pytest.mark.parametrize("where", ["agent-1234abcd/alpha", ".worktrees/alpha", "scratch/alpha"])
+@pytest.mark.parametrize("where", ["work/alpha/.worktrees/alpha", "work/alpha/.claude/worktrees/agent-1234abcd", "scratch/alpha"])
 def test_a_checkout_in_a_clone_folder_is_never_a_wiki_of_its_own_even_when_named_like_a_tree_repo(world, capsys, monkeypatch, where):
     monkeypatch.setattr(remotesync, "temp_roots", lambda: [world.tmp / "scratch"])
-    fake = make_repo(world.tmp, where.split("/")[1], parent=where.split("/")[0], via="init", records=["Deploy to staging before production"])
+    parent, _, name = where.rpartition("/")
+    fake = make_repo(world.tmp, name, parent=parent, via="init", records=["Deploy to staging before production"], node=False)
     registry.register([world.alpha], via="init")
     run(world, capsys)
     assert fake not in world.store.roots and world.alpha in world.store.roots
@@ -270,14 +290,24 @@ def test_a_repo_that_only_starts_with_agent_is_still_a_repo(world, capsys):
     assert by_key(out)["agent-pay"]["status"] == "done" and pay in world.store.roots and str(pay) in registry.load()
 
 
-def test_a_checkout_of_a_repository_another_checkout_holds_is_a_clone(world, capsys):
-    twin = make_repo(world.tmp, "alpha-copy", parent="other", via="init")       # same origin as alpha, registered later
-    (twin.parent / ".git" / "config").write_text((world.alpha.parent / ".git" / "config").read_text(encoding="utf-8"), encoding="utf-8")
+def test_checkouts_of_one_repository_are_kept_reported_and_the_one_with_a_key_still_syncs(world, capsys):
+    cfg = (world.alpha.parent / ".git" / "config").read_text(encoding="utf-8")
+    keyed = make_repo(world.tmp, "alpha-keyed", parent="other", via="init", node=False)       # same origin as alpha, registered later
+    plain = make_repo(world.tmp, "alpha-plain", parent="other", via="init", node=False)
+    for twin in (keyed, plain):
+        (twin.parent / ".git" / "config").write_text(cfg, encoding="utf-8")
+    write_state(keyed, "alpha-keyed")                                                         # it syncs under a key of its own
     reg = registry.load()
-    reg[str(world.alpha)]["added"], reg[str(twin)]["added"] = "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z"
+    reg[str(world.alpha)]["added"] = "2026-01-01T00:00:00Z"
+    reg[str(keyed)]["added"], reg[str(plain)]["added"] = "2026-02-01T00:00:00Z", "2026-03-01T00:00:00Z"
     Path(os.environ["SHAPA_REGISTRY"]).write_text(json.dumps({"version": 1, "wikis": reg}), encoding="utf-8")
-    run(world, capsys)
-    assert twin not in world.store.roots and str(twin) not in registry.load() and str(world.alpha) in registry.load()
+    out = run(world, capsys)
+    left = registry.load()
+    assert str(keyed) in left and str(plain) in left and left[str(keyed)]["via"] == "init"   # none dropped, init trust not lost
+    assert keyed in world.store.roots and str(world.alpha) in left                            # the keyed one still syncs
+    step = next(s for s in out["steps"] if s["name"] == "wikis")
+    assert any(str(plain) in d and str(world.alpha.parent) in d and "both stay" in d for d in step["details"])     # both are named
+    assert not any("dropped from the registry" in d and "/other/" in d for d in step["details"])
 
 
 # --- the tree ------------------------------------------------------------------------------------------------------------------------
@@ -334,7 +364,7 @@ def syncstate_mod():
 
 
 def test_a_repo_with_no_git_origin_reports_that_it_needs_a_key_and_nothing_else_stops(world, capsys, monkeypatch):
-    noorigin = make_repo(world.tmp, "noorigin", origin=False, records=["Deploy to staging"])
+    noorigin = make_repo(world.tmp, "noorigin", origin=False, records=["Deploy to staging"], via="init")   # no origin to tie it by: init does
     link_tree(["alpha", "noorigin"])
 
     def run_sync(client, rdir, roots, **kw):
@@ -360,6 +390,87 @@ def test_a_wiki_of_unscopable_records_converges_over_runs_with_the_remainder_nam
         detail = tree["alpha"]["stages"]["classify"]["detail"]
     assert asked == [6, 2, 0] and "cannot place" in detail and "left for the next run" not in detail
     assert len(actions(world.alpha)) == 7
+
+
+# --- PR #49 review: a registry entry is dropped only when it is PROVABLY a clone ----------------------------------------------------
+
+def test_a_primary_cloned_from_a_local_path_that_the_operator_keyed_is_not_dropped_and_syncs(world, capsys):
+    mine = make_repo(world.tmp, "mine", parent="else", via="init", records=["Unique record only in mine"], node=False)
+    (mine.parent / ".git" / "config").write_text(f'[remote "origin"]\n\turl = {world.alpha.parent}\n', encoding="utf-8")
+    write_state(mine, "mine")                                                  # the operator gave it a key: it is a repo of its own
+    assert remotesync.clone_of(mine, named=True) is None
+    out = run(world, capsys)
+    assert str(mine) in registry.load() and mine in world.store.roots
+    assert not any("dropped" in d and str(mine) in d for s in out["steps"] for d in s["details"])
+
+
+def test_a_clone_is_dropped_only_for_a_layout_a_harness_makes_never_for_a_folder_name_up_the_path(world, capsys):
+    assert remotesync.clone_reason(world.alpha) == ""
+    assert remotesync.clone_reason(world.clones[0]) and remotesync.clone_reason(world.clones[1])
+    for under in ("agent-stack", "agent-pay", ".worktrees-old", "worktrees"):
+        repo = make_repo(world.tmp, "omega", parent=under, via="init", records=["Deploy to staging"], node=False)
+        assert remotesync.clone_reason(repo) == "", under
+        assert str(repo) in registry.load()
+
+
+def test_a_primary_below_a_folder_named_agent_something_is_a_primary_in_the_tree(world, capsys):
+    omega = make_repo(world.tmp, "omega", parent="agent-stack", via="init", records=["Deploy to staging before production"])
+    write_state(omega, "omega")
+    link_tree(["alpha", "beta", "gamma", "omega"])
+    out = run(world, capsys)
+    assert by_key(out)["omega"]["status"] == "done" and omega in world.store.roots and str(omega) in registry.load()
+
+
+def test_a_worktree_folder_with_no_checkout_around_it_is_not_a_worktree(world, capsys):
+    lone = make_repo(world.tmp, "omega", parent=".worktrees", via="init", records=["Deploy to staging"], node=False)   # nobody's .worktrees
+    assert remotesync.clone_reason(lone) == "" and str(lone) in registry.load()
+
+
+def test_a_foreign_checkout_with_the_name_of_a_tree_key_is_never_treated_or_synced(world, capsys):
+    foreign = make_repo(world.tmp, "ghost", parent="downloads/x", via="bootstrap", records=["Foreign text"],
+                        node_origin="git.example/owner/the-real-ghost")        # the node knows the real repo's origin: not this one's
+    before = digest(foreign)
+    out = run(world, capsys)
+    assert by_key(out)["ghost"]["status"] == "skipped" and "no checkout of it found on this machine" in by_key(out)["ghost"]["reason"]
+    assert foreign not in world.store.roots and digest(foreign) == before and actions(foreign) == []
+
+
+def test_a_node_with_no_origin_trusts_only_a_wiki_the_operator_set_up(world, capsys):
+    made = make_repo(world.tmp, "delta", parent="mine", via="init", records=["Review the diff"], node_origin="")
+    opened = make_repo(world.tmp, "epsilon", parent="theirs", via="bootstrap", records=["Review the diff"], node_origin="")
+    link_tree(["alpha", "delta", "epsilon"])
+    tree = by_key(run(world, capsys))
+    assert tree["delta"]["status"] == "done" and made in world.store.roots
+    assert tree["epsilon"]["status"] == "skipped" and opened not in world.store.roots
+
+
+def test_an_unregistered_sibling_folder_is_found_only_by_its_recorded_origin(world, capsys):
+    sibling = make_repo(world.tmp, "zeta", records=["Review the diff"], via=None, node_origin="git.example/owner/elsewhere")
+    link_tree(["alpha", "zeta"])
+    tree = by_key(run(world, capsys))
+    assert tree["zeta"]["status"] == "skipped" and sibling not in world.store.roots
+
+
+def test_a_dry_run_makes_no_model_call_and_writes_nothing_anywhere(world, capsys):
+    def files(root):
+        return {str(p.relative_to(root)): (p.stat().st_size, p.stat().st_mtime_ns) for p in root.rglob("*") if p.is_file()}
+
+    wikis = (world.alpha, world.beta, world.gamma)
+    before = {w: files(w) for w in wikis}
+    registry_before = dict(registry.load())
+    out = run(world, capsys, "--dry-run")
+    assert world.calls == [] and {w: files(w) for w in wikis} == before and registry.load() == registry_before
+    step = next(s for s in out["steps"] if s["name"] == "classify")
+    assert any("would go to the model" in d and "no call was made" in d for d in step["details"])
+    assert not any(".shapa-index.db" in name for w in wikis for name in files(w))
+
+
+def test_the_classify_command_in_dry_run_makes_no_model_call_and_writes_nothing(world, capsys):
+    before = sorted(p.name for p in world.alpha.iterdir())
+    with pytest.raises(SystemExit):
+        classify.main(["--dry-run", "--wiki", str(world.alpha)])
+    assert world.calls == [] and sorted(p.name for p in world.alpha.iterdir()) == before
+    assert "would go to the model" in capsys.readouterr().out
 
 
 # --- break-it ----------------------------------------------------------------------------------------------------------------------

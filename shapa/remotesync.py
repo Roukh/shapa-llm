@@ -139,8 +139,10 @@ def clone_of(root, *, named: bool = False) -> Path | None:
     has a wiki when (1) its ``origin`` is a path on this machine that names that checkout, unless *named* (the operator gave the
     wiki a key, now or earlier: a primary cloned from a local copy must still sync), or (2) it sits INSIDE that checkout's tree and
     the two have the same ``host/owner/repo`` origin, or (3) a checkout registered ANYWHERE before it has that same origin (a clone
-    made in a scratch folder is no repo of its own either). A repo nested in another with a different origin is its own repo; a
-    clone on another machine has nothing around it and is that machine's primary."""
+    made in a scratch folder is no repo of its own either), unless *named*. This is what a SYNC needs to pick ONE hosted wiki; it
+    proves nothing about the checkout, so :func:`clone_reason` (what ``shapa update`` drops from the registry) never uses it. A repo
+    nested in another with a different origin is its own repo; a clone on another machine has nothing around it and is that
+    machine's primary."""
     here = checkout_dir(root)
     try:
         real = here.resolve()
@@ -160,11 +162,11 @@ def clone_of(root, *, named: bool = False) -> Path | None:
         for parent in real.parents:
             if (parent / ".git").is_dir() and _has_wiki(parent) and _identity(origin_url(parent)) == ident:
                 return parent
-        return _registered_primary(real, ident)
+        # a key the operator chose makes a distinct hosted wiki: an older twin of the same origin is no reason to refuse it
+        return None if named else _registered_primary(real, ident)
     return None
 
 
-_AGENT_DIR = re.compile(r"agent-.+")
 _AGENT_OWN = re.compile(r"agent-[0-9a-f]{6,}")   # the name an agent's worktree gets (agent- plus a hex id)
 
 
@@ -183,29 +185,37 @@ def temp_roots() -> list[Path]:
     return out
 
 
-def clone_reason(wiki_root, origin: bool = True) -> str:
-    """Why the checkout *wiki_root* sits in is a worktree or a clone of another checkout, and so no wiki of its own; ``""`` for a
-    primary. A checkout is one when it sits under a ``.worktrees`` folder, or inside an ``agent-*`` folder (or is named like an
-    agent's own, ``agent-`` and a hex id: a repo that merely starts with ``agent-`` is still a repo), or in a temp folder; when its
-    ``.git`` is a FILE (a linked worktree); or when :func:`clone_of` finds a checkout it copies. The folder rules read the real
-    path, so a symlink cannot move a clone out of its folder."""
+def clone_reason(wiki_root) -> str:
+    """Why the checkout *wiki_root* sits in is PROVABLY a worktree or a copy of another checkout, and so no wiki of its own; ``""``
+    for anything else. Only the layout a harness or a builder makes counts: a ``.worktrees/<name>`` folder of a git checkout, a
+    ``<checkout>/.claude/worktrees/agent-<hex>`` folder, a ``.git`` that is a FILE (a linked git worktree, whose common dir is the
+    primary's), or a temp folder of this machine. A folder name further up the path never counts (``~/Projects/agent-pay/web`` is a
+    repo), and neither does a shared origin: two checkouts of one repository are both the operator's until they say otherwise
+    (:func:`clone_of` names the candidate, for a report). The folder rules read the real path, so a symlink cannot move a clone out
+    of its folder."""
     try:
-        real = checkout_dir(wiki_root).resolve()
+        return _folder_reason(checkout_dir(wiki_root).resolve())
     except OSError:
         return ""
-    reason = _folder_reason(real)
-    if reason or not origin:   # origin=False: the folder rules alone (the operator's tree names the primary, whatever the origins say)
-        return reason
-    primary = clone_of(wiki_root)
-    return f"a clone of {primary}: the same repository" if primary else ""
+
+
+def _layout_reason(real: Path) -> str:
+    """The worktree layouts of :func:`clone_reason`, each tied to the checkout that holds it (its ``.git`` is there)."""
+    for a in real.parents:
+        holder = a.parent
+        if a.name == ".worktrees" and (holder / ".git").exists():
+            return f"it sits under {holder}/.worktrees"
+        if (a.name == "worktrees" and holder.name == ".claude" and (holder.parent / ".git").exists()
+                and _AGENT_OWN.fullmatch(real.relative_to(a).parts[0])):
+            return f"it is an agent's worktree of {holder.parent}"
+    return ""
 
 
 def _folder_reason(real: Path, temp: bool = True) -> str:
     """The folder rules of :func:`clone_reason` for the resolved checkout *real*: where it sits, and what its ``.git`` is."""
-    if ".worktrees" in real.parts:
-        return "it sits under a .worktrees folder"
-    if any(_AGENT_DIR.fullmatch(p.name) for p in real.parents) or _AGENT_OWN.fullmatch(real.name):
-        return "it sits in an agent-* folder"
+    reason = _layout_reason(real)
+    if reason:
+        return reason
     for t in (temp_roots() if temp else ()):
         if real.is_relative_to(t):
             return "it sits in a temp folder"

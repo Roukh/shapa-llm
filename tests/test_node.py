@@ -69,7 +69,8 @@ def test_sync_writes_one_tagged_document_of_compact_json_with_the_documented_sha
     assert d.alias == "node:my-repo" and d.mime == "application/json" and tags == [db.NODE_TAG]
     assert d.source == "node" and db.project_of(tags) is None             # not a project document
     assert list(body) == ["key", "updated", "northstar", "fires", "principles", "mistakes", "counts",
-                          "path", "type", "read_stage", "global_access"]
+                          "path", "type", "read_stage", "global_access", "origin"]
+    assert body["origin"] == "git.example/owner/my-repo"                  # host/owner/repo of its git origin, no scheme or user
     assert body["path"] == [] and body["type"] == "" and body["read_stage"] == 0 and body["global_access"] is None
     assert body["key"] == "my-repo" and body["updated"] == "2026-10-03"
     assert body["principles"] == [[pid, body["principles"][0][1], SHARED]]
