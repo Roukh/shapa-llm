@@ -23,7 +23,7 @@ import os
 import sys
 from pathlib import Path
 
-from shapa import config, hierarchy, policy, policypacks
+from shapa import config, hierarchy, policy, policycompile, policypacks
 
 #: Variables the agent harnesses set in the shell they give an agent (checked 2026-12). Not a security
 #: boundary: the terminal requirement and the guard are.
@@ -251,6 +251,23 @@ def cmd_set(args, cwd) -> int:
     return 0
 
 
+def cmd_compile(args, cwd) -> int:
+    if args.out:
+        refuse_unless_operator()  # harness settings are the operator's, like the policy itself
+    source = args.out or args.base
+    base = policycompile.read_settings(source) if source else None
+    kwargs = {"device": args.device} if args.device else {}
+    settings, notes = policycompile.COMPILERS[args.harness](policy.load(cwd), base, **kwargs)
+    for note in notes:
+        print(f"note: {note}", file=sys.stderr)
+    if args.out:
+        changed = policycompile.write_settings(args.out, settings)
+        print(f"{'wrote' if changed else 'unchanged'} {args.out}")
+    else:
+        print(json.dumps(settings, indent=2))
+    return 0
+
+
 # --- the command ----------------------------------------------------------------------------------------
 
 def run(argv: list[str], cwd=None) -> int:
@@ -266,11 +283,16 @@ def run(argv: list[str], cwd=None) -> int:
     t.add_argument("--unset", action="store_true")
     t.add_argument("--layer", choices=("global", "repo", "service"), default="repo")
     t.add_argument("--dir", help="the service folder, for --layer service")
+    k = sub.add_parser("compile", help="the policy as one harness's settings (printed, or merged into --out)")
+    k.add_argument("harness", choices=sorted(policycompile.COMPILERS))
+    k.add_argument("--out", help="merge into this settings file (the operator's: needs a terminal); default: print")
+    k.add_argument("--base", help="when printing, merge into a copy of this settings file")
+    k.add_argument("--device", help="the policy's device name for this harness (default: the harness)")
     args = p.parse_args(argv)
     here = Path(cwd if cwd is not None else Path.cwd())
     try:
-        return {"show": cmd_show, "check": cmd_check, "set": cmd_set}[args.cmd](args, here)
-    except CommandError as exc:
+        return {"show": cmd_show, "check": cmd_check, "set": cmd_set, "compile": cmd_compile}[args.cmd](args, here)
+    except (CommandError, policycompile.CompileError) as exc:
         print(f"shapa: {exc}", file=sys.stderr)
         return 2
 
