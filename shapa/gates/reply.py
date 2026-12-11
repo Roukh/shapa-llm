@@ -50,6 +50,7 @@ STRUCTURE = (
     (re.compile(r"^\s*\|.*\|\s*$", re.M), "a table"),
     (re.compile(r"^\s*>\s?\S", re.M), "a quote"),
     (re.compile(r"^\s*(?:```|~~~)", re.M), "a code fence"),
+    (re.compile(r"^\s*(?:={3,}|-{3,}|\*{3,}|_{3,})\s*$", re.M), "a rule line"),
 )
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 

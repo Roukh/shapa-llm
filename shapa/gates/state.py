@@ -13,6 +13,7 @@ import contextlib
 import fcntl
 import json
 import os
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -29,13 +30,28 @@ def state_dir() -> Path:
     return (Path(env).expanduser() if env else Path.home() / ".shapa") / "gates"
 
 
+def _trusted(path: Path) -> None:
+    """Refuse a state directory or file somebody else could have put there: not a real directory of this user, or
+    writable by group or others, or a state file that is a link or not a regular file. ``OSError`` means "do not use"."""
+    directory = os.lstat(path.parent)
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o022:
+        raise OSError("the gates state directory is not private to this user")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise OSError("the gates state file is not a regular file of this user")
+
+
 @contextlib.contextmanager
 def _locked(path: Path):
     """True when the lock beside *path* is held, False when it could not be taken in time."""
     fd = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(str(path) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        _trusted(path)
+        fd = os.open(str(path) + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         deadline = time.monotonic() + LOCK_WAIT_S
         while True:
             try:

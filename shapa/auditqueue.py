@@ -39,6 +39,7 @@ from pathlib import Path
 STALE_HOURS = 8
 POLL_SECONDS = 30
 KEEP_FINISHED = 50
+MAX_PENDING = 100
 LISTED_FILES = 40
 ITEM_LOG_DEPTH = 500
 GIT_TIMEOUT_S = 20
@@ -174,6 +175,8 @@ def add(conn, item: str, target: Path, base: str | None) -> str:
     if not top:
         raise AuditError(f"--target {target} is not a git checkout")
     target = Path(top)
+    if any(ord(c) < 32 or ord(c) == 127 for c in str(target)):
+        raise AuditError("the target path has a control character, and the brief would carry it to the auditor")
     base = checked_base(target, base)
     state = snapshot(target)
     with transaction(conn):
@@ -189,6 +192,8 @@ def add(conn, item: str, target: Path, base: str | None) -> str:
             conn.execute("UPDATE a_audit SET target=?, head=?, dirty=?, reaudit=?, base=? WHERE id=?",
                          (str(target), state["head"], int(state["dirty"]), int(reaudit), use, existing["id"]))
             return f"refreshed A{existing['id']} for {item} (position {pending_position(conn, existing['id'])})"
+        if conn.execute("SELECT COUNT(*) FROM a_audit WHERE state = 'pending'").fetchone()[0] >= MAX_PENDING:
+            raise AuditError(f"{MAX_PENDING} audits are already queued; run or finish them first")
         cursor = conn.execute(
             "INSERT INTO a_audit(item, state, added, target, base, head, dirty, reaudit) VALUES (?,?,?,?,?,?,?,?)",
             (item, "pending", _now().isoformat(), str(target), use, state["head"], int(state["dirty"]), int(reaudit)))

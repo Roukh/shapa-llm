@@ -7,7 +7,7 @@ honest, both because the transcript is the thing under test:
 * A skill counts as invoked only when the agent called the ``Skill`` tool with that name AND the tool's result
   came back without an error. A sentence in the agent's own text that says it used a skill is never read.
 * The path of the transcript is never taken from the payload alone: :func:`trusted_path` derives where it must
-  be from the session's transcript and the agent id, and a different path in the payload is refused.
+  be from the session transcript and the agent id, and a different path in the payload is ignored.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from pathlib import Path
 
 MAX_BYTES = 64 * 1024 * 1024
 MAX_LINES = 200_000
-ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 NAME_RE = re.compile(r"agent-[A-Za-z0-9_-]{1,64}\.jsonl\Z")
 #: A tool whose call can write files (every tool an agent has beside reading ones, and any MCP tool).
 WRITING_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"})
@@ -49,9 +49,7 @@ def trusted_path(payload: dict) -> tuple[Path | None, str]:
     if agent_id and ID_RE.match(agent_id) and isinstance(main, str) and main:
         expected = Path(main).with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl"
     if expected is not None:
-        if isinstance(given, str) and given and _real(given) != _real(expected):
-            return None, "the transcript path in the payload is not the one this agent's session would have"
-        chosen = expected
+        chosen = expected  # a payload that names another path is ignored, never followed
     elif isinstance(given, str) and given:
         chosen = Path(given)
         if not NAME_RE.match(chosen.name) or chosen.parent.name != "subagents":
@@ -69,13 +67,6 @@ def trusted_path(payload: dict) -> tuple[Path | None, str]:
     if info.st_size > MAX_BYTES:
         return None, "the transcript is too large to read"
     return chosen, ""
-
-
-def _real(path) -> str:
-    try:
-        return os.path.realpath(path)
-    except (OSError, ValueError):
-        return str(path)
 
 
 def canonical(name: str) -> str:
@@ -106,7 +97,7 @@ def read(path: Path) -> Activity:
                 break
             try:
                 entry = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):  # a line nested past the parser's depth is no entry
                 continue
             message = entry.get("message") if isinstance(entry, dict) else None
             blocks = message.get("content") if isinstance(message, dict) else None

@@ -102,10 +102,12 @@ def test_naming_the_skill_in_text_only_does_not_count(env):
 def test_a_skill_call_that_errored_does_not_count(env):
     start(env)
     code_change(env)
+    code_change(env, "test_app.py", "def test_it():\n    pass\n")  # the artifact is there: only the calls decide
     env.write_transcript("a1", [*skill_call("roukh-skill", "s0"), *skill_call("tdd", "s1", error=True),
                                 *skill_call("sharp-edges", "s2"), *edit_call(str(env.repo / "app.py"), "e1")])
     out = stop(env)
-    assert out["decision"] == "block" and "tdd" in out["reason"] and "sharp-edges" not in out["reason"]
+    assert out["decision"] == "block" and "tdd (no successful" in out["reason"]
+    assert "sharp-edges" not in out["reason"] and "roukh-skill" not in out["reason"]
 
 
 def test_a_skill_with_an_artifact_needs_it_not_only_the_call(env):

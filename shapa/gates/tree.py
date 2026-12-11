@@ -69,7 +69,8 @@ def _digest(path: Path) -> str:
         sha = hashlib.sha1()
         with path.open("rb") as handle:
             sha.update(handle.read(HASH_BYTES))
-        return f"{path.stat().st_size}:{sha.hexdigest()}"
+        info = path.stat()  # size and mtime also see an edit past the first HASH_BYTES of a big file
+        return f"{info.st_size}:{info.st_mtime_ns}:{sha.hexdigest()}"
     except (OSError, ValueError):
         return "?"
 

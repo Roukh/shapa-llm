@@ -34,6 +34,7 @@ SKILL_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 FEATURE_BRANCH = re.compile(r"(F[0-9]{1,6})(?:-|$)")
 MAX_SKILLS = 6
 MAX_TOKENS = 20
+BODY_READ = 65536  # characters of a job body read: a body may be a megabyte
 TABLE = "subagents"
 #: Skills that leave an artifact the gate can look for in the changed files.
 OUTCOMES = {"tdd": "a test file changed beside the code"}
@@ -44,7 +45,7 @@ def named_skills(body: str) -> list[str]:
     """The skill names of the ``Skills:`` line of a job body, in order, at most MAX_SKILLS. The line ends at the
     first period that follows a name (``Skills: a, b. Spec: ...``)."""
     names: list[str] = []
-    for found in SKILLS_LINE.finditer(body or ""):
+    for found in SKILLS_LINE.finditer((body or "")[:BODY_READ]):
         text = re.split(r"\.(?:\s|$)", found.group(1), maxsplit=1)[0]
         for token in re.split(r"[,\s]+(?:and\s+)?", text)[:MAX_TOKENS]:
             token = token.strip().strip("`*_()").lower()
