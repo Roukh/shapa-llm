@@ -1,0 +1,75 @@
+# Web and browser tools. The analyzer (shapa/guard/web.py) reads every `web_*` table of every loaded pack and
+# merges them, so the operator's own providers go in a private pack with a table of their own (for example
+# `web_private`); the one rule here denies what it finds. Format: shapa/guard/packs.py.
+#
+#   secret_pages     regexes (case-insensitive, matched on the normalized URL) of pages that show a secret
+#   settings_roots   a provider's /settings path, denied whole unless one of its safe_subpaths also matches
+#   denied_tools     MCP tools (mcp__SERVER__TOOL) that return secrets outright
+#   denied_keywords  words that make an MCP tool's own name a secret reader
+#   allowed_tools    exceptions to the two lists above
+#   isolated_servers browser servers that run on a throwaway profile with no sign-ins
+#   deny_servers     every tool of these servers is denied unless it is in safe_tools[server]
+#   safe_tools       per server, the read-only tools known not to return a secret
+
+[pack]
+name = "web"
+version = 1
+
+[tables.web_public]
+secret_pages = [
+  'supabase\.com/dashboard/project/[^/\s]+/settings/(database|api(-?keys?)?|jwt|auth|vault|integrations)',
+  'supabase\.com/dashboard/project/[^/\s]+/auth/providers',
+  'supabase\.com/dashboard/project/[^/\s]+/sql',
+  'supabase\.com/dashboard/.*[?&]showConnect\b',
+  '[?&]showConnect=(true|1)\b',
+  'vercel\.com/[^/\s]+/[^/\s]+/settings/environment-variables',
+  'vercel\.com/account/tokens',
+  'vercel\.com/[^/\s]+/settings/tokens',
+  'vercel\.com/[^/\s]+/[^/\s]+/settings/integrations',
+  'github\.com/[^\s]*/settings/secrets',
+  'github\.com/[^\s]*/settings/keys',
+  'github\.com/settings/tokens',
+  'github\.com/settings/(developers|apps|personal-access-tokens)',
+  'dashboard\.stripe\.com/[^\s]*apikeys',
+  'dashboard\.stripe\.com/[^\s]*webhooks',
+  'console\.anthropic\.com/[^\s]*(api-?keys|/keys)',
+  'platform\.openai\.com/[^\s]*api-keys',
+  'console\.cloud\.google\.com/apis/credentials',
+  'console\.aws\.amazon\.com/iam/[^\s]*security_credentials',
+  'dash\.cloudflare\.com/[^\s]*api-tokens',
+  'dashboard\.clerk\.com/[^\s]*api-keys',
+  'app\.clickup\.com/[^\s]*settings/apps',
+  '(www\.)?firecrawl\.dev/[^\s]*api-keys',
+  '([a-z0-9-]+\.)?posthog\.com/project/[^/\s]+/settings',
+  'console\.twilio\.com',
+  'resend\.com/api-keys',
+  'console\.neon\.tech/[^\s]*(connect|connection)',
+  'console\.upstash\.com/(redis|kafka|vector|qstash)/[^\s]+',
+  '/(api-?keys?|secrets?|credentials?|tokens?|environment-variables|env-vars|connection-string|password|oauth/clients)(/|$|[?#])',
+]
+settings_roots = [
+  { pattern = 'supabase\.com/(?:[^\s]*/)?settings(/|$|[?#])', safe_subpaths = [] },
+  { pattern = 'vercel\.com/(?:[^\s]*/)?settings(/|$|[?#])', safe_subpaths = [] },
+  { pattern = 'github\.com/(?:[^\s]*/)?settings(/|$|[?#])', safe_subpaths = [] },
+  { pattern = 'dashboard\.stripe\.com/(?:[^\s]*/)?settings(/|$|[?#])', safe_subpaths = [] },
+  { pattern = 'dashboard\.clerk\.com/(?:[^\s]*/)?settings(/|$|[?#])', safe_subpaths = [] },
+]
+denied_tools = ['mcp__vercel__get_project_env', 'mcp__vercel__filter_project_envs', 'mcp__vercel__get_shared_env_var', 'mcp__vercel__get_auth_token', 'mcp__vercel__get_project_token', 'mcp__vercel__create_api_keys', 'mcp__vercel__create_edge_config_token', 'mcp__vercel__create_sdk_key', 'mcp__vercel__exchange_sso_token', 'mcp__vercel__get_edge_config_token']
+denied_keywords = ['token', 'secret', 'credential', 'password', 'api_key', 'apikey', 'env_var', 'get_project_env', 'decrypt', 'service_role', 'anon_key', 'publishable_key', 'signing_key', 'private_key', 'keys', 'jwt', 'connection_string', 'dsn', 'webhook_secret', 'variables', 'env']
+allowed_tools = []
+isolated_servers = ['chrome-devtools']
+deny_servers = ['supabase', 'vercel', 'github', 'stripe', 'clerk', 'anthropic', 'openai', 'google-cloud', 'aws', 'cloudflare', 'clickup', 'firecrawl', 'posthog', 'twilio', 'resend', 'neon', 'upstash']
+
+[tables.web_public.safe_tools]
+supabase = ['list_projects', 'list_organizations', 'list_tables', 'list_extensions', 'list_edge_functions', 'list_migrations', 'list_branches', 'get_logs', 'get_project_url']
+vercel = ['list_projects', 'list_deployments', 'list_domains', 'status', 'search_vercel_documentation']
+github = ['search_repositories', 'get_repository', 'list_issues', 'get_issue', 'list_pull_requests', 'get_pull_request', 'search_code']
+stripe = ['list_products', 'list_prices']
+clerk = ['list_organizations']
+
+[[rule]]
+id = "web.refused"
+kind = ["web", "mcp"]
+fact = "web.refused"
+decision = "deny"
+reason = "{why}"

@@ -61,6 +61,17 @@ PATTERNS = PATTERNS + tuple(
     (spec["name"], re.compile(spec["re"], re.I if "i" in spec["flags"] else 0)) for spec in TABLE["secrets"])
 
 
+#: Patterns for output that must not show a secret at all (a tool result handed back to an agent): the same
+#: masking with a broader net. A bare ``NAME_KEY=value`` or ``password: value`` line, and a Twilio SID. Not applied to
+#: memory records, where a prose line such as ``Token: expired`` should stay.
+STRICT_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
+    ("twilio-sid", re.compile(r"\b(?:AC|SK)[a-f0-9]{32}\b")),
+    ("secret-assignment-line", re.compile(
+        r"(?im)^[ \t]*[\"']?[A-Za-z0-9_]*(?:KEY|SECRET|PASSWORD|TOKEN|PASS|PWD)[A-Za-z0-9_]*[\"']?[ \t]*[:=][ \t]*[\"']?"
+        r"(?P<secret>[^\s\"']{6,})[\"']?[ \t]*$")),
+)
+
+
 def _mask(match: re.Match) -> str:
     if "secret" in match.re.groupindex and match.group("secret") is not None:
         start, end = match.span("secret")
@@ -103,16 +114,17 @@ def _join_split_prefixes(text: str) -> str:
     return text
 
 
-def scrub(text: str) -> tuple[str, int]:
+def scrub(text: str, strict: bool = False) -> tuple[str, int]:
     """Return ``(redacted_text, hits)``. Idempotent: the placeholder itself
     never matches any pattern. A secret split by whitespace (a wrapped or
     reflowed line) is caught both ways: a short first piece is re-joined
-    before matching, and key-shaped pieces after a match are absorbed."""
+    before matching, and key-shaped pieces after a match are absorbed.
+    ``strict`` adds :data:`STRICT_PATTERNS`."""
     if not text:
         return text, 0
     hits = 0
     out = _join_split_prefixes(text)
-    for _name, pattern in PATTERNS:
+    for _name, pattern in PATTERNS + (STRICT_PATTERNS if strict else ()):
         out, n = pattern.subn(_mask, out)
         hits += n
     if hits:
@@ -120,6 +132,6 @@ def scrub(text: str) -> tuple[str, int]:
     return out, hits
 
 
-def redact(text: str) -> str:
+def redact(text: str, strict: bool = False) -> str:
     """:func:`scrub` without the hit count."""
-    return scrub(text)[0]
+    return scrub(text, strict)[0]

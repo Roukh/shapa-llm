@@ -216,9 +216,10 @@ commands:
                  the standing rules come back at a task start and after a
                  context compaction (hooks of Claude Code and Cursor, MCP
                  tool `reload`); `log` lists each reload with its rule revs
-  hook pretool --harness claude|codex|gemini|opencode
+  hook pretool|posttool --harness claude|codex|gemini|opencode
                  the guard: reads one pre-tool payload on stdin and answers
-                 allow, deny or ask in that harness's format; fails closed
+                 allow, deny or ask in that harness's format; fails closed;
+                 posttool keeps the tab state and redacts an MCP result
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)

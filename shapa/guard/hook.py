@@ -29,11 +29,14 @@ import signal
 import sys
 from dataclasses import dataclass
 
-from shapa.guard import engine, event as ev, packs as packmod
+from shapa.guard import engine, event as ev, packs as packmod, web
 from shapa.guard.facts import DeadlineExceeded
 
 #: Bytes of stdin read. A payload over this is refused unparsed.
 MAX_INPUT = 1024 * 1024
+#: A tool's result can carry an image, so the post hook reads more; past this it withholds the output.
+MAX_POST_INPUT = 32 * 1024 * 1024
+POST_DEADLINE_S = 5.0
 REASON_MAX = 2000
 
 
@@ -111,22 +114,48 @@ def run(harness: str, raw, *, packs: packmod.PackSet | None = None, deadline_s: 
         return deny(harness, f"the check failed ({type(error).__name__}), so the call is refused")
 
 
+def run_post(harness: str, raw, *, packs: packmod.PackSet | None = None, deadline_s: float = POST_DEADLINE_S) -> Outcome:
+    """``shapa hook posttool``: the tab state and the redacted output of an MCP call. Exit 0 always; what it prints is
+    the body that replaces the tool's output, or nothing. Only Claude Code lets a hook replace output. A failure
+    withholds the output rather than returning it raw."""
+    try:
+        with alarm(deadline_s):
+            if len(raw) > MAX_POST_INPUT:
+                raise ValueError("result too large to check")
+            payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+            if not isinstance(payload, dict):
+                raise ValueError("payload is not an object")
+            loaded = packs if packs is not None else packmod.load_default()
+            body = web.post(harness, payload, loaded.tables)
+    except BaseException:
+        body = web.withheld() if harness == "claude" else None
+    return Outcome(0, json.dumps(body) if body else "")
+
+
 def main(argv: list[str]) -> None:
-    """``shapa hook pretool --harness NAME``; any other shape of the command is itself a deny."""
+    """``shapa hook pretool|posttool --harness NAME``; any other shape of the command is itself a deny."""
     harness = None
     try:
         args = list(argv)
-        if args[:1] != ["pretool"]:
-            raise ValueError("usage: shapa hook pretool --harness claude|codex|gemini|opencode")
-        rest = args[1:]
-        if len(rest) == 2 and rest[0] == "--harness":
-            harness = rest[1]
-        elif len(rest) == 1 and rest[0].startswith("--harness="):
-            harness = rest[0].split("=", 1)[1]
-        if harness not in ev.HARNESSES:
-            raise ValueError(f"unknown harness {harness!r}; use one of {', '.join(ev.HARNESSES)}")
-        raw = sys.stdin.buffer.read(MAX_INPUT + 1)
-        outcome = run(harness, raw)
+        if args[:1] == ["posttool"]:
+            rest = args[1:]
+            harness = rest[1] if len(rest) == 2 and rest[0] == "--harness" else rest[0].split("=", 1)[1] if (
+                len(rest) == 1 and rest[0].startswith("--harness=")) else None
+            if harness not in ev.HARNESSES:
+                raise ValueError(f"unknown harness {harness!r}; use one of {', '.join(ev.HARNESSES)}")
+            outcome = run_post(harness, sys.stdin.buffer.read(MAX_POST_INPUT + 1))
+        else:
+            if args[:1] != ["pretool"]:
+                raise ValueError("usage: shapa hook pretool|posttool --harness claude|codex|gemini|opencode")
+            rest = args[1:]
+            if len(rest) == 2 and rest[0] == "--harness":
+                harness = rest[1]
+            elif len(rest) == 1 and rest[0].startswith("--harness="):
+                harness = rest[0].split("=", 1)[1]
+            if harness not in ev.HARNESSES:
+                raise ValueError(f"unknown harness {harness!r}; use one of {', '.join(ev.HARNESSES)}")
+            raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+            outcome = run(harness, raw)
     except BaseException as error:
         outcome = Outcome(2, "", _clean(f"shapa guard: {error}" if isinstance(error, ValueError)
                                         else f"shapa guard: the hook failed ({type(error).__name__})"))

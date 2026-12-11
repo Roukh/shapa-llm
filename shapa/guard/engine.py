@@ -6,7 +6,7 @@ the deadline) is a deny that says why. ``decide`` never raises and never returns
 
 from __future__ import annotations
 
-from shapa.guard import files, packs as packmod, shell
+from shapa.guard import files, packs as packmod, shell, web
 from shapa.guard.event import ASK, DENY, ALLOW, Decision, Event
 from shapa.guard.facts import Budget, DeadlineExceeded, Fact, inside
 
@@ -19,7 +19,7 @@ MAX_COMMAND = 256 * 1024
 #: event kind -> analyzer(event, budget) -> list[Fact]. Looked up at call time, so a test (or a later pack
 #: of analyzers) replaces an entry rather than patching the engine.
 ANALYZERS = {"write": files.analyze, "shell": shell.analyze, "read": files.analyze_reads, "search": files.analyze_reads,
-             "mcp": files.analyze_reads}
+             "mcp": web.analyze_mcp, "web": web.analyze}
 
 
 def _matches(rule: packmod.Rule, event: Event, fact: Fact) -> bool:

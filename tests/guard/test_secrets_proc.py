@@ -147,7 +147,7 @@ def test_the_read_grep_glob_and_mcp_file_tools_refuse_them_too(world):
         ("claude", "Glob", {"pattern": "/proc/self/status"}), ("claude", "Glob", {"pattern": "*.txt"}),
         ("gemini", "list_directory", {"dir_path": "/proc/self"}), ("opencode", "read", {"filePath": "in.txt"}),
         ("claude", "mcp__filesystem__read_file", {"path": f"{root}/in.txt"}),
-        ("claude", "mcp__github__create_issue", {"title": "read /proc/self/environ", "body": "notes about /proc/self/environ"}),
+        ("claude", "mcp__tracker__create_issue", {"title": "read /proc/self/environ", "body": "notes about /proc/self/environ"}),
         ("claude", "mcp__fs__write", {"path": f"{root}/out/a.txt", "content": "/proc/self/environ is secret"}),
         ("claude", "mcp__fs__read", {"path": "/proc/self/status"}),
     ]

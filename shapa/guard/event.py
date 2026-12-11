@@ -51,6 +51,7 @@ class Event:
     session: str = ""
     protected: tuple[str, ...] = ()  # files no write may touch, resolved
     search: tuple | None = None  # search kind: (the directory it walks, the name patterns that narrow it)
+    web: dict | None = None      # web and mcp kinds: the tool's input, as sent
 
 
 # Tool name (lower case) -> kind, per harness. Lower case because OpenCode names tools in lower case and the
@@ -232,7 +233,8 @@ def _normalize(harness: str, payload) -> Event:
         kind = "shell"  # a tool this table does not know that is handed a command line is read as a shell
     if kind in ("other", "mcp"):
         found = _mcp_paths(data) if kind == "mcp" and isinstance(data, dict) else ()
-        return Event(harness, name, kind, cwd, default_roots(cwd), paths=found, session=session)
+        return Event(harness, name, kind, cwd, default_roots(cwd), paths=found, session=session,
+                     web=data if kind == "mcp" and isinstance(data, dict) else None)
     if data is None:
         data = {}
     if not isinstance(data, dict):
@@ -258,4 +260,4 @@ def _normalize(harness: str, payload) -> Event:
     if kind == "search":
         search = (_search_dir(data, cwd), _names(data, READ_GLOB_KEYS + (("pattern",) if glob_tool else ())))
     return Event(harness, name, kind, cwd, default_roots(cwd), paths=_names(data, keys) if kind in ("read", "search") else (),
-                 session=session, search=search)
+                 session=session, search=search, web=data if kind == "web" else None)
