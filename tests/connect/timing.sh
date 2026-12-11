@@ -65,7 +65,8 @@ SYSTEM_PATH="/usr/bin:/bin"
 export HOME="$H" SHAPA_HOME="$H/.shapa" SHAPA_MEMORY="$H/.shapa/memory" SHAPA_SKILLS_DIR="$H/.shapa/skills"
 export CLAUDE_CONFIG_DIR="$H/.claude" CODEX_HOME="$H/.codex" XDG_CONFIG_HOME="$H/.config"
 export SHAPA_REGISTRY="$WORK/registry.json" PATH="$BIN:$SYSTEM_PATH" LC_ALL=C.UTF-8 GIT_CONFIG_NOSYSTEM=1
-unset GIT_CONFIG_GLOBAL
+unset GIT_CONFIG_GLOBAL CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_SSE_PORT CLAUDE_PID AI_AGENT \
+  CODEX_SANDBOX CODEX_SANDBOX_NETWORK_DISABLED CODEX_THREAD_ID OPENCODE GEMINI_CLI CURSOR_AGENT   # connect does not run in an agent session
 
 # --- what the operator already has ----------------------------------------------------------------------------------
 mkdir -p "$H/.claude" "$H/.codex" "$H/.config/opencode" "$H/.gemini" "$H/.shapa/memory" "$H/.shapa/skills/dev/alpha" "$H/.qwen"

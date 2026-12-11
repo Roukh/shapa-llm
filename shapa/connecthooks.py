@@ -46,9 +46,22 @@ def _program(tokens: list[str]) -> tuple[str, list[str]] | None:
     return (tokens[i], tokens[i + 1:]) if i < len(tokens) else None
 
 
+#: Programs that count as shapa besides one named ``shapa``: the command a run writes into hooks and the one an earlier
+#: run wrote (``--shapa /opt/tool/renamed``), so a changed command replaces the old entries instead of piling up.
+EXTRA_PROGRAMS: set[str] = set()
+
+
+def trust(*invocations) -> None:
+    for inv in invocations:
+        if isinstance(inv, str) and inv.strip():
+            words = _tokens(inv.strip())
+            if len(words) == 1:  # ``python -m shapa`` is recognised by its own rule
+                EXTRA_PROGRAMS.add(words[0])
+
+
 def _is_shapa(prog: str, args: list[str]) -> tuple[bool, list[str]]:
     name = PurePath(prog).name
-    if name == "shapa":
+    if name == "shapa" or prog in EXTRA_PROGRAMS:
         return True, args
     if re.fullmatch(r"python[0-9.]*", name) and args[:2] == ["-m", "shapa"]:
         return True, args[2:]
@@ -94,6 +107,8 @@ class Parsed:
 
 def parse(command: str) -> Parsed:
     out = Parsed()
+    if len(command) > MAX_COMMAND:  # a foreign program past the cut would go with the rest: not read, not ours
+        out.foreign += 1
     for segment in SPLIT.split(command[:MAX_COMMAND]):
         tokens = _tokens(segment.strip())
         if not tokens:
@@ -115,6 +130,20 @@ def parse(command: str) -> Parsed:
             continue
         else:
             out.foreign += 1
+    return out
+
+
+def programs(command: str) -> list[str]:
+    """The program of each shapa hook call in *command* (a path, ``shapa``, ``python3``), for a check that they resolve.
+    Read with shlex, so a path with a space in it stays one word."""
+    out = []
+    for segment in SPLIT.split(command[:MAX_COMMAND]):
+        got = _program(_tokens(segment.strip()))
+        if got is None:
+            continue
+        mine, rest = _is_shapa(*got)
+        if mine and _owned(*_subcommand(rest)):
+            out.append(got[0])
     return out
 
 

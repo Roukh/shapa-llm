@@ -267,7 +267,8 @@ class HostExtras(Wirer):
         if current and IGNORE_BEGIN in current:
             new = connect.md_clear(current, IGNORE_BEGIN, IGNORE_END)
             ctx.stage(ignore, new if new.strip() else None)
-        links = dict(((ctx.state or {}).get("links")) or {})
+        links = {k: v for k, v in dict(((ctx.state or {}).get("links")) or {}).items()
+                 if k == str(agents_skills()) and v == str(link_farm())}  # the one link connect makes: no other path is ever unlinked
         for link, target in links.items():
             if not ctx.plan:
                 ctx.actions.append(Action("remove skills link", lambda link=link, target=target: _drop_link(Path(link), target)))
@@ -275,7 +276,7 @@ class HostExtras(Wirer):
                 report.changes.append(f"remove the link {link}")
         for hook in (ctx.state or {}).get("githooks", []):
             path = Path(hook)
-            if path.is_file() and githooks.GIT_HOOK_MARK in path.read_text(encoding="utf-8", errors="replace"):
+            if path.name in githooks.GIT_HOOKS and path.parent.name == "hooks" and path.is_file() and githooks.GIT_HOOK_MARK in path.read_text(encoding="utf-8", errors="replace"):
                 if ctx.plan:
                     report.changes.append(f"remove the git hook {path}")
                 else:

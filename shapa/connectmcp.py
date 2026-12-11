@@ -223,6 +223,8 @@ _BLOCK = re.compile(rf"(?ms)\n?^{re.escape(TOML_BEGIN)}[^\n]*\n.*?^{re.escape(TO
 def _toml(text: str, path: Path) -> dict:
     try:
         return tomllib.loads(text)
+    except RecursionError:
+        raise ConnectError(f"{path} is nested too deeply to read", "fix or remove it, then run `shapa connect` again; it was not changed") from None
     except tomllib.TOMLDecodeError as exc:
         raise ConnectError(f"{path} is not valid TOML ({exc})", "fix or remove the broken line, then run `shapa connect` again; it was not changed") from None
 

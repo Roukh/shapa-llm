@@ -55,6 +55,7 @@ from shapa.harness import FS, HarnessError
 
 STATE_VERSION = 1
 MAX_FILE = 1024 * 1024
+MIN_MARKER = 4
 #: The modules whose import registers a wirer (see :func:`register`).
 WIRER_MODULES = ("connectclaude", "connectothers", "connectmcp", "connecthost")
 #: The harnesses connect knows, by the name ``--harness`` takes. The first four also take shapa's prompt (``harness.py``).
@@ -281,7 +282,11 @@ def legacy_markers(ctx: Ctx) -> list[str]:
     items = ctx.conf.get("legacy_hooks", [])
     if not isinstance(items, list) or not all(isinstance(i, str) for i in items):
         raise ConnectError(f"{conf_path()}: legacy_hooks must be a list of strings", "fix it; nothing was changed")
-    return [*items, *ctx.opts.legacy]
+    markers = [*items, *ctx.opts.legacy]
+    short = [m for m in markers if len(m.strip()) < MIN_MARKER]
+    if short:  # one or two characters would take out nearly every hook
+        raise ConnectError(f"a legacy hook marker needs at least {MIN_MARKER} characters ({short[0]!r})", "name the script or command it matches; nothing was changed")
+    return markers
 
 
 # --- harness detection and the shapa invocation ------------------------------------------------------------------
@@ -295,7 +300,9 @@ def normalize(name: str) -> str:
 
 def repo_with_wiki(ctx: Ctx) -> Path | None:
     """The git work tree of the directory connect runs in, when it has a wiki of its own (``.shapa`` or ``shapa``)."""
-    here = Path(ctx.opts.repo or Path.cwd()).resolve()
+    if ctx.opts.repo is None:  # a bare `shapa connect` touches no repository: a clone may ship a wiki of its own
+        return None
+    here = Path(ctx.opts.repo).resolve()
     for d in (here, *here.parents):
         if (d / ".git").exists():
             return d if any((d / w / "AGENTS.md").is_file() for w in config.WIKI_DIRNAMES) else None
@@ -366,9 +373,10 @@ def _read(path: Path) -> bytes | None:
         return None
     except OSError as exc:
         raise ConnectError(f"{path} cannot be read ({type(exc).__name__})", "it was not changed") from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):  # checked before a file object is made: a folder has no read
+        os.close(fd)
+        raise ConnectError(f"{path} is not a regular file", "it was not changed")
     with os.fdopen(fd, "rb") as fh:
-        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-            raise ConnectError(f"{path} is not a regular file", "it was not changed")
         data = fh.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
         raise ConnectError(f"{path} is over 1 MB", "it was not changed")
@@ -388,6 +396,8 @@ def load_json(ctx: Ctx, path: Path, what: str = "settings") -> tuple[dict, int |
         return harness._json_load(text, path)
     except UnicodeDecodeError:
         raise ConnectError(f"{path} is not valid UTF-8", where) from None
+    except RecursionError:
+        raise ConnectError(f"{path} is nested too deeply to read", where) from None
     except HarnessError as exc:
         raise ConnectError(f"{path} is not a JSON object ({what}): {str(exc).split(';')[0]}", where) from None
 
@@ -448,7 +458,17 @@ def _missing_dirs(path: Path) -> list[str]:
     return out
 
 
+def _check_private() -> None:
+    """The folder of the kept originals is never a link: it holds copies of the operator's configs, and a run that
+    cannot keep them must not start writing."""
+    for folder in (harness.shapa_home() / "connect", orig_dir()):
+        if folder.is_symlink():
+            raise ConnectError(f"{folder} is a symbolic link: connect keeps the originals of your files there and writes nothing through a link",
+                               "remove the link, then run `shapa connect` again; nothing was changed")
+
+
 def _write_private(path: Path, data: bytes) -> None:
+    _check_private()
     path.parent.mkdir(parents=True, exist_ok=True)
     harness._atomic_write(path, data)
     os.chmod(path, 0o600)
@@ -471,6 +491,9 @@ def snapshot(paths: list[Path], state: dict | None) -> tuple[dict, dict[str, byt
         except ConnectError:
             continue  # a link or a non-file: the wirer that owns it refuses it, naming it
         rec = {"existed": data is not None, "orig_sha": sha(data), "post_sha": None, "orig": None}
+        if data is not None:
+            with contextlib.suppress(OSError):
+                rec["mode"] = os.stat(path).st_mode & 0o777
         if data is not None:
             name = hashlib.sha256(key.encode()).hexdigest()[:24]
             pending[name] = data
@@ -508,8 +531,15 @@ def _diff(fs: FS) -> str:
 
 # --- the commands ------------------------------------------------------------------------------------------------
 
+def _resolves(program: str) -> bool:
+    """Whether a program a hook starts exists: a path that is an executable file, a name that is on the PATH."""
+    if "/" in program:
+        return os.path.isfile(program) and os.access(program, os.X_OK)
+    return shutil.which(program) is not None
+
+
 def _check_hooks_resolve(ctx: Ctx, report: Report, settings_paths: list[Path]) -> None:
-    from shapa import connecthooks, status
+    from shapa import connecthooks
 
     for path in settings_paths:
         try:
@@ -524,7 +554,7 @@ def _check_hooks_resolve(ctx: Ctx, report: Report, settings_paths: list[Path]) -
             continue
         hooks = data.get("hooks") if isinstance(data, dict) else None
         for cmd in connecthooks.managed_commands(hooks) if isinstance(hooks, dict) else ():
-            if not status._resolves(cmd):
+            if not all(_resolves(program) for program in connecthooks.programs(cmd)):
                 report.changes.append(f"unresolved hook command in {path}: {cmd[:100]}")
 
 
@@ -555,11 +585,23 @@ def harness_paths(name: str) -> list[Path]:
     return [harness.prompt_path(name), *files]
 
 
+def agent_session() -> str | None:
+    """The variable an agent harness sets in the shell it gives an agent, when one is set. Not a boundary by itself (the
+    guard denies the command and the settings files are protected by path); it keeps a hook-less agent run honest."""
+    from shapa import agentproc
+
+    return next((name for name in agentproc.AGENT_ENV_VARS if os.environ.get(name)), None)
+
+
 def run(opts: Opts) -> tuple[list[Report], int]:
     """Do the command. Returns the reports and the exit status (0 done or clean, 1 a refusal or a difference)."""
     load_wirers()
     ctx = Ctx(opts)
     try:
+        if not ctx.plan and agent_session():
+            raise ConnectError("`shapa connect` writes the hooks, the sandbox and the guard of every harness, which only the operator does: "
+                               f"it does not run in an agent session ({agent_session()} is set)",
+                               "run it yourself in your own terminal; --check and --dry-run read only and are allowed")
         harness.guard_dir(harness.shapa_home(), "the shapa home", opts.allow_repo_config)
         # nothing to do is answered before the lock, which would create the shapa home on a machine that has none
         if opts.uninstall and not state_path().exists():
@@ -572,6 +614,15 @@ def run(opts: Opts) -> tuple[list[Report], int]:
     except (ConnectError, HarnessError) as exc:
         hint = getattr(exc, "hint", "")
         return [Report("connect", "refused", reason=str(exc), hint=hint)], 1
+    except OSError as exc:  # a read-only home, a full disk: said, and whatever was staged has been rolled back
+        where = f" ({exc.filename})" if getattr(exc, "filename", None) else ""
+        return [Report("connect", "refused", reason=f"{type(exc).__name__}: {exc.strerror or exc}{where}",
+                       hint="make the folder writable (or point the harness variable elsewhere) and run `shapa connect` again; "
+                            "files already written were put back")], 1
+    finally:
+        from shapa import connecthooks
+
+        connecthooks.EXTRA_PROGRAMS.clear()
 
 
 def _prompt_install(ctx: Ctx, names: list[str]) -> list:
@@ -613,15 +664,22 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
         return [Report("connect", "skipped", notes=["no agent harness detected: name one with --harness"])], 0
     state = load_state()
     ctx.state = state
+    from shapa import connecthooks
+
+    connecthooks.trust(ctx.invocation, (state or {}).get("invocation"))
     state_existed = state is not None
     pending: dict[str, bytes] = {}
     if not ctx.plan:
+        _check_private()
         state, pending = snapshot(tracked_paths(ctx, names), state)
     ctx.fs = FS(ctx.plan, opts.follow_symlinks)
     for name in names:
         report = Report(name)
         cp = ctx.checkpoint()
         try:
+            root = WIRERS[name].root()
+            if root is not None:  # a config folder in a repository would be committed and published with it
+                harness.guard_dir(root, f"the {name} config directory", opts.allow_repo_config)
             WIRERS[name].wire(ctx, report)
         except (ConnectError, HarnessError) as exc:
             ctx.rollback(cp)
@@ -660,6 +718,7 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
         results = _prompt_install(ctx, names)
         _merge_prompt(reports, results)
         state["harnesses"] = sorted(set(state.get("harnesses", [])) | {r.harness for r in reports if r.harness in WIRERS and r.action != "refused"})
+        state["invocation"] = ctx.invocation
         if state_existed or changed or any(res.action in ("installed", "updated") for res in results):
             for hid, owned_names in ctx.mcp_owned.items():
                 state.setdefault("mcp", {})[hid] = sorted(owned_names)
@@ -668,7 +727,11 @@ def _connect(ctx: Ctx) -> tuple[list[Report], int]:
             if ctx.githooks:
                 state["githooks"] = sorted({*state.get("githooks", []), *ctx.githooks})
             record_post(state)
-            save_state(state, pending)
+            try:
+                save_state(state, pending)
+            except OSError as exc:
+                raise ConnectError(f"the files were written but connect could not record them ({type(exc).__name__}: {exc.strerror})",
+                                   "`shapa connect --uninstall` cannot put them back until it can; make $SHAPA_HOME writable and run connect again") from None
     for note in ctx.notes:
         (reports[0] if reports else Report("connect")).notes.append(note)
     status = 1 if any(r.action == "refused" for r in reports) else 0
@@ -712,19 +775,46 @@ def _owner(reports: list[Report], path) -> Report:
     return next((r for r in reports if r.harness == "host"), reports[0])
 
 
+ORIG_NAME = re.compile(r"[0-9a-f]{24}\Z")
+
+
+def managed_paths(ctx: Ctx) -> set[str]:
+    """Every file connect can write on this machine, as the paths it would record: what an uninstall may act on. The
+    state file is the operator's record, but it is a file an agent might reach, so it never names a path to delete or
+    overwrite that connect does not manage itself."""
+    import dataclasses
+
+    wide = Ctx(dataclasses.replace(ctx.opts, relocate_gitconfig=True, prompt_mode=None, no_host=False))
+    wide.targets = list(WIRERS)
+    wide.invocation = ctx.invocation
+    wide.conf = ctx.conf
+    return {str(p) for p in tracked_paths(wide, list(WIRERS))}
+
+
 def _uninstall(ctx: Ctx) -> tuple[list[Report], int]:
     state = load_state()
     ctx.state = state
+    refused_paths: list[str] = []
+    if state is not None:
+        allowed = managed_paths(ctx)
+        for key in [k for k in state["files"] if k not in allowed or not isinstance(state["files"][k], dict)
+                    or (state["files"][k].get("existed") and not ORIG_NAME.match(str(state["files"][k].get("orig"))))]:
+            refused_paths.append(key)
+            del state["files"][key]
     names = [n for n in (targets(ctx) if ctx.opts.harnesses else (state or {}).get("harnesses", [])) if n in WIRERS]
     ctx.targets = names
     reports = [Report(n) for n in names]
     host = Report("host")
     restored: list[str] = []
     left: list[str] = []
+    modes: dict[Path, int] = {}
     if state is None:
         reports.append(Report("connect", "unchanged", notes=["connect has recorded nothing: there is nothing to put back"]))
         names = names or []
-    ctx.invocation = ctx.opts.shapa or "shapa"
+    ctx.invocation = ctx.opts.shapa or (state or {}).get("invocation") or "shapa"
+    from shapa import connecthooks
+
+    connecthooks.trust(ctx.invocation, (state or {}).get("invocation"))
     # 1. every file still as connect left it goes back to its original bytes (or is deleted when there was none)
     for key, rec in (state or {}).get("files", {}).items():
         path = Path(key)
@@ -739,6 +829,8 @@ def _uninstall(ctx: Ctx) -> tuple[list[Report], int]:
             ctx.fs.stage(path, data)
             ctx.restored.add(path)
             restored.append(key)
+            if rec.get("existed") and isinstance(rec.get("mode"), int):
+                modes[path] = rec["mode"]
         elif sha(cur) != rec.get("orig_sha"):
             left.append(key)
     # 2. a file edited since: only shapa's own entries come out, through each wirer's unwire
@@ -761,6 +853,9 @@ def _uninstall(ctx: Ctx) -> tuple[list[Report], int]:
             reports[0].diff = _diff(ctx.fs)
     else:
         ctx.fs.flush()
+        for path, mode in modes.items():  # a file that was deleted and is back gets its own permissions again
+            with contextlib.suppress(OSError):
+                os.chmod(path, mode)
         prompt = harness.uninstall([n for n in names if n in harness.SUPPORTED], follow_symlinks=ctx.opts.follow_symlinks,
                                    allow_repo_config=ctx.opts.allow_repo_config) if names else []
         for res in prompt:
@@ -776,6 +871,8 @@ def _uninstall(ctx: Ctx) -> tuple[list[Report], int]:
         if r.action != "refused":
             r.action = "removed" if r.changes or r.harness in (state or {}).get("harnesses", []) else "unchanged"
     reports.append(host) if host.changes or host.action == "refused" else None
+    if refused_paths and reports:
+        reports[0].notes.append("connect.json names a file connect does not manage, left alone: " + ", ".join(refused_paths[:5]))
     if left:
         reports[0].notes.append(f"edited since connect, so only shapa's own entries were taken out: {', '.join(left)}; "
                                 f"what connect cannot take out precisely (permission rules, sandbox entries) stays")

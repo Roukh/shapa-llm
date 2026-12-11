@@ -87,8 +87,10 @@ def box(tmp_path, monkeypatch):
     b = Box(tmp_path)
     for k, v in b.env().items():
         monkeypatch.setenv(k, v)
-    from shapa import config
+    from shapa import agentproc, config
 
+    for name in agentproc.AGENT_ENV_VARS:  # the suite may run inside an agent session: connect refuses to write there
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(config, "CONFIG_FILE", b.shapa / "config.json")  # computed at import from the real home
     (b.shapa / "memory").mkdir(parents=True)  # a machine that already has its global wiki
     (b.shapa / "memory" / "AGENTS.md").write_text("# marker\n")
