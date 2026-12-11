@@ -216,10 +216,12 @@ commands:
                  the standing rules come back at a task start and after a
                  context compaction (hooks of Claude Code and Cursor, MCP
                  tool `reload`); `log` lists each reload with its rule revs
-  env run|keys   run a program with the repo's secret files in its environment,
-                 its output redacted (`env run [--env-file PATH] -- CMD...`),
-                 or list the variable names only (`env keys`); `envrun` and
-                 `envkeys` are kept as aliases
+  env run|keys|ignore|scrub
+                 run a program with the repo's secret files in its environment,
+                 its output redacted (`env run [--env-file PATH] -- CMD...`);
+                 list the variable names only (`env keys`); keep secret files
+                 out of git (`env ignore`); operator-only transcript redaction
+                 (`env scrub`). `envrun` and `envkeys` are kept as aliases
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)

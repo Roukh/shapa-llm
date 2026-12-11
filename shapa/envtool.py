@@ -2,6 +2,8 @@
 
   shapa env run [--env-file PATH] -- CMD ARGS...   run CMD with the secrets, output redacted
   shapa env keys [--dir PATH | --env-file PATH]    list the variable NAMES, never values
+  shapa env ignore [--dir PATH] [--check]          keep secret files out of git (managed .gitignore block)
+  shapa env scrub [--dry-run] ...                  operator only: redact secret values from session transcripts
 
 ``envrun`` and ``envkeys`` are kept as console scripts that call the same code, so a hook or
 a rule that names them keeps working.
@@ -56,6 +58,14 @@ def main(argv: list[str] | None = None) -> int:
         return envrun.main(rest)
     if sub == "keys":
         return keys_main(rest)
+    if sub == "ignore":
+        from shapa import envignore
+
+        return envignore.main(rest)
+    if sub == "scrub":
+        from shapa import envscrub
+
+        return envscrub.main(rest)
     print(f"shapa env: unknown subcommand '{sub}'\n\n{USAGE}", file=sys.stderr)
     return 2
 
