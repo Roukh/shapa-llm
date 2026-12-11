@@ -6,8 +6,9 @@
 them is removed wherever it stands (so a doubled, stale or retargeted entry cannot survive) and the current table is
 written once. A command that mixes a shapa call with a program that is not shapa's is the operator's or a third
 party's and is kept, unless it matches a legacy marker the operator listed (``legacy_hooks`` in
-``$SHAPA_HOME/connect.toml``), is one of the LEGACY_SCRIPTS below, or runs ``shapa maintain --prune``, which no hook
-may. A hook of another kind (``http``, ``prompt``) is never touched.
+``$SHAPA_HOME/connect.toml``) or runs ``shapa maintain --prune``, which no hook may. A script of the earlier runtime
+(LEGACY_SCRIPTS below) goes only when the shapa hook that replaces it is written in the same run and the shapa the
+hooks start has it; else it stays and the run says so. A hook of another kind (``http``, ``prompt``) is never touched.
 
 Nothing here reads or writes a file: the functions take and return parsed settings.
 """
@@ -157,17 +158,43 @@ def is_managed(command: str) -> bool:
     return p.owned > 0 and p.foreign == 0 and p.shapa_other == 0
 
 
-#: The hook scripts of the earlier, separate runtime (``<checkout>/scripts/runtime/NAME``) that shapa's own ``hook stop``,
-#: ``hook subagent-stop`` and session hooks now do: the skill gate, the audit queue, the learn directive, the reply
-#: check and the transcript. With both wired every agent is blocked twice and there are two audit queues, so connect
-#: replaces them. Every other script of that folder is a third party's here and stays.
-LEGACY_SCRIPTS = ("build_rule.py", "agent_transcript.py", "audit_queue.py", "learn.py", "learn_apply.py")
+#: The hook scripts of the earlier, separate runtime (``<checkout>/scripts/runtime/NAME``), each with what shapa must
+#: provide for it to be replaced: ``hook stop``, ``hook subagent-stop`` and ``hook subagent-start`` (the skill gate,
+#: the audit queue, the learn directive and the reply check) and ``capture`` (the transcript). A script is removed only
+#: when every replacement it needs is among the hooks the same run writes (:func:`provided`): with both wired every
+#: agent would be blocked twice, and with the script removed and nothing in its place the gate is simply gone. Every
+#: other script of that folder is a third party's here and stays.
+LEGACY_SCRIPTS = {
+    "build_rule.py": ("hook subagent-start", "hook subagent-stop"),
+    "audit_queue.py": ("hook subagent-stop",),
+    "learn.py": ("hook stop",),
+    "learn_apply.py": ("hook stop",),
+    "agent_transcript.py": ("capture",),
+}
+
+
+def provided(commands) -> frozenset[str]:
+    """The shapa hook calls in *commands*, by the name :data:`LEGACY_SCRIPTS` uses (``capture``, ``hook stop``...)."""
+    out = set()
+    for command in commands:
+        for segment in SPLIT.split(command[:MAX_COMMAND]):
+            got = _program(_tokens(segment.strip()))
+            mine, rest = _is_shapa(*got) if got else (False, [])
+            if mine:
+                sub, args = _subcommand(rest)
+                out.add(f"{sub} {args[0]}" if sub == "hook" and args else sub)
+    return frozenset(out)
 
 
 def is_legacy_script(command: str) -> bool:
-    """The command runs only legacy runtime scripts (``python3 /x/scripts/runtime/learn.py 5``) and shell glue. The
-    script is read by its path (a folder ``scripts/runtime``), so an unrelated ``learn.py`` is not one."""
-    found = False
+    return legacy_needs(command) is not None
+
+
+def legacy_needs(command: str) -> frozenset[str] | None:
+    """What shapa must provide for *command* to be replaced, or ``None`` when it is not a legacy script command: it
+    runs only legacy runtime scripts (``python3 /x/scripts/runtime/learn.py 5``) and shell glue. A script is read by
+    its path (a folder ``scripts/runtime``), so an unrelated ``learn.py`` is not one."""
+    needs: set[str] = set()
     for segment in SPLIT.split(command[:MAX_COMMAND]):
         tokens = _tokens(segment.strip())
         if not tokens:
@@ -181,14 +208,14 @@ def is_legacy_script(command: str) -> bool:
         script = next((a for a in args if not a.startswith("-")), "") if re.fullmatch(r"python[0-9.]*", PurePath(prog).name) else ""
         parts = PurePath(script).parts
         if len(parts) >= 3 and parts[-3:-1] == ("scripts", "runtime") and parts[-1] in LEGACY_SCRIPTS:
-            found = True
+            needs.update(LEGACY_SCRIPTS[parts[-1]])
         else:
-            return False
-    return found
+            return None
+    return frozenset(needs) if needs else None
 
 
-def is_legacy(command: str, markers, scripts: bool = False) -> bool:
-    return any(m and m in command for m in markers) or (scripts and is_legacy_script(command))
+def is_legacy(command: str, markers) -> bool:
+    return any(m and m in command for m in markers)
 
 
 # --- the table of hooks ---------------------------------------------------------------------------------------
@@ -218,11 +245,12 @@ class Change:
     removed_duplicates: int = 0
     removed_legacy: int = 0
     removed_prune: int = 0
+    kept_legacy: int = 0
     kept_unmanaged: int = 0
     notes: list[str] = field(default_factory=list)
 
     def merge(self, other: "Change") -> None:
-        for k in ("removed_duplicates", "removed_legacy", "removed_prune", "kept_unmanaged"):
+        for k in ("removed_duplicates", "removed_legacy", "removed_prune", "kept_legacy", "kept_unmanaged"):
             setattr(self, k, getattr(self, k) + getattr(other, k))
         self.notes += other.notes
 
@@ -231,11 +259,10 @@ class HooksError(ValueError):
     pass
 
 
-def strip(hooks: dict, legacy_markers=(), legacy_scripts: bool = False) -> Change:
-    """Remove from *hooks* (``{event: [group...]}``) every managed, legacy and prune command. A group left with no
-    hook goes; a group's own keys (its matcher) stay on what is left. *legacy_scripts* also removes LEGACY_SCRIPTS
-    (a wiring run, never an uninstall: those are not shapa's to take out). Raises on a shape it cannot read."""
-    change = Change()
+def _walk(hooks: dict, drop) -> None:
+    """Remove from *hooks* (``{event: [group...]}``) each command entry for which ``drop(event, command)`` is true. A
+    group left with no hook goes; a group's own keys (its matcher) stay on what is left. Raises on a shape it cannot
+    read; an entry that is not a command hook is never offered to *drop*."""
     for event in list(hooks):
         groups = hooks[event]
         if not isinstance(groups, list):
@@ -248,18 +275,7 @@ def strip(hooks: dict, legacy_markers=(), legacy_scripts: bool = False) -> Chang
             rest = []
             for entry in original:
                 command = entry.get("command") if isinstance(entry, dict) and entry.get("type", "command") == "command" else None
-                if not isinstance(command, str):
-                    rest.append(entry)
-                elif is_prune(command):
-                    change.removed_prune += 1
-                elif is_legacy(command, legacy_markers, legacy_scripts):
-                    change.removed_legacy += 1
-                elif is_managed(command):
-                    change.removed_duplicates += 1
-                else:
-                    if parse(command).owned:
-                        change.kept_unmanaged += 1
-                        change.notes.append(f"kept a {event} hook that mixes shapa with another program: {command[:120]}")
+                if not isinstance(command, str) or not drop(event, command):
                     rest.append(entry)
             if len(rest) == len(original):
                 kept.append(group)
@@ -269,6 +285,50 @@ def strip(hooks: dict, legacy_markers=(), legacy_scripts: bool = False) -> Chang
             hooks[event] = kept
         else:
             del hooks[event]
+
+
+def strip(hooks: dict, legacy_markers=()) -> Change:
+    """Remove from *hooks* every managed, marked-legacy and prune command. The scripts of LEGACY_SCRIPTS are
+    :func:`strip_scripts`'s: a wiring run only, never an uninstall, where they are not shapa's to take out."""
+    change = Change()
+
+    def drop(event: str, command: str) -> bool:
+        if is_prune(command):
+            change.removed_prune += 1
+        elif is_legacy(command, legacy_markers):
+            change.removed_legacy += 1
+        elif is_managed(command):
+            change.removed_duplicates += 1
+        else:
+            if parse(command).owned:
+                change.kept_unmanaged += 1
+                change.notes.append(f"kept a {event} hook that mixes shapa with another program: {command[:120]}")
+            return False
+        return True
+
+    _walk(hooks, drop)
+    return change
+
+
+def strip_scripts(hooks: dict, replacements: frozenset) -> Change:
+    """Remove the LEGACY_SCRIPTS commands whose replacements are all among *replacements* (:func:`provided` of the hooks
+    this run writes), and keep, naming what is missing, one whose replacement is not."""
+    change = Change()
+
+    def drop(event: str, command: str) -> bool:
+        needs = legacy_needs(command)
+        if needs is None:
+            return False
+        missing = sorted(needs - replacements)
+        if missing:
+            change.kept_legacy += 1
+            change.notes.append(f"kept a {event} hook of the earlier runtime: this shapa has no `shapa {missing[0]}` to replace it: "
+                                f"{command[:100]}")
+            return False
+        change.removed_legacy += 1
+        return True
+
+    _walk(hooks, drop)
     return change
 
 

@@ -211,6 +211,7 @@ class Ctx:
         self.targets: list[str] = []       # the harnesses this run is for
         self.links: dict[str, str] = {}    # symlinks this run made: path -> target
         self.githooks: list[str] = []      # git hook files this run wrote
+        self.probes: dict[str, bool] = {}  # the shapa subcommands asked for, and whether the shapa hooks start has them
 
     def checkpoint(self):
         return (dict(self.fs.staged), {k: dict(v) for k, v in self.fs.flags.items()}, len(self.actions),

@@ -16,6 +16,7 @@ one command (``connecthooks.chain``).
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 from shapa import connect, connecthooks, connectmcp, harness, policycompile
@@ -83,6 +84,25 @@ class HooksFileWirer(Wirer):
     def extra(self, ctx: Ctx, settings: dict, report: Report) -> None:
         """A harness-specific step on the settings before they are written."""
 
+    def replacements(self, ctx: Ctx, hooks: dict) -> frozenset[str]:
+        """What the hooks of this run provide in place of the earlier runtime's scripts: every shapa hook command they
+        hold, the session gates (``hook stop`` ...) only when the shapa they start answers that subcommand."""
+        names = connecthooks.provided(c for groups in hooks.values() for g in groups for h in g.get("hooks", ())
+                                      if isinstance(h, dict) and isinstance(c := h.get("command"), str))
+        return frozenset(n for n in names if not n.startswith("hook ") or n.split()[1] in ("pretool", "posttool")
+                         or self.has_subcommand(ctx, n))
+
+    @staticmethod
+    def has_subcommand(ctx: Ctx, name: str) -> bool:
+        """Whether the shapa the hooks start has ``shapa NAME``, found by running it with no arguments after it: a shapa
+        that has the gate answers exit 0 without reading anything or changing state, one that has not answers usage
+        with a failing status (``hook``) or an unknown command. Read only, so a dry run asks too."""
+        cached = ctx.probes.get(name)
+        if cached is None:
+            rc, _, _ = ctx.run([*shlex.split(ctx.invocation), *name.split()], 10)
+            cached = ctx.probes[name] = rc == 0
+        return cached
+
     def wire(self, ctx: Ctx, report: Report) -> None:
         path = self.file()
         data, indent, newline = connect.load_json(ctx, path)
@@ -91,15 +111,18 @@ class HooksFileWirer(Wirer):
         if hooks is not None and not isinstance(hooks, dict):
             raise ConnectError(f"{path}: hooks is not an object", "fix the file, then run `shapa connect` again; it was not changed")
         try:
-            change = connecthooks.strip(hooks, connect.legacy_markers(ctx), legacy_scripts=True) if hooks else connecthooks.Change()
+            change = connecthooks.strip(hooks, connect.legacy_markers(ctx)) if hooks else connecthooks.Change()
             if hooks is not None and not hooks:
                 base.pop("hooks")
             settings, notes = self.compile(ctx, base)
             guard = bool(ctx.policy().get("hooks.pretool")) and ctx.policy().get("guard.mode") != "off"
             connecthooks.add(settings.setdefault("hooks", {}), self.specs(ctx, guard), with_matcher=not self.omit_empty_matcher)
+            connecthooks.retarget(settings["hooks"], ctx.invocation)
+            # Last, once the hooks of this run are known: a script of the earlier runtime goes only where what replaces
+            # it is written now and the shapa that the hooks start has it.
+            change.merge(connecthooks.strip_scripts(settings["hooks"], self.replacements(ctx, settings["hooks"])))
         except (policycompile.CompileError, connecthooks.HooksError) as exc:
             raise ConnectError(f"{path}: {exc}", "fix the file or the policy (`shapa policy check`), then run `shapa connect` again; it was not changed") from None
-        connecthooks.retarget(settings["hooks"], ctx.invocation)
         self.extra(ctx, settings, report)
         if settings != data:
             if change.removed_legacy:

@@ -5,10 +5,11 @@ and ``--uninstall`` brings the original bytes back."""
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
-from shapa import connect, connecthooks
+from shapa import connect, connecthooks, policycompile
 from tests.connectkit import box, hook_commands  # noqa: F401  (fixture)
 
 RT = "/opt/old-runtime/scripts/runtime"
@@ -69,7 +70,73 @@ def write(box, data):  # noqa: F811
     return path
 
 
-def test_every_legacy_script_goes_and_each_event_ends_with_one_shapa_entry_per_hook(on):
+GATE_COMMANDS = (("SubagentStart", "shapa hook subagent-start --harness claude"),
+                 ("SubagentStop", "shapa hook subagent-stop --harness claude"),
+                 ("Stop", "shapa hook stop --harness claude"))
+
+
+@pytest.fixture
+def gates(on, monkeypatch):
+    """A shapa that has the session gates (``hook stop|subagent-stop|subagent-start``, which the policy compile of the
+    gates branch writes into the hooks): the stub answers them with exit 0 and passes everything else to this checkout."""
+    (on.bin / "shapa").write_text("#!/bin/sh\ncase \"$1 $2\" in\n  \"hook stop\"|\"hook subagent-stop\"|\"hook subagent-start\") exit 0;;\nesac\n"
+                                  f"exec {sys.executable} -m shapa \"$@\"\n")
+    return gates_compiled(monkeypatch, on)
+
+
+def gates_compiled(monkeypatch, on):
+    """The policy compile writing the three gate hooks, as the session-gates branch does."""
+    real = policycompile.claude
+
+    def compiled(policy, base=None, *a, **kw):
+        settings, notes = real(policy, base, *a, **kw)
+        for event, command in GATE_COMMANDS:
+            settings.setdefault("hooks", {}).setdefault(event, []).append({"hooks": [{"type": "command", "command": command, "timeout": 30}]})
+        return settings, notes
+
+    monkeypatch.setattr(policycompile, "claude", compiled)
+    return on
+
+
+def run_claude(**kw):
+    return connect.run(connect.Opts(harnesses=["claude-code"], prompt_mode="skip", no_host=True, no_mcp=True, no_install=True, **kw))
+
+
+def test_the_scripts_stay_while_this_shapa_has_no_gate_to_replace_them(on):
+    """On a shapa without ``hook stop`` and ``hook subagent-stop`` the legacy gates are all the operator has."""
+    write(on, settings_with(legacy_commands() + KEPT))
+    reports, status = run_claude()
+    assert status == 0, reports
+    settings = on.settings()
+    every = [c for ev in settings["hooks"] for c in hook_commands(settings, ev)]
+    for name in ("build_rule.py", "audit_queue.py", "learn.py", "learn_apply.py"):
+        assert [c for c in every if f"{RT}/{name}" in c], f"{name} was removed with nothing to replace it"
+    assert not [c for c in every if f"{RT}/agent_transcript.py" in c]  # `shapa capture` is wired and replaces it
+    notes = [n for r in reports for n in r.notes]
+    assert any("earlier runtime" in n and "shapa hook" in n for n in notes), notes
+    assert not any("now does itself" in n and "11" in n for n in notes)
+
+
+def test_a_compiled_gate_does_not_remove_scripts_when_the_installed_shapa_lacks_it(on, monkeypatch):
+    gates_compiled(monkeypatch, on)  # the settings would call `shapa hook stop`; the shapa on the PATH has none
+    write(on, settings_with(legacy_commands()))
+    run_claude()
+    settings = on.settings()
+    assert [c for c in hook_commands(settings, "Stop") if f"{RT}/learn.py" in c]
+    assert [c for c in hook_commands(settings, "SubagentStop") if f"{RT}/audit_queue.py" in c]
+
+
+def test_a_second_run_with_the_scripts_kept_changes_nothing_and_check_is_clean(on):
+    write(on, settings_with(legacy_commands() + KEPT))
+    run_claude()
+    after = (on.claude / "settings.json").read_bytes()
+    run_claude()
+    assert (on.claude / "settings.json").read_bytes() == after
+    assert run_claude(check=True)[1] == 0
+
+
+def test_every_legacy_script_goes_and_each_event_ends_with_one_shapa_entry_per_hook(gates):
+    on = gates
     write(on, settings_with(legacy_commands() + KEPT))
     reports, status = connect.run(connect.Opts(harnesses=["claude-code"], prompt_mode="skip", no_host=True, no_mcp=True, no_install=True))
     assert status == 0, reports
