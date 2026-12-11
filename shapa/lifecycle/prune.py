@@ -198,8 +198,9 @@ def walk(root: Path, depth=MAX_DEPTH, skip=SKIP_DIRS):
 
 def live_mount_points(proc: Path | None = None):
     """Every path some mount namespace on this machine has a mount on (a running sandboxed command's stubs show
-    up here), read once per mount namespace. None when /proc cannot be listed or shows no processes: unknown,
-    so callers keep every stub."""
+    up here), read once per mount namespace, for this user's processes only. None when /proc cannot be listed,
+    shows no processes, or holds a mount table of this user's process that cannot be read (a non-dumpable
+    sandbox process): unknown, so callers keep every stub."""
     proc = PROC if proc is None else proc
     points, seen = set(), set()
     try:
@@ -208,7 +209,14 @@ def live_mount_points(proc: Path | None = None):
         return None
     if not pids:
         return None
+    uid = os.getuid()
+    unreadable = False
     for pid in pids:
+        try:
+            if pid.stat().st_uid != uid:
+                continue  # another user's sandbox cannot mount over this user's paths
+        except OSError:
+            continue  # gone
         try:
             namespace = os.readlink(pid / "ns" / "mnt")
         except OSError:
@@ -217,7 +225,10 @@ def live_mount_points(proc: Path | None = None):
             continue
         try:
             text = (pid / "mountinfo").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # exited while we looked
         except OSError:
+            unreadable = True  # a mount table of this user's process that we may not read could hold a stub
             continue
         if namespace is not None:
             seen.add(namespace)
@@ -225,7 +236,7 @@ def live_mount_points(proc: Path | None = None):
             fields = line.split(" ")
             if len(fields) > 4:
                 points.add(MOUNTINFO_ESCAPE.sub(lambda m: chr(int(m.group(1), 8)), fields[4]))
-    return points
+    return None if unreadable else points
 
 
 def mounted(path: Path, live) -> bool:
