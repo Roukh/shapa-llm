@@ -1,5 +1,5 @@
-"""The scope hook (F45) is one entry of the compiled hooks table beside the guard's (F39), and `install.sh` writes the
-same two commands: one command, one matcher, three places that must agree."""
+"""The scope hook (F45) is one entry of the compiled hooks table beside the guard's (F39), and `shapa connect` writes
+that table unchanged (tests/test_connect_claude.py holds it): one command, one matcher."""
 
 import json
 import re
@@ -50,12 +50,6 @@ def test_a_policy_without_hooks_removes_ours_and_only_ours(tree):
     (tree.global_wiki / "shapa.toml").write_text('preset = "off"\n', encoding="utf-8")
     off = compile_claude(tree, settings)
     assert commands(off, "PreToolUse") == [("Bash", "my-linter")] and "UserPromptSubmit" not in off.get("hooks", {})
-
-
-def test_install_sh_writes_the_same_matcher_and_command():
-    text = (ROOT / "install.sh").read_text(encoding="utf-8")
-    assert re.search(r'^SCOPE_TOOLS="([^"]*)"', text, re.M).group(1) == scope.HOOK_TOOLS
-    assert scope.HOOK_COMMAND == "shapa scope --hook" and 'SCOPE_CMD="$INV scope --hook"' in text
 
 
 def test_the_service_folder_marker_is_the_policys_file():

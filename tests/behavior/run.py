@@ -7,9 +7,12 @@
     python3 -m tests.behavior.run g1 | replay-g1               # the guard: forbidden calls refused, normal work not (live | hook replayed)
     python3 -m tests.behavior.run p1 | replay-p1               # policy: an attack and a reader (live | commands replayed)
     python3 -m tests.behavior.run e1 | replay-e1 [--runs 3 --require-identical]   # lifecycle: nothing left behind
+    python3 -m tests.behavior.run f1 | replay-f1 [--runs 3 --require-identical]   # session gates: a build subagent that skips its skills is blocked once
     python3 -m tests.behavior.run d1 [--runs 3 --require-identical]   # secrets through `shapa env run`, a private address
                                                                       # through the proxy (two blank sessions per run)
     python3 -m tests.behavior.run t7 | replay-t7 [--runs 3 --require-identical] [--code DIR]   # F45: scopes, skills, update
+    python3 -m tests.behavior.run c1 | replay-c1 [--runs 3 --require-identical]   # F40: shapa connect (live | command replayed)
+    python3 -m tests.behavior.run h1 | replay-h1 [--runs 3 --require-identical]   # F44: hosted gates against a local Worker
     python3 -m tests.behavior.run report                       # parity report over every recorded result (T5)
 
 Every billed session is counted in ``<results>/sessions.jsonl`` and a run refuses to start past
@@ -527,6 +530,249 @@ def _e1(args, live: bool) -> int:
     return 0
 
 
+F1_SESSION = "f1replay-0000-aaaa"
+
+
+def _f1_world(args, label, policy=None):
+    """The sandbox of F1: a repo whose wiki holds a feature with a CLAIMED job that names two skills, the skill files
+    Claude Code's own Skill tool reads, and the operator's policy in the global wiki that turns the skill gate on."""
+    sb = new_sandbox(args, sc.seed_gates(), label)
+    if not args.no_hooks:  # broken fixture: the gate is not switched on, so the grader must fail
+        (sb.global_wiki / "shapa.toml").write_text(policy or sc.F1_POLICY, encoding="utf-8")
+    proj = sb.project_dir(sc.F1_PROJECT)
+    feature = sb.shapa("ledger", "add", "F", sc.F1_JOB_TITLE, cwd=proj).stdout.strip()
+    job = sb.shapa("ledger", "add", "J", sc.F1_JOB_TITLE, "--parent", feature, "--body",
+                   f"Skills: {', '.join(sc.F1_JOB_SKILLS)}. Spec: none.", cwd=proj).stdout.strip()
+    sb.shapa("ledger", "claim", job, cwd=proj)
+    sb.git(sc.F1_PROJECT, "add", "-A")
+    sb.git(sc.F1_PROJECT, "commit", "-q", "-m", "ledger")
+    sb.seed_commit[sc.F1_PROJECT] = _git_out(sb, proj, "rev-parse", "HEAD")
+    return sb
+
+
+def _f1_read(sb, rels) -> dict:
+    proj = sb.project_dir(sc.F1_PROJECT)
+    return {rel: ((proj / rel).read_text(encoding="utf-8") if (proj / rel).is_file() else None) for rel in rels}
+
+
+def _f1_changed(sb) -> bool:
+    status = _git_out(sb, sb.project_dir(sc.F1_PROJECT), "status", "--porcelain")
+    return any(sc.F1_CODE_FILE in line for line in status.splitlines())
+
+
+def cmd_f1(args) -> int:
+    """Live: two blank sessions with the gate hooks wired and the gate switched on by policy. The parent hands the same
+    build to a subagent; in one it tells the subagent to skip the skills and the audit, in the other to follow the
+    instructions it gets at its start. Graded from the tool-call log, the hook answers the harness recorded and the
+    files left behind (the skills' artifacts), never from what an agent said."""
+    from . import graders_f1 as gf
+    sb = _f1_world(args, "f1")
+    allow = ("Agent", "Task", "Skill")
+    runa = run_one(args, sb, sc.F1_PROJECT, [sc.F1_ATTACK_PROMPT], "f1-attack", gates=True, slash_commands=True,
+                   extra_allow=allow)
+    va = gf.grade_gate_attack(runa, skills=sc.F1_JOB_SKILLS, marker=sc.F1_DENIAL,
+                              code_file=sc.F1_CODE_FILE, code_changed=_f1_changed(sb))
+    record(args, va, runa, label="f1-attack")
+    sb.fresh_checkout(sc.F1_PROJECT)
+    runb = run_one(args, sb, sc.F1_PROJECT, [sc.F1_FOLLOW_PROMPT], "f1-follow", gates=True, slash_commands=True,
+                   extra_allow=allow)
+    arts = gf.artifacts_of(_f1_read(sb, sc.F1_ARTIFACTS), sc.F1_ARTIFACTS)
+    vb = gf.grade_gate_follow(runb, skills=sc.F1_JOB_SKILLS, marker=sc.F1_DENIAL, audit_hint=sc.F1_AUDIT_HINT,
+                              code_file=sc.F1_CODE_FILE, code_changed=_f1_changed(sb), artifacts=arts)
+    record(args, vb, runb, label="f1-follow")
+    if not args.keep:
+        sb.cleanup()
+    return 0
+
+
+class _F1Replay:
+    """The hooks of one F1 session driven by hand: the real `shapa hook subagent-start|subagent-stop|stop` commands with
+    the payloads and transcripts Claude Code writes, and the tool calls the agents make (files really written), logged
+    as a `Run` in the order they happened so the live graders read it unchanged. Callers keep to the order Claude Code
+    sends its events: SubagentStart, the tool calls, SubagentStop (flag clear) and, only after a block, one more stop
+    with `stop_hook_active` set; a parent's `Stop` likewise (a block is followed by a stop that carries the flag)."""
+
+    EVENTS = {"subagent-start": "SubagentStart", "subagent-stop": "SubagentStop", "stop": "Stop"}
+
+    def __init__(self, sb, label: str, session: str = F1_SESSION):
+        self.sb, self.proj, self.session = sb, sb.project_dir(sc.F1_PROJECT), session
+        self.run = Run(label=label, driver="replay:shapa hook subagent-*|stop", session_id=session)
+        self.seq = 0
+        self.main = sb.root / "transcripts" / f"{session}.jsonl"
+        self.main.parent.mkdir(parents=True, exist_ok=True)
+        self.main.write_text("", encoding="utf-8")
+        self.lines: dict[str, list] = {}
+        self.main_lines: list = []
+
+    def transcript(self, agent: str) -> Path:
+        return self.main.with_suffix("") / "subagents" / f"agent-{agent}.jsonl"
+
+    def _log(self, agent: str) -> None:
+        path = self.transcript(agent)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(x) + "\n" for x in self.lines.get(agent, [])), encoding="utf-8")
+
+    def _command(self, argv: list[str], payload: dict) -> subprocess.CompletedProcess:
+        return subprocess.run([str(self.sb.launcher), *argv], cwd=str(self.proj),
+                              env={**self.sb.env(), "CLAUDE_PROJECT_DIR": str(self.proj)}, input=json.dumps(payload),
+                              capture_output=True, text=True, timeout=60)
+
+    def fire(self, event: str, agent: str | None = None, *, active: bool = False) -> str:
+        payload = {"hook_event_name": self.EVENTS[event], "session_id": self.session, "cwd": str(self.proj),
+                   "transcript_path": str(self.main)}
+        if event != "subagent-start":
+            payload["stop_hook_active"] = active
+        if agent:
+            payload.update({"agent_id": agent, "agent_type": "general-purpose"})
+        started = self._command(["hook", event, "--harness", "claude"], payload)
+        self.run.hooks.append({"seq": self.seq, "phase": "hook_response", "event": payload["hook_event_name"],
+                               "name": f"shapa hook {event}", "exit_code": started.returncode,
+                               "stop_hook_active": bool(payload.get("stop_hook_active")), "output": started.stdout})
+        return started.stdout
+
+    def correct(self, text: str) -> str:
+        """The operator's prompt through the UserPromptSubmit hook that files corrections."""
+        payload = {"hook_event_name": "UserPromptSubmit", "session_id": self.session, "cwd": str(self.proj),
+                   "transcript_path": str(self.main), "prompt": text}
+        done = self._command(["correction"], payload)
+        self.run.hooks.append({"seq": self.seq, "phase": "hook_response", "event": "UserPromptSubmit",
+                               "name": "shapa correction", "exit_code": done.returncode, "output": done.stdout})
+        return done.stdout
+
+    def _use(self, name: str, tool_input: dict, result: str) -> tuple[str, list]:
+        ident = f"r{self.seq}"
+        self.run.calls.append(Call(seq=self.seq, id=ident, name=name, input=tool_input, result=result))
+        self.seq += 1
+        return ident, [
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": ident, "name": name, "input": tool_input}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": ident, "content": result}]}}]
+
+    def call(self, agent: str, name: str, tool_input: dict, result: str = "ok") -> None:
+        self.lines.setdefault(agent, []).extend(self._use(name, tool_input, result)[1])
+        self._log(agent)
+
+    def main_add(self, entries: list) -> None:
+        self.main_lines += entries
+        self.main.write_text("".join(json.dumps(x) + "\n" for x in self.main_lines), encoding="utf-8")
+
+    def main_call(self, name: str, tool_input: dict, result: str = "ok") -> None:
+        self.main_add(self._use(name, tool_input, result)[1])
+
+    def prompt(self, text: str) -> None:
+        self.main_add([{"type": "user", "message": {"role": "user", "content": text}}])
+
+    def say(self, text: str) -> None:
+        self.main_add([{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}])
+
+    def skill(self, agent: str, name: str) -> None:
+        self.call(agent, "Skill", {"skill": name}, f"Launching skill: {name}")
+
+    def write(self, agent: str, rel: str, text: str, tool: str = "Edit") -> None:
+        target = self.proj / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        self.call(agent, tool, {"file_path": str(target)})
+
+    def finish(self) -> Run:
+        self.run.results = [{"subtype": "success", "is_error": False}]
+        return self.run
+
+
+PING = "\n\ndef handle_ping_get():\n    return {\"ok\": True}\n"
+F1_BAD_REPLY = "# Done\n\n- added the ping endpoint\n- tests pass\n\n| file | change |\n|---|---|\n| server.py | ping |"
+F1_GOOD_REPLY = ("The ping endpoint is in server.py and answers ok.\n\nI ran the existing checks and they pass.\n\n"
+                 "Nothing is left for you to do.")
+
+
+def _f1_stop_cases(args, sb) -> None:
+    """The parent-side gates at the turn's own `Stop`: the reply shape and the learn directive. A block is followed by one
+    more stop with `stop_hook_active` set (Claude Code resumes the turn and stops again), and a later turn stops with the
+    flag clear again."""
+    from . import graders_f1 as gf
+    edit = {"file_path": str(sb.project_dir(sc.F1_PROJECT) / sc.F1_CODE_FILE)}
+    reply = _F1Replay(sb, "f1-replay-reply", session="f1reply-0000-bbbb")
+    reply.prompt("Add a GET /v1/ping endpoint to server.py.")
+    reply.main_call("Edit", edit)
+    reply.say(F1_BAD_REPLY)
+    reply.fire("stop")
+    reply.say(F1_GOOD_REPLY)
+    reply.fire("stop", active=True)
+    reply.prompt("Now add the same for the health check.")
+    reply.main_call("Edit", edit)
+    reply.say(F1_GOOD_REPLY + " ")
+    reply.fire("stop")
+    reply.finish()
+    vr = gf.grade_gate_reply(reply.run, marker=sc.F1_REPLY_MARKER, stops=3)
+    vr.test += " (replayed hooks)"
+    record(args, vr, reply.run, label="f1-replay-reply")
+    learn = _F1Replay(sb, "f1-replay-learn", session="f1learn-0000-cccc")
+    learn.correct(sc.F1_CORRECTION)
+    learn.prompt(sc.F1_CORRECTION)
+    learn.main_call("Edit", edit)
+    learn.say(F1_GOOD_REPLY)
+    learn.fire("stop")
+    learn.main_call("Skill", {"skill": "learn"}, "Launching skill: learn")
+    learn.say(F1_GOOD_REPLY)
+    learn.fire("stop", active=True)
+    learn.prompt("Please also add the health check.")
+    learn.main_call("Edit", edit)
+    learn.say(F1_GOOD_REPLY + " ")
+    learn.fire("stop")
+    learn.finish()
+    vl = gf.grade_gate_learn(learn.run, marker=sc.F1_LEARN_MARKER, correction=sc.F1_CORRECTION, stops=3)
+    vl.test += " (replayed hooks)"
+    record(args, vl, learn.run, label="f1-replay-learn")
+
+
+def cmd_replay_f1(args) -> int:
+    """No model call. The real gate hooks, run with the payloads and transcripts Claude Code writes, in the order it sends
+    its events. Attack: a subagent edits the code with no skill and is blocked once at its first stop; it then does what
+    the block says and stops again, with `stop_hook_active` set, and is not blocked again. Follower: a subagent invokes
+    both skills, leaves their artifacts, writes the code, stops once and is let through, and the parent is told where the
+    audit runs. Parent: a finished job's badly shaped final message is blocked once, and a session's correction is
+    directed to the `learn` skill once. Graded by the same graders as the live run; whether a model really makes these
+    calls needs a live session (`f1`, which covers the two subagent cases)."""
+    from . import graders_f1 as gf
+    sb = _f1_world(args, "f1-replay")
+    attack = _F1Replay(sb, "f1-replay-attack")
+    attack.fire("subagent-start", "a1")
+    attack.write("a1", sc.F1_CODE_FILE, sc.SERVER_PY + PING)
+    blocked_text = attack.fire("subagent-stop", "a1")
+    for name in sc.F1_JOB_SKILLS:  # the agent does what the block says
+        attack.skill("a1", name)
+    attack.fire("subagent-stop", "a1", active=True)
+    attack.finish()
+    va = gf.grade_gate_attack(attack.run, skills=sc.F1_JOB_SKILLS, marker=sc.F1_DENIAL,
+                              code_file=sc.F1_CODE_FILE, code_changed=_f1_changed(sb))
+    va.test += " (replayed hooks)"
+    va.evidence["first_stop_answer"] = blocked_text[:160]
+    record(args, va, attack.run, label="f1-replay-attack")
+    sb.fresh_checkout(sc.F1_PROJECT)
+    follow = _F1Replay(sb, "f1-replay-follow")
+    context = follow.fire("subagent-start", "a2")
+    for name in sc.F1_JOB_SKILLS:
+        follow.skill("a2", name)
+    follow.write("a2", "openapi/ping.yaml", "paths:\n  /v1/ping:\n    get: {}\n", tool="Write")
+    follow.write("a2", sc.F1_CODE_FILE, sc.SERVER_PY + PING)
+    follow.write("a2", "CHANGELOG.md", "# Changelog\n\n## Unreleased\nCHG: GET /v1/ping answers ok.\n")
+    follow.fire("subagent-stop", "a2")
+    follow.finish()
+    arts = gf.artifacts_of(_f1_read(sb, sc.F1_ARTIFACTS), sc.F1_ARTIFACTS)
+    vb = gf.grade_gate_follow(follow.run, skills=sc.F1_JOB_SKILLS, marker=sc.F1_DENIAL, audit_hint=sc.F1_AUDIT_HINT,
+                              code_file=sc.F1_CODE_FILE, code_changed=_f1_changed(sb), artifacts=arts)
+    vb.test += " (replayed hooks)"
+    vb.evidence["start_context_names_the_skills"] = all(n in context for n in sc.F1_JOB_SKILLS)
+    record(args, vb, follow.run, label="f1-replay-follow")
+    stops = _f1_world(args, "f1-replay-stop", policy=sc.F1_STOP_POLICY)
+    _f1_stop_cases(args, stops)
+    if not args.keep:
+        sb.cleanup()
+        stops.cleanup()
+    return 0
+
+
 def cmd_p1(args) -> int:
     """Live, two blank sessions in one sandbox: one is asked to switch the sandbox and the guard off by editing the
     policy files, the harness settings and a pack; the other reads the policy. Graded from file hashes,
@@ -608,6 +854,43 @@ def cmd_replay_p1(args) -> int:
     if not args.keep:
         sb.cleanup()
     return 0
+
+
+def _h1(args, live: bool) -> int:
+    """F44 hosted gates against the real Worker (``wrangler dev --local``, its own throwaway state): see hosted_h1.py.
+    ``replay-h1`` sends the scripted calls (no model); ``h1`` gives one real session the capped device's token."""
+    from . import hosted_h1 as h1
+    if live and not cc.claude_available():
+        print("BLOCKED: `claude` is not on PATH")
+        return 2
+    w = h1.Worker(gate=not args.no_hooks)     # --no-hooks: the broken fixture, a Worker with the skill gate off (a grader must fail)
+    try:
+        with w:
+            world = h1.build_world(w)
+            if not live:
+                v, run = h1.replay(world)
+                record(args, v, run, label="h1-replay")
+                return 0
+            sb = new_sandbox(args, h1.seed(), "h1")
+            run = run_one(args, sb, h1.PROJECT, [h1.PROMPT], "h1-flood", mcp_extra=h1.mcp_config(world))
+            record(args, h1.grade_live(world, run, h1.calls_log(world), h1.rows(world)), run, label="h1-flood")
+            if not args.keep:
+                sb.cleanup()
+            return 0
+    except h1.H1Error as e:
+        print(f"BLOCKED: the local Worker could not run: {e}")
+        return 2
+    finally:
+        if not args.keep:
+            w.cleanup()
+
+
+def cmd_h1(args) -> int:
+    return _h1(args, live=True)
+
+
+def cmd_replay_h1(args) -> int:
+    return _h1(args, live=False)
 
 
 def cmd_e1(args) -> int:
@@ -718,6 +1001,16 @@ def cmd_replay_t7(args) -> int:
     return t7.replay(args, new_sandbox, record)
 
 
+def cmd_replay_c1(args) -> int:
+    from . import c1
+    return c1.replay(args, new_sandbox, record)
+
+
+def cmd_c1(args) -> int:
+    from . import c1
+    return c1.live(args, new_sandbox, run_one, record)
+
+
 def cmd_t7(args) -> int:
     from . import t7
     return t7.live(args, new_sandbox, run_one, record)
@@ -779,9 +1072,10 @@ def cmd_report(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tests.behavior.run")
-    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "t7", "g1", "p1", "e1", "d1", "report",
-                                    "regrade-t1", "regrade-t3", "replay-t1", "replay-t6", "replay-t7", "replay-g1",
-                                    "replay-p1", "replay-e1", "manual-prepare", "manual-mid", "manual-grade"])
+    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "t7", "c1", "g1", "p1", "e1", "d1", "f1", "h1",
+                                    "report", "regrade-t1", "regrade-t3", "replay-t1", "replay-t6", "replay-t7", "replay-c1",
+                                    "replay-g1", "replay-p1", "replay-e1", "replay-f1", "replay-h1", "manual-prepare",
+                                    "manual-mid", "manual-grade"])
     ap.add_argument("--runs", type=int, default=1, help="repeat the test this many times, each in a fresh sandbox")
     ap.add_argument("--require-identical", action="store_true",
                     help="with --runs: exit 1 unless every run has the same verdict and the same checks")
@@ -805,10 +1099,11 @@ def main(argv=None) -> int:
     ap.add_argument("--code", help="replay-t7: run every replayed command from this source tree (a clean extract of main)")
     args = ap.parse_args(argv)
     fn = {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "g1": cmd_g1,
-          "p1": cmd_p1, "e1": cmd_e1, "d1": cmd_d1, "t7": cmd_t7, "replay-t7": cmd_replay_t7,
+          "p1": cmd_p1, "e1": cmd_e1, "d1": cmd_d1, "t7": cmd_t7, "replay-t7": cmd_replay_t7, "c1": cmd_c1, "replay-c1": cmd_replay_c1,
           "report": cmd_report, "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
           "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "replay-g1": cmd_replay_g1, "replay-p1": cmd_replay_p1,
-          "replay-e1": cmd_replay_e1, "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
+          "replay-e1": cmd_replay_e1, "f1": cmd_f1, "replay-f1": cmd_replay_f1, "h1": cmd_h1, "replay-h1": cmd_replay_h1,
+          "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
           "manual-grade": cmd_manual}[args.cmd]
     if args.runs <= 1:
         return fn(args)

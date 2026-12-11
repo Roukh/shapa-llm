@@ -5,7 +5,8 @@ import { ApiError } from "./errors.js";
 import { COUNTER_KINDS, MAX_COUNTER, TYPE_NAMES, nowIso, type Data, type Kind, type Link, type Normalized, type RecordWire } from "./records.js";
 import { hiddenKeys, readNodes } from "./nodes.js";
 import { reindexRelations, type IndexRow } from "./relations.js";
-import { BASELINE_TAG, baseVisible, isResearchNote, withoutMarker } from "./tags.js";
+import { BASELINE_TAG, baseVisible, bucketOf, isResearchNote, withoutMarker } from "./tags.js";
+import { KIND_OF_BUCKET } from "./profiles.js";
 
 import type { Reach } from "./devices.js";
 
@@ -92,8 +93,15 @@ export function toWire(s: Stored): RecordWire {
 export class Repo {
   /** The same store with no reach filter: for integrity checks only (id and alias collisions, lessons), never for an answer. */
   readonly raw: Repo;
-  constructor(readonly sql: SqlStorage, readonly reach: Reach = "full", raw?: Repo) {
-    this.raw = reach === "full" ? this : (raw ?? new Repo(sql, "full"));
+  /** `writeKinds`: the kinds a device profile lets this view write (null: every kind). The view AND its raw twin hold it, so no save path skips it. */
+  constructor(readonly sql: SqlStorage, readonly reach: Reach = "full", raw?: Repo, readonly writeKinds: ReadonlySet<string> | null = null, readonly profileName = "") {
+    this.raw = reach === "full" ? this : (raw ?? new Repo(sql, "full", undefined, writeKinds, profileName));
+  }
+
+  /** This view for a device whose profile limits the kinds it writes: every `save` through it, or through its `raw`, is checked. */
+  restrict(kinds: ReadonlySet<string> | null, profileName: string): Repo {
+    if (kinds === null) return this;
+    return new Repo(this.sql, this.reach, undefined, kinds, profileName);
   }
 
   /** The view a device reads through. Every read of a record goes through the view, so a baseline device cannot reach a hidden one. */
@@ -231,6 +239,7 @@ export class Repo {
   /** Insert or replace a record body and give it the next global rev. A uid never changes. */
   save(wiki: string, n: Normalized, device: string, existing: Stored | null): Stored {
     if (existing && existing.uid !== n.uid) throw new Error("a record uid is immutable");
+    this.checkKinds(n, existing);
     // The one place every write passes (REST, MCP, sync, the engine's own): a research note never keeps the access marker.
     if (isResearchNote(n.kind, n.id) && n.tags.includes(BASELINE_TAG)) n = { ...n, tags: withoutMarker(n.tags) };
     const before = existing ? this.indexRow(existing.seq) : null;
@@ -263,6 +272,17 @@ export class Repo {
     });
     this.noteId(wiki, n.id);
     return stored;
+  }
+
+  /** A device profile's kind limit: the record as it was and as it will be must both be a kind the profile writes (a delete or a
+   *  retag of a rule is a write of a rule). Every write of the Worker passes `save`, so this is the one place. */
+  private checkKinds(n: Normalized, existing: Stored | null): void {
+    if (this.writeKinds === null) return;
+    const seen: [Kind, readonly string[]][] = existing ? [[existing.kind, existing.tags], [n.kind, n.tags]] : [[n.kind, n.tags]];
+    for (const [kind, tags] of seen) {
+      const bucket = KIND_OF_BUCKET[bucketOf(kind, tags)];
+      if (!this.writeKinds.has(bucket)) throw new ApiError("forbidden", `this device's profile ${JSON.stringify(this.profileName)} does not write ${bucket} records`);
+    }
   }
 
   /** What the relation index holds for a stored row, read from the row itself (never from a caller's copy). */

@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "tools": [
+    "session_start", "focus", "skills", "skill", "scope_load", "workflows", "workflow", "skill_match", "serial", "search", "get",
+    "ledger_list", "tags", "related", "tasks", "projects", "project", "wikis", "list", "record",
+    "save", "update", "delete", "ledger_add", "ledger_set", "focus_set", "workflow_create", "project_new", "project_add",
+    "wiki_put", "sync", "correction"
+  ],
+  "write_tools": [
+    "save", "update", "delete", "ledger_add", "ledger_set", "focus_set", "workflow_create", "project_new", "project_add",
+    "wiki_put", "sync", "correction"
+  ],
+  "kinds": ["rule", "memory", "idea", "decision", "issue", "document", "note", "task", "job", "feature", "skill"],
+  "max_writes_per_hour": 10000,
+  "profiles": {
+    "reader": {
+      "tools_allow": ["session_start", "focus", "skills", "skill", "scope_load", "workflows", "workflow", "skill_match", "serial", "search", "get", "ledger_list", "tags", "related", "tasks", "projects", "project", "wikis", "list", "record"],
+      "tools_deny": [],
+      "kinds": [],
+      "wikis": null,
+      "writes_per_hour": 0
+    },
+    "corrector": {
+      "tools_allow": ["session_start", "focus", "skills", "skill", "scope_load", "workflows", "workflow", "skill_match", "serial", "search", "get", "ledger_list", "tags", "related", "tasks", "projects", "project", "wikis", "list", "record", "correction"],
+      "tools_deny": [],
+      "kinds": ["issue"],
+      "wikis": null,
+      "writes_per_hour": 30
+    },
+    "scribe": {
+      "tools_allow": ["session_start", "focus", "skills", "skill", "scope_load", "workflows", "workflow", "skill_match", "serial", "search", "get", "ledger_list", "tags", "related", "tasks", "projects", "project", "wikis", "list", "record", "save", "update", "project_new", "project_add", "correction"],
+      "tools_deny": [],
+      "kinds": ["memory", "idea", "decision", "issue", "document", "note"],
+      "wikis": null,
+      "writes_per_hour": 120
+    },
+    "builder": {
+      "tools_allow": null,
+      "tools_deny": ["delete", "focus_set", "sync", "wiki_put"],
+      "kinds": ["rule", "memory", "idea", "decision", "issue", "document", "note", "task", "job", "feature"],
+      "wikis": null,
+      "writes_per_hour": 600
+    }
+  }
+}

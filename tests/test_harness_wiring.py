@@ -1,4 +1,4 @@
-"""The harness prompt step in install.sh and bootstrap.sh, the SessionStart cap and the drift watch."""
+"""The connect hand-off in install.sh and bootstrap.sh, the SessionStart cap and the drift watch."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ echo "shapa $* [CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-}]" >> "$STUB_LOG"
 if [ "$1" = "init" ] && [ "$2" = "--global" ] && [ -n "$3" ]; then
   mkdir -p "$3"; printf '# marker\\n' > "$3/AGENTS.md"
 fi
-if [ "$1" = "harness" ] && [ -n "${STUB_HARNESS_EXIT:-}" ]; then exit "$STUB_HARNESS_EXIT"; fi
+if [ "$1" = "connect" ] && [ -n "${STUB_CONNECT_EXIT:-}" ]; then exit "$STUB_CONNECT_EXIT"; fi
 exit 0
 """
 CURL_STUB = """#!/usr/bin/env bash
@@ -59,7 +59,8 @@ class Sh:
         return env
 
     def install(self, *args, **extra) -> subprocess.CompletedProcess:
-        return subprocess.run(["bash", str(INSTALL_SH), "--settings", str(self.settings), "--no-embeddings", *args],
+        extra.setdefault("CLAUDE_CONFIG_DIR", str(self.settings.parent))
+        return subprocess.run(["bash", str(INSTALL_SH), "--no-embeddings", *args],
                               env=self.env(**extra), cwd=str(self.root), input="", capture_output=True,
                               text=True, timeout=60)
 
@@ -70,8 +71,8 @@ class Sh:
     def calls(self) -> list[str]:
         return self.log.read_text().splitlines() if self.log.exists() else []
 
-    def harness_calls(self) -> list[str]:
-        return [c for c in self.calls() if c.startswith("shapa harness")]
+    def connect_calls(self) -> list[str]:
+        return [c for c in self.calls() if c.startswith("shapa connect")]
 
 
 @pytest.fixture
@@ -79,53 +80,64 @@ def sh(tmp_path):
     return Sh(tmp_path)
 
 
-def test_install_sh_runs_harness_install_in_append_mode_by_default(sh):
+def test_install_sh_hands_the_wiring_to_connect_with_the_clone_as_the_repo(sh):
     r = sh.install("--harness", "claude")
     assert r.returncode == 0, r.stderr
-    assert len(sh.harness_calls()) == 1
-    call = sh.harness_calls()[0]
-    assert call.startswith("shapa harness install --mode append --harness claude-code")
-    assert f"CLAUDE_CONFIG_DIR={sh.settings.parent}" in call  # --settings names the config dir
+    calls = sh.connect_calls()
+    assert len(calls) == 1
+    assert calls[0].startswith("shapa connect --harness claude --shapa shapa --repo ")
+    assert f"CLAUDE_CONFIG_DIR={sh.settings.parent}" in calls[0]  # the config dir is the environment's, as for any harness
 
 
-@pytest.mark.parametrize("harness_arg,target", [("codex", "codex"), ("opencode", "opencode"),
-                                                ("gemini", "gemini"), ("all", "all")])
-def test_install_sh_routes_the_harness_flag(sh, harness_arg, target):
+@pytest.mark.parametrize("harness_arg,expect", [("codex", "--harness codex"), ("opencode", "--harness opencode"),
+                                                ("gemini", "--harness gemini"), ("all", "--all")])
+def test_install_sh_routes_the_harness_flag(sh, harness_arg, expect):
     r = sh.install("--harness", harness_arg, "--prompt-mode", "replace")
     assert r.returncode == 0, r.stderr
-    assert sh.harness_calls()[0].startswith(f"shapa harness install --mode replace --harness {target}")
+    call = sh.connect_calls()[0]
+    assert expect in call and "--prompt-mode replace" in call
 
 
-def test_prompt_mode_skip_and_no_prompt_do_not_call_harness(sh):
-    assert sh.install("--prompt-mode", "skip").returncode == 0
-    assert sh.install("--no-prompt").returncode == 0
-    assert sh.harness_calls() == []
+def test_no_prompt_is_prompt_mode_skip_and_the_old_no_ops_are_accepted(sh):
+    assert sh.install("--no-prompt", "--mcp", "--no-obsidian").returncode == 0
+    assert "--prompt-mode skip" in sh.connect_calls()[0]
 
 
-def test_a_bad_prompt_mode_is_a_usage_error(sh):
-    r = sh.install("--prompt-mode", "weird")
-    assert r.returncode == 2 and "unknown --prompt-mode" in r.stderr
+def test_settings_is_refused_with_the_way_to_do_it_now(sh):
+    r = sh.install("--settings", str(sh.settings))
+    assert r.returncode == 2 and "CLAUDE_CONFIG_DIR" in r.stderr
+
+
+def test_an_unknown_argument_is_a_usage_error_and_nothing_runs(sh):
+    r = sh.install("--weird")
+    assert r.returncode == 2 and "unknown argument" in r.stderr
     assert sh.calls() == []
 
 
-def test_dry_run_and_uninstall_forward_their_flag(sh):
+def test_dry_run_and_uninstall_forward_their_flag_and_skip_the_upgrade_check(sh):
     sh.install("--dry-run")
-    assert "--dry-run" in sh.harness_calls()[0]
+    assert "--dry-run" in sh.connect_calls()[0]
+    assert not [c for c in sh.calls() if c.startswith("shapa upgrade")]
     sh.log.unlink()
     sh.install("--uninstall")
-    assert sh.harness_calls()[0].startswith("shapa harness uninstall --harness claude-code")
+    assert "--uninstall" in sh.connect_calls()[0]
 
 
-def test_a_failing_harness_step_only_warns(sh):
-    r = sh.install(STUB_HARNESS_EXIT="1")
-    assert r.returncode == 0 and "harness install' reported a problem" in r.stderr
-    assert sh.settings.is_file()  # hooks were wired regardless
+def test_a_real_run_then_checks_which_wikis_are_behind(sh):
+    sh.install()
+    assert any(c.startswith("shapa upgrade --all --check") for c in sh.calls())
+
+
+def test_a_failing_connect_is_the_exit_status_of_install(sh):
+    r = sh.install(STUB_CONNECT_EXIT="1")
+    assert r.returncode == 1
 
 
 def test_bootstrap_sh_forwards_prompt_mode(sh):
     r = sh.bootstrap("--prompt-mode", "default", "--harness", "codex")
     assert r.returncode == 0, r.stderr
-    assert sh.harness_calls()[0].startswith("shapa harness install --mode default --harness codex")
+    call = sh.connect_calls()[0]
+    assert "--prompt-mode default" in call and "--harness codex" in call
 
 
 # ------------------------------------------------------------------ SessionStart cap

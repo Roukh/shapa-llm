@@ -26,8 +26,12 @@ replaced another keeps what the old one carried (action, service, folder and a s
 of that family; a baseline stage is only reported (``shapa stage set`` is the operator's).
 
 Second pass (the model pass): a record the fast pass leaves without an action is put to a headless ``claude -p`` call (hooks
-off, stdin closed), in batches, at most :data:`MODEL_MAX_RECORDS` records and :data:`MODEL_TOTAL_S` seconds a wiki, each record
-once until its text changes. The prompt names the fixed action list and the repo's real services and folders and holds the records
+off, stdin closed), in batches of :data:`MODEL_BATCH` until none is left, at most :data:`MODEL_MAX_CALLS` calls and
+:data:`MODEL_TOTAL_S` seconds a wiki and run (measured: see the constants). Each record is asked once until its text changes: a
+record the model answered with no action is remembered on this device (the derived index, keyed by the record's uid and a hash of
+its text), so every run takes records not yet asked and the loop ends with a stated count of records the model cannot place
+(``model.unplaceable``: they stay unscoped, and ``scope_load --unscoped`` lists them). A call that fails, or whose answer is no JSON
+object, judges nothing and remembers nothing; what a run did not reach is ``model.remaining``, and the next run takes it. The prompt names the fixed action list and the repo's real services and folders and holds the records
 as data; the answer is JSON, validated against those lists, and anything else leaves the record unclear. The pass needs the CLI
 (skipped with a report line when it is absent, with ``--no-model`` or ``SHAPA_CLASSIFY_MODEL=0``); nothing else here needs it.
 
@@ -75,9 +79,13 @@ EVIDENCE_LEAD = 3  # ... and at least this many times the distinct words of any 
 MAX_FOLDERS = 3    # folders one record may be scoped to by evidence
 TEXT_MAX = 1500    # characters of a body scored
 MODEL_BATCH = 15           # records one model call carries
-MODEL_MAX_RECORDS = 120    # records the model pass reads in one wiki, one run
-MODEL_TOTAL_S = 1500       # seconds the model pass may take in one wiki, one run
-MODEL_CALL_S = 300         # seconds one call may take
+# Measured 2026-12-11 against the real `claude -p` call (tools, hooks and MCP off): 4.3 to 5.9 s for a 15-record batch of
+# 500-character records, 8.8 s for 40. A wiki of 568 records is about 38 calls, a little over three minutes. A record count is
+# no limit here (R198); the two limits are what can run away: wall-clock time (the operator waits on `shapa update`, once per
+# wiki) and the number of calls (a runner that fails fast would otherwise loop through the whole wiki in a second).
+MODEL_TOTAL_S = 600        # seconds the model pass may take in one wiki, one run: about 100 calls at the measured 5 s
+MODEL_MAX_CALLS = 120      # calls the model pass may make in one wiki, one run: 1,800 records at 15 a call
+MODEL_CALL_S = 120         # seconds one call may take: more than 20 times the measured 5 s
 MODEL_TEXT = 500           # characters of one record shown to the model
 SCAN_MAX = 20000   # characters of a text scanned for paths
 _PATH = re.compile(r"(?<![\w./:@~-])((?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)")
@@ -110,7 +118,7 @@ class Report:
     unclear: list[Unclear] = field(default_factory=list)
     refused: list[dict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
-    model: dict = field(default_factory=lambda: {"asked": 0, "assigned": 0, "calls": 0})
+    model: dict = field(default_factory=lambda: {"asked": 0, "assigned": 0, "calls": 0, "remaining": 0, "unplaceable": 0})
 
     def as_dict(self) -> dict:
         return {"wiki": self.wiki, "scanned": self.scanned, "model": self.model, "notes": self.notes,
@@ -419,19 +427,20 @@ def _model_prompt(batch: list[Item], services: list[str], folders: list[str]) ->
     return "\n".join(lines)
 
 
-def _parse_answer(raw: str, asked: set[str], services: list[str], folders: list[str]) -> dict[str, list[str]]:
+def _parse_answer(raw: str, asked: set[str], services: list[str], folders: list[str]) -> dict[str, list[str]] | None:
     """The tags the answer is allowed to add, by record id: only an asked id, an action from the fixed list, a service and a folder
-    from the project's own lists. Anything else is dropped; an answer with no valid action gives nothing."""
+    from the project's own lists. Anything else is dropped; an answer with no valid action gives nothing. ``None`` when the answer
+    is no JSON object at all (a failed or garbled call): that judges no record."""
     text = str(raw or "")
     start = text.find("{")
     if start < 0:
-        return {}
+        return None
     try:
         data, _ = json.JSONDecoder().raw_decode(text[start:])
     except ValueError:
-        return {}
+        return None
     if not isinstance(data, dict):
-        return {}
+        return None
     out: dict[str, list[str]] = {}
     for rid, ans in data.items():
         if rid not in asked or not isinstance(ans, dict):
@@ -453,57 +462,104 @@ def _rev(it: Item) -> str:
     return hashlib.sha1(it.text.encode("utf-8", errors="replace")).hexdigest()[:12]
 
 
-def _asked_before(index_home, items: list[Item]) -> set[str]:
-    """Ids the model already saw with this very text and left unclear (this device's derived index)."""
-    if index_home is None:
-        return set()
+_MEMO_SQL = "CREATE TABLE IF NOT EXISTS c_model (id TEXT PRIMARY KEY, rev TEXT NOT NULL, ts REAL NOT NULL)"
+
+
+def _memo_keys(conn, items: list[Item]) -> dict[str, str]:
+    """The key each record is remembered under: its uid (it survives a relabel), else its id."""
+    out = {}
+    for it in items:
+        try:
+            out[it.id] = db.uid_of(conn, it.id) or it.id
+        except sqlite3.Error:
+            out[it.id] = it.id
+    return out
+
+
+def _read_memo(index_home) -> dict[str, str] | None:
+    """What a dry run may know of the memory: the rows of ``c_model`` read through an immutable read-only connection (no lock, no
+    WAL or shared-memory file, no table, no index file made), or ``None`` when there is no index file to read."""
+    from shapa import store
+
+    path = store.db_path(index_home)
+    if not path.is_file():
+        return None
+    c = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=1)
     try:
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='c_model'").fetchone() is None:
+            return {}
+        return {r[0]: r[1] for r in c.execute("SELECT id, rev FROM c_model")}
+    finally:
+        c.close()
+
+
+def _asked_before(index_home, items: list[Item], keys: dict[str, str], *, readonly: bool = False) -> tuple[set[str], str]:
+    """``(ids, problem)``: the ids the model already saw with this very text and left unclear (this device's derived index), and
+    why the memory could not be read ("" when it could). An id that an earlier run remembered by id still counts. With *readonly*
+    (a dry run) nothing is created or written, whatever the index holds."""
+    if index_home is None:
+        return set(), ""
+    try:
+        if readonly:
+            seen = _read_memo(index_home) or {}
+            return {it.id for it in items if _rev(it) in (seen.get(keys[it.id]), seen.get(it.id))}, ""
         from shapa import metrics
 
         c = metrics.open_local(index_home)
         if c is None:
-            return set()
+            return set(), "the derived index is missing"
         try:
-            c.execute("CREATE TABLE IF NOT EXISTS c_model (id TEXT PRIMARY KEY, rev TEXT NOT NULL, ts REAL NOT NULL)")
+            c.execute(_MEMO_SQL)
             seen = {r[0]: r[1] for r in c.execute("SELECT id, rev FROM c_model")}
         finally:
             c.close()
-        return {it.id for it in items if seen.get(it.id) == _rev(it)}
-    except Exception:
-        return set()
+        return {it.id for it in items if _rev(it) in (seen.get(keys[it.id]), seen.get(it.id))}, ""
+    except Exception as exc:
+        return set(), f"{type(exc).__name__}: {str(exc)[:80]}"
 
 
-def _remember(index_home, items: list[Item]) -> None:
+def _remember(index_home, items: list[Item], keys: dict[str, str]) -> str:
+    """Remember that the model left *items* unclear; returns why it could not ("" when it did)."""
     if index_home is None or not items:
-        return
+        return ""
     try:
         from shapa import metrics
 
         c = metrics.open_local(index_home)
         if c is None:
-            return
+            return "the derived index is missing"
         try:
-            c.execute("CREATE TABLE IF NOT EXISTS c_model (id TEXT PRIMARY KEY, rev TEXT NOT NULL, ts REAL NOT NULL)")
-            c.executemany("INSERT OR REPLACE INTO c_model(id, rev, ts) VALUES (?,?,?)", [(it.id, _rev(it), time.time()) for it in items])
+            c.execute(_MEMO_SQL)
+            c.executemany("INSERT OR REPLACE INTO c_model(id, rev, ts) VALUES (?,?,?)",
+                          [(keys[it.id], _rev(it), time.time()) for it in items])
             c.commit()
         finally:
             c.close()
-    except Exception:
-        pass
+        return ""
+    except Exception as exc:
+        return f"{type(exc).__name__}: {str(exc)[:80]}"
 
 
 def _model_pass(conn, label, checkout, rep: Report, left: list[Item], runner, *, dry_run: bool, index_home) -> None:
-    seen = _asked_before(index_home, left)
+    keys = _memo_keys(conn, left)
+    seen, problem = _asked_before(index_home, left, keys, readonly=dry_run)
+    if problem:
+        rep.notes.append(f"the model pass could not read what it asked before ({problem}): records may be asked again")
     todo = [it for it in left if it.id not in seen]
-    if len(todo) > MODEL_MAX_RECORDS:
-        rep.notes.append(f"{len(todo) - MODEL_MAX_RECORDS} more than the model pass reads in one run ({MODEL_MAX_RECORDS}): the next run takes them")
-        todo = todo[:MODEL_MAX_RECORDS]
+    rep.model["unplaceable"] = len(left) - len(todo)
     if not todo:
         return
+    if dry_run:  # a plan with counts: no call, no remembered answer, nothing written (the next real run does both)
+        calls = min(-(-len(todo) // MODEL_BATCH), MODEL_MAX_CALLS)
+        rep.notes.append(f"dry run: {len(todo)} record(s) would go to the model in up to {calls} call(s); no call was made")
+        return
     services, folders = known_services(checkout), known_folders(checkout)
-    started, asked_items = time.monotonic(), []
+    started, judged = time.monotonic(), []
     for i in range(0, len(todo), MODEL_BATCH):
         batch = todo[i:i + MODEL_BATCH]
+        if rep.model["calls"] >= MODEL_MAX_CALLS:
+            rep.notes.append(f"model pass stopped after {MODEL_MAX_CALLS} calls: the next run takes the rest")
+            break
         if time.monotonic() - started > MODEL_TOTAL_S:
             rep.notes.append(f"model pass stopped after {MODEL_TOTAL_S} s: the next run takes the rest")
             break
@@ -513,9 +569,12 @@ def _model_pass(conn, label, checkout, rep: Report, left: list[Item], runner, *,
             rep.notes.append(f"model pass stopped: {type(exc).__name__}: {str(exc)[:100]}")
             break
         rep.model["calls"] += 1
-        rep.model["asked"] += len(batch)
-        asked_items += batch
         answers = _parse_answer(raw, {it.id for it in batch}, services, folders)
+        if answers is None:  # no JSON object: a failed or garbled call judges nothing, so these are asked again next run
+            rep.notes.append(f"model pass: a call of {len(batch)} records gave no readable answer; they are asked again next run")
+            continue
+        rep.model["asked"] += len(batch)
+        judged += batch
         for it in batch:
             add = [t for t in answers.get(it.id, []) if t not in it.tags]
             have = db.scope_tags_of(it.tags)
@@ -531,9 +590,14 @@ def _model_pass(conn, label, checkout, rep: Report, left: list[Item], runner, *,
             rep.unclear = [u for u in rep.unclear if u.id != it.id]
             rep.changes.append(Change(it.id, label, add, "model: the action it is about", _short(it.text)))
             rep.model["assigned"] += 1
+    placed = {c.id for c in rep.changes}
+    unplaced = [it for it in judged if it.id not in placed]
     if not dry_run:
-        done = {c.id for c in rep.changes}
-        _remember(index_home, [it for it in asked_items if it.id not in done])
+        problem = _remember(index_home, unplaced, keys)
+        if problem:
+            rep.notes.append(f"the model pass could not remember what it judged unclear ({problem}): they may be asked again")
+    rep.model["unplaceable"] += len(unplaced)
+    rep.model["remaining"] = len(todo) - len(judged)
 
 
 #: The environment the model call gets: the names the CLI needs to start, find its own login and reach the network, and nothing
@@ -560,6 +624,8 @@ def claude_runner(prompt: str, timeout: int = MODEL_CALL_S) -> str:
     try:
         r = subprocess.run(["claude", "-p", *MODEL_FLAGS, "--", prompt], capture_output=True, text=True, timeout=timeout,
                            stdin=subprocess.DEVNULL, cwd=scratch, env=model_env())
+        if r.returncode != 0:  # a refused, rate-limited or crashed call answered nothing: it must not read as "left unclear"
+            raise subprocess.SubprocessError(f"claude exited {r.returncode}")
         return r.stdout or ""
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -599,8 +665,12 @@ def render(rep: Report, *, unclear_shown: int = 12) -> list[str]:
     if len(rep.unclear) > unclear_shown:
         lines.append(f"{rep.wiki} ... and {len(rep.unclear) - unclear_shown} more unclear (all of them with --json)")
     lines += [f"{rep.wiki}: {n}" for n in rep.notes]
-    if rep.model["asked"]:
+    if rep.model["calls"]:
         lines.append(f"{rep.wiki}: model pass asked {rep.model['asked']} in {rep.model['calls']} call(s), assigned {rep.model['assigned']}")
+    if rep.model["remaining"]:
+        lines.append(f"{rep.wiki}: {rep.model['remaining']} record(s) not reached by the model pass: the next run takes them")
+    elif rep.model["unplaceable"]:
+        lines.append(f"{rep.wiki}: {rep.model['unplaceable']} record(s) the model cannot place stay unscoped (`scope_load --unscoped` lists them)")
     lines.append(f"{rep.wiki}: {rep.scanned} scanned, {len(rep.changes)} changed, {len(rep.unclear)} unclear, {len(rep.refused)} refused")
     return lines
 

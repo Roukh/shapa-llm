@@ -8,7 +8,18 @@ first for the ``hook`` command, so nothing outside ``shapa.guard`` can make the 
 import sys
 
 
+#: The session gates (``shapa/gates``): stop-time hooks, which fail SOFT - the opposite of the guard - so
+#: that no failure of theirs can trap a session. ``tests/test_gate_subagent.py`` holds this equal to ``gates.EVENTS``.
+GATE_EVENTS = ("subagent-start", "subagent-stop", "stop")
+
+
 def run(argv: list[str]) -> None:
+    if argv[:1] and argv[0] in GATE_EVENTS:
+        try:
+            from shapa import gates
+        except BaseException:  # noqa: BLE001
+            sys.exit(0)
+        gates.main(argv)
     try:
         from shapa.guard import hook
     except BaseException as error:  # an import error, a syntax error in an installed file, anything

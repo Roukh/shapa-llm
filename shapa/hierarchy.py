@@ -173,7 +173,7 @@ def _tables(group: dict, path: list[str], out: list[str]) -> None:
 
 #: The top-level keys and sections of the policy (``shapa/policy.py`` reads them from the same files). This
 #: writer owns the file, so it carries them through every rewrite instead of dropping what it did not write.
-POLICY_KEYS = ("preset", "allow_loosen", "guard", "sandbox", "hooks", "mcp", "devices")
+POLICY_KEYS = ("preset", "allow_loosen", "guard", "sandbox", "hooks", "mcp", "gates", "devices")
 
 
 def _text(value: str) -> str:
@@ -351,6 +351,23 @@ def path_of(cfg: dict, key: str) -> list[str] | None:
         if key in group["repos"]:
             return path
     return None
+
+
+def tree_repos(cfg: dict) -> list[tuple[str, list[str]]]:
+    """Every repo key linked anywhere in the tree, as ``(key, groups above it)``, in tree order, each once. The keys are the
+    operator's own config but only ever COMPARED with a checkout's key (:func:`repo_key`), never joined into a path."""
+    out: list[tuple[str, list[str]]] = []
+    seen: set[str] = set()
+    for key in cfg["tree"]["repos"]:
+        if key not in seen:
+            seen.add(key)
+            out.append((key, []))
+    for path, group in _walk(cfg["tree"]):
+        for key in group["repos"]:
+            if key not in seen:
+                seen.add(key)
+                out.append((key, path))
+    return out
 
 
 def siblings(cfg: dict, key: str) -> list[str]:

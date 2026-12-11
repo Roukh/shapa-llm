@@ -104,6 +104,7 @@ SECTIONS = {
     "sandbox": ("enabled", "required", "network", "allow_write", "deny_read", "excluded_commands"),
     "hooks": ("pretool", "fail"),
     "mcp": ("unlisted", "allow", "deny_tools"),
+    "gates": ("skills", "always_skills", "learn", "reply", "reply_max_chars", "reply_paragraphs"),
 }
 DEVICE_KEYS = ("enabled", "preset", "deny_tools", "max_writes_per_hour")
 
@@ -216,6 +217,10 @@ SPECS: dict[str, Spec] = {s.key: s for s in (
     Spec("mcp.unlisted", "enum", ("allow", "ask", "deny")),
     Spec("mcp.allow", "subset", entry=_matching(WORD_RE, "a server name")),
     Spec("mcp.deny_tools", "union"),
+    Spec("gates.skills", "enum", ("off", "on")),
+    Spec("gates.always_skills", "union", entry=_matching(WORD_RE, "a skill name")),
+    Spec("gates.learn", "enum", ("off", "on")),
+    Spec("gates.reply", "enum", ("off", "on")),
 )}
 
 _SEVERITY = Spec("guard.severity", "enum", SEVERITIES)
@@ -226,11 +231,15 @@ _DEVICE = {
     "max_writes_per_hour": Spec("devices.max_writes_per_hour", "limit"),
 }
 _PRESET = Spec("preset", "enum", PRESET_NAMES)
+#: Limits no preset sets (absent means the gate's own default); a lower layer may only lower them.
+_LIMITS = {s.key: s for s in (Spec("gates.reply_max_chars", "limit"), Spec("gates.reply_paragraphs", "limit"))}
 
 
 def spec_for(key: str) -> Spec | None:
     if key in SPECS:
         return SPECS[key]
+    if key in _LIMITS:
+        return _LIMITS[key]
     if key == "preset":
         return _PRESET
     if key.startswith("guard.severity."):
@@ -244,6 +253,9 @@ _SECRETS = (".env", ".env.*", "**/.env", "**/.env.*", ".dev.vars", "~/.aws", "~/
 #: Every pack shipped in ``shapa/assets/policy`` (a test holds this list equal to the folder): the guard loads only
 #: the packs the policy names, so a preset that left one out would switch its rules off.
 _PACKS = ("cli", "core", "git", "protect", "secrets", "shapa_policy", "shell", "web")
+#: The session gates (shapa/gates) are the operator's choice, not a preset's: every preset leaves them off, and
+#: ``[gates]`` in the global file turns them on (a lower layer may only turn one on, never off).
+_GATES_OFF = {"gates.skills": "off", "gates.always_skills": (), "gates.learn": "off", "gates.reply": "off"}
 #: The three presets. For every key a preset is at least as strict as the one before it (a test holds that).
 PRESETS: dict[str, dict] = {
     "off": {
@@ -251,21 +263,21 @@ PRESETS: dict[str, dict] = {
         "sandbox.enabled": False, "sandbox.required": False, "sandbox.network": "open",
         "sandbox.allow_write": (".",), "sandbox.deny_read": (), "sandbox.excluded_commands": (),
         "hooks.pretool": False, "hooks.fail": "open",
-        "mcp.unlisted": "allow", "mcp.allow": ("shapa",), "mcp.deny_tools": (),
+        "mcp.unlisted": "allow", "mcp.allow": ("shapa",), "mcp.deny_tools": (), **_GATES_OFF,
     },
     "standard": {
         "guard.mode": "enforce", "guard.ask": "ask", "guard.packs": _PACKS,
         "sandbox.enabled": True, "sandbox.required": False, "sandbox.network": "filtered",
         "sandbox.allow_write": (".",), "sandbox.deny_read": tuple(sorted(_SECRETS)), "sandbox.excluded_commands": (),
         "hooks.pretool": True, "hooks.fail": "closed",
-        "mcp.unlisted": "ask", "mcp.allow": ("shapa",), "mcp.deny_tools": (),
+        "mcp.unlisted": "ask", "mcp.allow": ("shapa",), "mcp.deny_tools": (), **_GATES_OFF,
     },
     "strict": {
         "guard.mode": "enforce", "guard.ask": "deny", "guard.packs": _PACKS,
         "sandbox.enabled": True, "sandbox.required": True, "sandbox.network": "filtered",
         "sandbox.allow_write": (".",), "sandbox.deny_read": tuple(sorted(_SECRETS)), "sandbox.excluded_commands": (),
         "hooks.pretool": True, "hooks.fail": "closed",
-        "mcp.unlisted": "deny", "mcp.allow": ("shapa",), "mcp.deny_tools": (),
+        "mcp.unlisted": "deny", "mcp.allow": ("shapa",), "mcp.deny_tools": (), **_GATES_OFF,
     },
 }
 

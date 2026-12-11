@@ -14,8 +14,10 @@ raised, and at most one line is printed.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -62,23 +64,171 @@ def wiki_key(root, override: str | None = None, rdir: Path | None = None) -> str
     return slug(folder_name(root)) or None if git_origin(root) else None
 
 
-def git_origin(root) -> str:
-    """``host/owner/repo`` from the checkout's ``origin`` URL; ``""`` if none."""
-    cfg = db.db_path(root).parent.parent / ".git" / "config"
+_LOCAL_URL_RE = re.compile(r"^(?:file://|/|\.{1,2}/|~)")
+
+
+def checkout_dir(root) -> Path:
+    """The checkout a wiki directory sits in (``<checkout>/.shapa``)."""
+    return db.db_path(root).parent.parent
+
+
+def origin_url(folder) -> str:
+    """The raw ``origin`` URL of the git checkout at *folder* (a ``.git`` directory; a linked worktree has a file and no
+    config of its own here), or ``""``."""
+    cfg = Path(folder) / ".git" / "config"
     try:
         text = cfg.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
     section = re.search(r'\[remote "origin"\](.*?)(?=^\[|\Z)', text, re.S | re.M)
     m = _ORIGIN_RE.search(section.group(1)) if section else None
-    if not m:
+    return m.group(1) if m else ""
+
+
+def _identity(url: str) -> str:
+    """``host/owner/repo`` of a remote URL, credentials dropped; ``""`` for anything else, a path on this machine
+    included (a clone made from a local checkout has one, and it names no repository on any host)."""
+    if not url or _LOCAL_URL_RE.match(url):
         return ""
-    url = m.group(1)
     url = re.sub(r"^[a-z+]+://", "", url)
     url = re.sub(r"^[^@/]*@", "", url)           # drop user[:password]@
     url = url.replace(":", "/", 1) if re.match(r"^[^/]+:(?!\d+/)", url) else url
     url = re.sub(r"\.git$", "", url).strip("/")
     return url if re.fullmatch(r"[A-Za-z0-9._-]+(?::\d+)?(/[A-Za-z0-9._~-]+)+", url) else ""
+
+
+def git_origin(root) -> str:
+    """``host/owner/repo`` from the checkout's ``origin`` URL; ``""`` if none, or if the origin is a path on this machine."""
+    return _identity(origin_url(checkout_dir(root)))
+
+
+def _has_wiki(folder: Path) -> bool:
+    return any(registry.is_wiki(folder / name) for name in config.WIKI_DIRNAMES)
+
+
+def _registered_primary(here: Path, ident: str) -> Path | None:
+    """The registered checkout that is the PRIMARY of the repo with origin *ident*, when it is not *here*: the one registered
+    first (``added`` in the registry; a tie goes to the shorter path) among the existing checkouts, wherever they sit, that have a
+    wiki and the same ``host/owner/repo`` origin. A checkout the registry does not hold counts as the newest, so a registered twin
+    is its primary. ``None`` when *here* is the first, or no other exists."""
+    ranked = []
+    here_is_temp = any(here.is_relative_to(t) for t in temp_roots())
+    for path, entry in registry.load().items():
+        folder = Path(path).parent
+        if not (folder / ".git").is_dir() or not _has_wiki(folder) or _identity(origin_url(folder)) != ident:
+            continue
+        try:
+            folder = folder.resolve()
+        except OSError:
+            continue
+        if _folder_reason(folder, temp=not here_is_temp):
+            continue  # a worktree, an agent's copy or (for a checkout that is not itself in a temp folder) a temp checkout is never
+            # anybody's primary, whenever it was registered: an older registration must not turn the real repo into a clone
+        added = entry.get("added")
+        ranked.append(((added if isinstance(added, str) and added else "~"), len(folder.parts), str(folder), folder))
+    mine = next((r[:3] for r in ranked if r[3] == here), ("~~", 0, ""))  # unregistered: the newest of them all
+    older = [r for r in ranked if r[3] != here and r[:3] < mine]
+    return min(older)[3] if older else None
+
+
+def clone_of(root, *, named: bool = False) -> Path | None:
+    """The checkout this wiki's checkout is a CLONE of, or ``None`` when it is a repo of its own.
+
+    A builder works in ``<repo>/.worktrees/F42``, a full clone with its own ``.git`` directory and a copy of the wiki: its folder
+    name is not a repo, and a sync from it once registered the stray hosted wiki ``f42``. A checkout is a clone of another one that
+    has a wiki when (1) its ``origin`` is a path on this machine that names that checkout, unless *named* (the operator gave the
+    wiki a key, now or earlier: a primary cloned from a local copy must still sync), or (2) it sits INSIDE that checkout's tree and
+    the two have the same ``host/owner/repo`` origin, or (3) a checkout registered ANYWHERE before it has that same origin (a clone
+    made in a scratch folder is no repo of its own either), unless *named*. This is what a SYNC needs to pick ONE hosted wiki; it
+    proves nothing about the checkout, so :func:`clone_reason` (what ``shapa update`` drops from the registry) never uses it. A repo
+    nested in another with a different origin is its own repo; a clone on another machine has nothing around it and is that
+    machine's primary."""
+    here = checkout_dir(root)
+    try:
+        real = here.resolve()
+    except OSError:
+        return None
+    raw = origin_url(real)
+    if _LOCAL_URL_RE.match(raw) and not named:
+        path = raw[len("file://"):] if raw.startswith("file://") else raw
+        try:
+            target = (real / Path(path).expanduser()).resolve()  # an absolute path stays itself
+        except (OSError, RuntimeError):
+            target = None
+        if target is not None and target != real and (target / ".git").is_dir() and _has_wiki(target):
+            return target
+    ident = _identity(raw)
+    if ident:
+        for parent in real.parents:
+            if (parent / ".git").is_dir() and _has_wiki(parent) and _identity(origin_url(parent)) == ident:
+                return parent
+        # a key the operator chose makes a distinct hosted wiki: an older twin of the same origin is no reason to refuse it
+        return None if named else _registered_primary(real, ident)
+    return None
+
+
+_AGENT_OWN = re.compile(r"agent-[0-9a-f]{6,}")   # the name an agent's worktree gets (agent- plus a hex id)
+
+
+def temp_roots() -> list[Path]:
+    """The scratch folders of this machine, resolved: a checkout there is a throwaway, never a repo of the operator's."""
+    out: list[Path] = []
+    for raw in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm", os.environ.get("TMPDIR")):
+        if not raw:
+            continue
+        try:
+            p = Path(raw).resolve()
+        except OSError:
+            continue
+        if p != Path(p.anchor) and p not in out:   # never the filesystem root itself
+            out.append(p)
+    return out
+
+
+def clone_reason(wiki_root) -> str:
+    """Why the checkout *wiki_root* sits in is PROVABLY a worktree or a copy of another checkout, and so no wiki of its own; ``""``
+    for anything else. Only the layout a harness or a builder makes counts: a ``.worktrees/<name>`` folder of a git checkout, a
+    ``<checkout>/.claude/worktrees/agent-<hex>`` folder, a ``.git`` that is a FILE (a linked git worktree, whose common dir is the
+    primary's), or a temp folder of this machine. A folder name further up the path never counts (``~/Projects/agent-pay/web`` is a
+    repo), and neither does a shared origin: two checkouts of one repository are both the operator's until they say otherwise
+    (:func:`clone_of` names the candidate, for a report). The folder rules read the real path, so a symlink cannot move a clone out
+    of its folder."""
+    try:
+        return _folder_reason(checkout_dir(wiki_root).resolve())
+    except OSError:
+        return ""
+
+
+def _layout_reason(real: Path) -> str:
+    """The worktree layouts of :func:`clone_reason`, each tied to the checkout that holds it (its ``.git`` is there)."""
+    for a in real.parents:
+        holder = a.parent
+        if a.name == ".worktrees" and (holder / ".git").exists():
+            return f"it sits under {holder}/.worktrees"
+        if (a.name == "worktrees" and holder.name == ".claude" and (holder.parent / ".git").exists()
+                and _AGENT_OWN.fullmatch(real.relative_to(a).parts[0])):
+            return f"it is an agent's worktree of {holder.parent}"
+    return ""
+
+
+def _folder_reason(real: Path, temp: bool = True) -> str:
+    """The folder rules of :func:`clone_reason` for the resolved checkout *real*: where it sits, and what its ``.git`` is."""
+    reason = _layout_reason(real)
+    if reason:
+        return reason
+    for t in (temp_roots() if temp else ()):
+        if real.is_relative_to(t):
+            return "it sits in a temp folder"
+    if (real / ".git").is_file():
+        return "its .git is a file: a linked git worktree"
+    return ""
+
+
+def is_named(root, key: str | None = None, rdir: Path | None = None) -> bool:
+    """Whether the wiki has a key the operator chose: passed now, or kept from an earlier ``--key``."""
+    if key:
+        return True
+    return bool(syncstate.named_key(syncstate.state_path(rdir or syncstate.remote_dir(), db.db_path(root))))
 
 
 def wikis_in_scope(cwd, everything: bool) -> list[Path]:
@@ -107,6 +257,14 @@ def run_sync(client: Client, rdir: Path, roots: list[Path], *, key: str | None =
              ) -> list[sync.SyncResult]:
     results = []
     for root in roots:
+        primary = None if is_global(root) else clone_of(root, named=is_named(root, key, rdir))
+        if primary is not None:
+            # A clone's wiki is a copy of the primary's: never a hosted wiki of its own, whatever key it is given.
+            results.append(sync.SyncResult(
+                key=folder_name(root), status="clone", dry_run=dry_run, primary=str(primary),
+                message=f"this checkout is a clone of {primary}: its wiki is a copy, so it is not synced as a wiki of its own; "
+                        f"run `shapa remote sync` from {primary}"))
+            continue
         k = wiki_key(root, key, rdir)
         if k is None:
             results.append(sync.SyncResult(
@@ -148,6 +306,10 @@ def summary_line(results: list[sync.SyncResult]) -> str:
         parts.append(f"{held} record(s) not synced (invalid or over the size limit)")
     if any(r.notes_skipped for r in ok):
         parts.append("note files not synced (checkout is off its default branch)")
+    cloned = [r for r in results if r.status == "clone"]
+    if cloned:
+        parts.append(f"{cloned[0].key} is a clone of {cloned[0].primary}: sync from there, not from here"
+                     + (f" (+{len(cloned) - 1} more)" if len(cloned) > 1 else ""))
     for status, text in (("needs-key", "has no wiki key (no git origin): run `shapa remote sync --key KEY`"),
                          ("skipped", "was skipped (no database: run `shapa upgrade`)"),
                          ("busy", "is busy (another sync holds it)")):

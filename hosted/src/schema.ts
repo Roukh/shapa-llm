@@ -48,6 +48,10 @@ const DDL: string[] = [
      token_hash TEXT NOT NULL DEFAULT '', source TEXT NOT NULL,
      created TEXT NOT NULL, last_seen TEXT NOT NULL DEFAULT '', revoked TEXT)`,
   `CREATE TABLE IF NOT EXISTS attempts (ip TEXT NOT NULL, ts INTEGER NOT NULL)`,
+  // The writes of a device with a profile that caps them (profiles.ts): one row per write attempt, kept an hour, so the count
+  // is exact over a sliding hour and never more than the cap (a refused attempt writes no row).
+  `CREATE TABLE IF NOT EXISTS write_log (device TEXT NOT NULL, ts INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 1)`,
+  `CREATE INDEX IF NOT EXISTS write_log_dev ON write_log (device, ts)`,
   `CREATE INDEX IF NOT EXISTS attempts_ip ON attempts (ip, ts)`,
   // The second factor: one row. `seed` is the active seed and `pending` one awaiting its first code, each AES-GCM sealed
   // (totp.ts); `last_step` is the newest time step ever accepted, so a code is used once.
@@ -62,6 +66,15 @@ const DDL: string[] = [
      ip TEXT NOT NULL DEFAULT '', country TEXT NOT NULL DEFAULT '', asn TEXT NOT NULL DEFAULT '',
      ua TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')`,
   `CREATE INDEX IF NOT EXISTS device_events_dev ON device_events (device, event, ts)`,
+  // The per-call audit log (calls.ts): bounded per device, in all, and by age, apart from device_events so it never crowds it.
+  `CREATE TABLE IF NOT EXISTS call_log (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, device TEXT NOT NULL, tool TEXT NOT NULL, wiki TEXT NOT NULL DEFAULT '',
+     outcome TEXT NOT NULL, code TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '',
+     country TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '')`,
+  `CREATE INDEX IF NOT EXISTS call_log_dev ON call_log (device, id)`,
+  // The skill gate (sessions.ts): one row per agent device, the session the SERVER made for it and when skill_match last ran in it.
+  `CREATE TABLE IF NOT EXISTS device_sessions (
+     device TEXT PRIMARY KEY, session TEXT NOT NULL, started INTEGER NOT NULL, matched INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL) WITHOUT ROWID`,
   // Hashes of refresh tokens the provider accepted once: presenting one again is a replay (index.ts).
   `CREATE TABLE IF NOT EXISTS refresh_seen (hash TEXT PRIMARY KEY, device TEXT NOT NULL, ts INTEGER NOT NULL) WITHOUT ROWID`,
   // The relation index: tags and links are the relations. Kept in step by Repo.save (every write path)
@@ -107,6 +120,8 @@ const COLUMNS: string[] = [
   `ALTER TABLE totp ADD COLUMN locked_until INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE totp ADD COLUMN day_start INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE totp ADD COLUMN day_fails INTEGER NOT NULL DEFAULT 0`,
+  // The owner's narrowing of one device (profiles.ts): the profile as JSON, empty for none.
+  `ALTER TABLE devices ADD COLUMN profile TEXT NOT NULL DEFAULT ''`,
 ];
 /** Meta key: set once the devices stored before verification existed were graded (see `gradeOnce`). */
 export const VERIFY_KEY = "verify_v1";
