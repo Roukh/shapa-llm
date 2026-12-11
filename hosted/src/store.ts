@@ -36,7 +36,8 @@ import { migrate } from "./schema.js";
 import { search, getAcross } from "./search.js";
 import { serialBundle } from "./serial.js";
 import { sync } from "./sync.js";
-import { listWikis, putWiki, removeWiki, type WikiInfo, type WikiRemoved } from "./wikis.js";
+import { listWikis, putWiki, removeWiki, type WikiBatchResult, type WikiInfo, type WikiRemoved } from "./wikis.js";
+import { mergeWiki, type MergeSummary } from "./wikimerge.js";
 
 /** What the Worker knows about a caller: a device id, the hashed token secret for device tokens, and where the request
  *  came from (the audit log, and the new-place check). */
@@ -76,6 +77,18 @@ export const SKILL_GATE_REFUSAL =
 
 /** A device as listed to the owner: the row plus when its verification runs out. */
 export type DeviceListing = Device & { verify_expires: string | null };
+
+/** One pair's outcome in a merge: `dry_run` (counts only, nothing written), `merged` (committed; `removed` is set when the copy was
+ *  removed, else `message` says why not), `not_found`, `refused` (the global wiki, a wiki a repo node names without force, a record a
+ *  gate refuses) or `error` (rolled back). */
+export interface WikiMergeResult extends Partial<Omit<MergeSummary, "src" | "dst">> {
+  src: string;
+  into: string;
+  dry_run: boolean;
+  status: "dry_run" | "merged" | "not_found" | "refused" | "error";
+  removed?: { records: number; node: boolean };
+  message?: string;
+}
 
 const RELOAD_LOG_PER_MINUTE = 30;
 /** The window of a profile's `writes_per_hour`: a sliding hour. */
@@ -322,6 +335,74 @@ export class ShapaStore extends DurableObject<Env> {
       this.events.add("delete", "", meta, `wiki ${key} removed (${r.records} records${r.node ? ", and its node document" : ""})`);
       return r;
     });
+  }
+
+  /** Remove several wikis after ONE owner check: each key is its own transaction and its own `delete` event, exactly as `removeWiki`, so
+   *  one key failing (the global wiki, a tree-named wiki, an unknown key, a failure rolled back) never touches the others. */
+  removeWikis(keys: string[], force: boolean, meta: ReqMeta = NO_META): Out<WikiBatchResult[]> {
+    const results: WikiBatchResult[] = [];
+    for (const key of keys) {
+      let r: Out<WikiRemoved>;
+      try {
+        r = this.removeWiki(key, force, meta);
+      } catch {
+        results.push({ key, status: "error", records: 0, node: false, message: "the removal failed and was rolled back" });
+        continue;
+      }
+      if (r.ok) results.push({ key, status: "removed", records: r.value.records, node: r.value.node });
+      else results.push({ key, status: r.code === "not_found" ? "not_found" : r.code === "conflict" ? "refused" : "error", records: 0, node: false, message: r.message });
+    }
+    return { ok: true, value: results };
+  }
+
+  /** Merge hosted wikis into their repos' live wikis after ONE owner check (see `wikimerge.ts`): each pair is its own transaction, so a
+   *  refusal or a failure in one rolls that pair back whole and never touches the others. A real merge that commits is logged as a
+   *  `merge` event (counts only, never what the records held) and only then is the copy removed, through `removeWiki`. A dry run
+   *  writes nothing, not even an event. */
+  mergeWikis(pairs: { src: string; into: string }[], dryRun: boolean, force: boolean, meta: ReqMeta = NO_META): Out<WikiMergeResult[]> {
+    const results: WikiMergeResult[] = [];
+    for (const { src, into } of pairs) {
+      const base = { src, into, dry_run: dryRun };
+      let m: Out<MergeSummary>;
+      try {
+        m = this.tx(() => {
+          const r = mergeWiki(this.root, src, into, dryRun, force);
+          if (!dryRun) {
+            const t = r.totals;
+            this.events.add("merge", "", meta, `wiki ${src} merged into ${into}: ${t.copied} copied, ${t.duplicate} duplicate, ${t.conflict} conflict, ${t.tombstoned} deleted there, ${r.relabelled} relabelled`);
+          }
+          return r;
+        });
+      } catch {
+        results.push({ ...base, status: "error", message: "the merge failed and was rolled back: nothing was merged" });
+        continue;
+      }
+      if (!m.ok) {
+        const refused = Array.isArray(m.extra?.["refused"]) ? (m.extra["refused"] as { id: string; reason: string }[]) : undefined;
+        results.push({
+          ...base, status: m.code === "not_found" ? "not_found" : "refused", message: m.message,
+          ...(refused ? { refused, refused_total: Number(m.extra?.["refused_total"] ?? refused.length) } : {}),
+        });
+        continue;
+      }
+      const { src: _src, dst: _dst, ...summary } = m.value;
+      if (dryRun) {
+        results.push({ ...base, status: "dry_run", ...summary });
+        continue;
+      }
+      // The merge is committed. The copy goes through the one removal path; if that fails the merge stays, and so does the copy.
+      let why = "";
+      let removed: { records: number; node: boolean } | undefined;
+      try {
+        const r = this.removeWiki(src, force, meta);
+        if (r.ok) removed = { records: r.value.records, node: r.value.node };
+        else why = r.message;
+      } catch {
+        why = "the removal failed and was rolled back";
+      }
+      results.push({ ...base, status: "merged", ...summary, ...(removed ? { removed } : { message: `merged, but ${src} was not removed: ${why}` }) });
+    }
+    return { ok: true, value: results };
   }
 
   /** Revoke every live device (the owner's panic button). Returns the ids, so the Worker can drop their OAuth grants too. */
