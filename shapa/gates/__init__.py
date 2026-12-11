@@ -1,0 +1,57 @@
+"""``shapa hook subagent-start|subagent-stop|stop --harness claude``: the session gates.
+
+These hooks decide whether a stop may go through (a subagent's, or the whole turn's), so they are not the
+guard: a pre-tool guard that fails answers *deny*, a stop gate that fails answers nothing. Any error here
+(a payload that is not read, a crash, a lock not taken, a policy that cannot be loaded) is exit 0 with no
+output, and a block is spent in the gates' state before it is printed, so no failure can trap a session.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+
+EVENTS = ("subagent-start", "subagent-stop", "stop")
+HARNESSES = ("claude",)
+MAX_INPUT = 1024 * 1024
+
+
+def gate_values(cwd) -> dict:
+    """The policy's ``gates.*`` values for *cwd*; every gate off when the policy cannot be read."""
+    from shapa import policy
+    try:
+        loaded = policy.load(cwd)
+        return {k: v for k, v in loaded.values.items() if k.startswith("gates.")}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def respond(event: str, payload: dict) -> dict:
+    cwd = payload.get("cwd")
+    values = gate_values(cwd if isinstance(cwd, str) and cwd else None)
+    if event in ("subagent-start", "subagent-stop"):
+        if values.get("gates.skills") != "on":
+            return {}
+        from shapa.gates import subagent
+        return (subagent.on_start if event == "subagent-start" else subagent.on_stop)(payload, values)
+    return {}
+
+
+def main(argv: list[str]) -> None:
+    try:
+        event = argv[0] if argv else ""
+        if event not in EVENTS or len(argv) != 3 or argv[1] != "--harness" or argv[2] not in HARNESSES:
+            sys.exit(0)
+        raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+        if len(raw) > MAX_INPUT:
+            sys.exit(0)
+        payload = json.loads(raw.decode("utf-8"))
+        out = respond(event, payload) if isinstance(payload, dict) else {}
+        if out:
+            sys.stdout.write(json.dumps(out))
+            sys.stdout.flush()
+    except SystemExit:
+        raise
+    except BaseException:  # noqa: BLE001 - see the module text
+        pass
+    sys.exit(0)

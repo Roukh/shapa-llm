@@ -41,6 +41,13 @@ HOOK_PREFIX = "shapa hook pretool"
 #: guard in the same event, and it is installed whenever the policy installs hooks at all.
 CONTEXT_HOOKS = (("PreToolUse", scope.HOOK_TOOLS, scope.HOOK_COMMAND), ("UserPromptSubmit", "", scope.HOOK_COMMAND))
 HOOK_TIMEOUT = 30
+#: The session gates a Claude compile owns (``shapa/gates``): (event, command, the ``[gates]`` keys that want it). One is
+#: installed while any of its keys is on and removed when none is; none of them is the guard (they fail soft).
+GATE_HOOKS = (
+    ("SubagentStart", "shapa hook subagent-start --harness claude", ("gates.skills",)),
+    ("SubagentStop", "shapa hook subagent-stop --harness claude", ("gates.skills",)),
+    ("Stop", "shapa hook stop --harness claude", ("gates.learn", "gates.reply")),
+)
 
 
 class CompileError(ValueError):
@@ -346,6 +353,11 @@ def claude(policy: policymod.Policy, base=None, device: str = "claude",
         entry = {"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]}
         if policy.get("hooks.pretool"):
             _hooks(settings, [entry], event, command)
+        elif "hooks" in settings:
+            _hooks(settings, [], event, command)
+    for event, command, keys in GATE_HOOKS:
+        if any(policy.values.get(key) == "on" for key in keys):
+            _hooks(settings, [{"hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]}], event, command)
         elif "hooks" in settings:
             _hooks(settings, [], event, command)
 

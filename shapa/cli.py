@@ -235,6 +235,11 @@ commands:
                  the guard: reads one pre-tool payload on stdin and answers
                  allow, deny or ask in that harness's format; fails closed;
                  posttool keeps the tab state and redacts an MCP result
+  hook subagent-start|subagent-stop|stop --harness claude
+                 the session gates (policy [gates]): a subagent that changed
+                 code must meet its job's skills, checked by outcome; the
+                 turn's stop gets the learn directive and the reply-shape
+                 check. Each blocks at most once and fails soft (exit 0)
   lifecycle prune|reap|sweep|worktree-create
                  hook-driven housekeeping (worktree-create is the
                  WorktreeCreate hook: <repo>/.worktrees/<name>): prune moves session scratch and
