@@ -145,7 +145,7 @@ class HostedDouble:
             if refused:
                 return refused
         if path == "/admin/totp" and method == "GET":
-            return 200, {**self.totp, "key_configured": True}
+            return 200, {**self.totp, "key_configured": True, "enroll_open": self.enroll_open}
         if path == "/admin/totp/enroll" and method == "POST":
             if self.totp["enrolled"]:
                 refused = self.step_up(headers)

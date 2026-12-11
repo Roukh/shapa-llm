@@ -83,6 +83,10 @@ WRANGLER_ENV = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API
 MIN_SECRET = 32
 CONFIG_TIMEOUT = 900
 CLOSE_ATTEMPTS = 3
+#: A deploy returns before the Durable Object serves the new version, so the enrolment waits for the Worker to say
+#: its window is open: this long in all, asking this often.
+WINDOW_WAIT_S = 90
+WINDOW_POLL_S = 2
 #: Hosts the hooks of these harnesses are wired for by ``install.sh`` (the others only need their prompt).
 HOOK_HARNESSES = (("claude", "claude-code"), ("codex", "codex"), ("opencode", "opencode"))
 _SECRET_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -175,6 +179,8 @@ class Ctx:
     confirm: Callable[[str], bool] = lambda question: _ask(question)
     exec_fn: Callable[[str, list[str], dict], None] = lambda exe, argv, env: os.execve(exe, argv, env)
     cache: dict = field(default_factory=dict)
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
 
     def clean(self, text, limit: int = 300) -> str:
         return self.redactor.clean(text, limit)
@@ -757,21 +763,62 @@ def _enrolment_window(ctx: Ctx, hosted: Path, cfg: Path, url: str, owner: str, d
             problems.append(f"deploying with the window open exited {opened.rc}: {ctx.tail(opened)}")
         else:
             details.append("enrolment window opened")
-            env = ctx.child_env()
-            env[OWNER_KEY] = owner  # the child's environment, the one secret it needs: never argv
-            enrol = ctx.runner.run(shapa_argv("remote", "totp", "enroll", "--url", url), env=env, capture=False)
-            if enrol.rc != 0:
-                problems.append(f"`shapa remote totp enroll` exited {enrol.rc}")
+            unready = _wait_for_window(ctx, url, owner)
+            if unready:
+                problems.append(unready)
             else:
-                details.append("second factor enrolled")
+                details.append("enrolment window reported open by the Worker")
+                env = ctx.child_env()
+                env[OWNER_KEY] = owner  # the child's environment, the one secret it needs: never argv
+                enrol = ctx.runner.run(shapa_argv("remote", "totp", "enroll", "--url", url), env=env, capture=False)
+                if enrol.rc != 0:
+                    problems.append(f"`shapa remote totp enroll` exited {enrol.rc}")
+                else:
+                    details.append("second factor enrolled")
     finally:
         closed = _close_window(ctx, hosted, cfg)
         if closed.rc == 0:
             details.append("enrolment window closed")
+            if _window_reported_open(ctx, url, owner):
+                details.append("the window may take a minute to close: the Worker still reports it open "
+                               "(`GET /admin/totp` shows `enroll_open`)")
         else:
             problems.append(f"{WINDOW_OPEN}: the closing deploy failed {CLOSE_ATTEMPTS} times "
                             f"({ctx.tail(closed)}); run `{_close_command(hosted, cfg)}` now")
     return StepResult("worker", "failed" if problems else "done", "; ".join(problems), details)
+
+
+def _read_window(ctx: Ctx, url: str, owner: str, timeout: float = 15) -> bool | str:
+    """Whether the Worker reports its enrolment window open, or the cleaned reason it could not say."""
+    try:
+        st = Client(check_url(url), owner, transport=remote.TRANSPORT).request("GET", "/admin/totp", timeout=timeout)
+    except RemoteError as exc:
+        return ctx.clean(exc) or "no answer"
+    return st.get("enroll_open") is True
+
+
+def _wait_for_window(ctx: Ctx, url: str, owner: str) -> str:
+    """"" once the Worker reports the window open; else why it did not. A deploy returns before the Durable Object
+    serves the new version (the enrolment reads the variable there), so enrolling at once can meet the old,
+    closed one. Bounded by the clock, every read has a timeout, and no read is allowed to end the wait early."""
+    deadline = ctx.clock() + WINDOW_WAIT_S
+    seen: bool | str = False
+    while True:
+        seen = _read_window(ctx, url, owner, timeout=max(1.0, min(15.0, deadline - ctx.clock())))
+        if seen is True:
+            return ""
+        if ctx.clock() >= deadline:
+            break
+        ctx.sleep(WINDOW_POLL_S)
+    why = f" (last answer: {seen})" if isinstance(seen, str) else ""
+    return f"the Worker did not report the enrolment window open within {WINDOW_WAIT_S} s{why}; nothing was enrolled"
+
+
+def _window_reported_open(ctx: Ctx, url: str, owner: str) -> bool:
+    try:
+        return _read_window(ctx, url, owner, timeout=10) is True
+    except Exception:  # noqa: BLE001 - an advisory read after the close, which already happened, never fails the run
+        return False
 
 
 WINDOW_OPEN = "THE ENROLMENT WINDOW MAY STILL BE OPEN"

@@ -111,7 +111,7 @@ describe("TOTP (RFC 6238): the code", () => {
 describe("TOTP: enrolment (the seed is shown once and kept only sealed)", () => {
   it("enrols with the owner key, confirms with the first code, and replaces a seed only with a current code", async () => {
     await sql((s) => s.exec(`DELETE FROM totp`));
-    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: false, pending: false, key_configured: true });
+    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: false, pending: false, key_configured: true, enroll_open: false });
     expect((await send("POST", "/admin/totp/enroll", {})).status).toBe(401);
     expect((await send("POST", "/admin/totp/enroll", { token: "wrong-key" })).status).toBe(401);
 
@@ -124,7 +124,7 @@ describe("TOTP: enrolment (the seed is shown once and kept only sealed)", () => 
     expect(r.body.uri).toBe(otpauthUri(r.body.secret, "shapa.test"));
     const seed = b32decode(r.body.secret);
     expect(seed.length).toBe(20);
-    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: false, pending: true, key_configured: true });
+    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: false, pending: true, key_configured: true, enroll_open: true });
 
     // nothing asks for a code before one is enrolled
     expect((await send("POST", "/admin/devices", { token: OWNER, noTotp: true, headers: { "x-shapa-totp": "123456" }, body: { name: "x", scopes: ["read"] } })).status).toBe(503);
@@ -132,7 +132,7 @@ describe("TOTP: enrolment (the seed is shown once and kept only sealed)", () => 
     expect((await send("POST", "/admin/totp/confirm", { token: OWNER, body: { code: "000000" } })).status).toBe(401);
     const first = await totpCode(seed, stepOf(Date.now()));
     expect((await send("POST", "/admin/totp/confirm", { token: OWNER, body: { code: first } })).status).toBe(200);
-    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: true, pending: false, key_configured: true });
+    expect((await send("GET", "/admin/totp", { token: OWNER })).body).toEqual({ enrolled: true, pending: false, key_configured: true, enroll_open: true });
 
     // the stored row holds the seal, never the seed in any form
     const row1 = (await sql((s) => s.exec(`SELECT * FROM totp`).toArray()))[0]!;

@@ -304,10 +304,10 @@ export class ShapaStore extends DurableObject<Env> {
 
   // --- the second factor --------------------------------------------------------------------
 
-  totpStatus(): Out<{ enrolled: boolean; pending: boolean; key_configured: boolean }> {
+  totpStatus(): Out<{ enrolled: boolean; pending: boolean; key_configured: boolean; enroll_open: boolean }> {
     return this.tx(() => {
       const r = this.ctx.storage.sql.exec(`SELECT seed, pending FROM totp WHERE id = 1`).toArray()[0];
-      return { enrolled: Boolean(r?.["seed"]), pending: Boolean(r?.["pending"]), key_configured: totpKeyConfigured(this.env as { SHAPA_TOTP_KEY?: string }) };
+      return { enrolled: Boolean(r?.["seed"]), pending: Boolean(r?.["pending"]), key_configured: totpKeyConfigured(this.env as { SHAPA_TOTP_KEY?: string }), enroll_open: (this.env as { SHAPA_TOTP_ENROLL?: string }).SHAPA_TOTP_ENROLL === "open" };
     });
   }
 
