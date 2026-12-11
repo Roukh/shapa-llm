@@ -12,9 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from shapa.guard import engine, event as ev, packs
+from shapa import policypacks as packs
+from shapa.guard import engine, event as ev
+from tests.guard.packset import name_private_pack
 
-EXAMPLE = packs.default_dir() / "private-example" / "cli_example.toml"
+EXAMPLE = packs.PUBLIC_DIR / "private-example" / "cli_example.toml"
 
 
 def run(cwd, *args):
@@ -35,9 +37,10 @@ def world(tmp_path, guard_world):
 def private(world, monkeypatch, tmp_path):
     directory = tmp_path / "private-packs"
     directory.mkdir()
-    shutil.copy(EXAMPLE, directory / "cli_example.toml")
-    os.chmod(directory / "cli_example.toml", 0o600)
+    shutil.copy(EXAMPLE, directory / "example.toml")
+    os.chmod(directory / "example.toml", 0o600)
     monkeypatch.setenv("SHAPA_GUARD_PACKS", str(directory))
+    name_private_pack(world, "example")
     return directory
 
 
@@ -259,7 +262,7 @@ def test_a_script_that_routes_to_an_operator_only_task_is_refused_however_it_is_
 
 
 def test_a_pack_that_others_can_write_a_broken_table_or_a_bad_regex_refuses_every_call(private, world):
-    path = private / "cli_example.toml"
+    path = private / "example.toml"
     os.chmod(path, 0o666)
     decision = decide(world, "echo hello")
     assert decision.verdict == ev.DENY and decision.rule == "engine.pack" and "writable by others" in decision.reason
@@ -279,6 +282,7 @@ def test_a_pack_that_others_can_write_a_broken_table_or_a_bad_regex_refuses_ever
 def test_a_private_pack_cannot_redefine_a_shipped_table_or_rule(private, world):
     (private / "extra.toml").write_text('[pack]\nname = "extra"\nversion = 1\n[tables.secret_names]\nexact = []\n')
     os.chmod(private / "extra.toml", 0o600)
+    name_private_pack(world, "example", "extra")
     assert decide(world, "cat .env").verdict == ev.DENY and decide(world, "cat .env").rule == "engine.pack"
     (private / "extra.toml").write_text('[pack]\nname = "cli"\nversion = 1\n[[rule]]\nid = "cli.refused"\ndecision = "deny"\nreason = "x"\n')
     assert decide(world, "echo hi").rule == "engine.pack"
@@ -306,7 +310,7 @@ def test_the_shipped_packs_and_the_example_name_no_operator_service(world):
     private = os.environ.get("SHAPA_PRIVATE_TERMS_FILE")
     forbidden = ["rail" + "way", "agent" + "-browser"] + (
         [w.strip().lower() for w in Path(private).read_text().splitlines() if w.strip()] if private and Path(private).is_file() else [])
-    for path in sorted(packs.default_dir().rglob("*.toml")):
+    for path in sorted(packs.PUBLIC_DIR.rglob("*.toml")):
         text = path.read_text().lower()
         for word in forbidden:
             assert word not in text, f"{path.name} names {word}"

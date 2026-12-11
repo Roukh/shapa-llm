@@ -31,7 +31,7 @@ from pathlib import Path
 from shapa.guard import files, shell, web
 from shapa.guard.event import Event
 from shapa.guard.facts import Budget, Fact
-from shapa.guard.packs import PackError
+from shapa.policypacks import PackError
 
 KEYS = {"max_delete_files", "exempt_dirs", "walk_limit", "hook_config_files", "hook_guard_dirs", "classes"}
 MAX_CONFIG = 1024 * 1024

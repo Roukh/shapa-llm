@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import signal
 import sys
 from dataclasses import dataclass
 
-from shapa.guard import engine, event as ev, packs as packmod, web
+from shapa import policypacks as packmod
+from shapa.guard import engine, event as ev, web
 from shapa.guard.facts import DeadlineExceeded
 
 #: Bytes of stdin read. A payload over this is refused unparsed.
@@ -61,7 +63,8 @@ def deny(harness: str, reason: str) -> Outcome:
 
 def render(harness: str, decision: ev.Decision) -> Outcome:
     if decision.verdict == ev.ALLOW:
-        return Outcome(0)
+        # guard.mode = warn (or hooks.fail = open) lets the call run and still says what would have been refused.
+        return Outcome(0, "", _clean(f"shapa guard: {decision.reason}")) if decision.reason else Outcome(0)
     if decision.verdict == ev.ASK and harness == "claude":
         body = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
                                        "permissionDecisionReason": _clean(f"shapa guard: {decision.reason}")}}
@@ -125,7 +128,7 @@ def run_post(harness: str, raw, *, packs: packmod.PackSet | None = None, deadlin
             payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
             if not isinstance(payload, dict):
                 raise ValueError("payload is not an object")
-            loaded = packs if packs is not None else packmod.load_default()
+            loaded = packs if packs is not None else packmod.load_default(os.getcwd())
             body = web.post(harness, payload, loaded.tables)
     except BaseException:
         body = web.withheld() if harness == "claude" else None

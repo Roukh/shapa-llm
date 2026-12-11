@@ -37,9 +37,10 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from shapa import redact
+from shapa import policy as policymod
 from shapa.guard import files, scope
 from shapa.guard.facts import Budget, Fact, inside
-from shapa.guard.packs import PackError
+from shapa.policypacks import PackError
 
 STATE_ENV = "SHAPA_GUARD_STATE"
 SKIP_DIRS = {"node_modules", ".git", "__pycache__", ".venv", "venv", ".cache", "dist", "build", ".next"}
@@ -626,7 +627,7 @@ def post(harness: str, payload: dict, tables: dict, roots=None):
         response = payload.get("tool_response")
         if response is None or split_mcp(harness, payload.get("tool_name", ""))[0] is None:
             return None
-        roots = roots if roots is not None else scope.write_roots((os.getcwd(),))
+        roots = roots if roots is not None else scope.write_roots((os.getcwd(),), policymod.load(os.getcwd()))
         session = payload.get("session_id", "") if isinstance(payload.get("session_id", ""), str) else ""
         tab = tab_id_of(payload.get("tool_input"))
         tabs = load_tabs()

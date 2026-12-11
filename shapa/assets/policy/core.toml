@@ -38,4 +38,4 @@ kind = ["write", "shell", "mcp", "other"]
 fact = "file.write"
 where = { protected = [true] }
 decision = "deny"
-reason = "{path} holds the operator's guard policy, policy packs or the pointer to the global wiki; only the operator edits it."
+reason = "{path} is the operator's policy (a shapa.toml or .shapa.toml, the private packs), the pointer to the global wiki or a harness's or git's own settings; only the operator edits it."

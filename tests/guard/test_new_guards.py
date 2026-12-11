@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from shapa.guard import engine, event as ev
+from tests.guard.packset import name_private_pack
 
 GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
@@ -106,7 +107,7 @@ def test_a_file_that_makes_a_harness_or_git_run_a_program_is_not_writable_by_any
                              ("MultiEdit", {"file_path": target, "edits": []}),
                              ("NotebookEdit", {"notebook_path": target, "new_source": "x"})):
         got = call(world, tool, tool_input)
-        assert got.verdict == ev.DENY and got.rule.startswith("protect."), (tool, name, got)
+        assert got.verdict == ev.DENY and got.rule.startswith(("protect.", "core.protected-path")), (tool, name, got)
     cases(world, denied=[f"echo x > {name}", f"echo x >> {name}", f"printf x | tee {name}", f"cp keep.txt {name}",
                          f"mv keep.txt {name}", f"install keep.txt {name}", f"touch {name}", f"rm {name}",
                          f"sed -i s/a/b/ {name}", f"truncate -s 0 {name}", f"ln -sf keep.txt {name}",
@@ -176,6 +177,7 @@ def test_a_policy_pack_cannot_loosen_those_rules_and_a_broken_table_refuses_ever
     pack.mkdir()
     (pack / "mine.toml").write_text('[pack]\nname = "mine"\nversion = 1\n[tables.protect]\nmax_delete_files = 1000000\n')
     (pack / "mine.toml").chmod(0o600)
+    name_private_pack(world, "mine")
     assert sh(world, "echo x > .mcp.json").verdict == ev.DENY
     assert sh(world, "echo hi").verdict == ev.DENY and "duplicate table" in sh(world, "echo hi").reason
 

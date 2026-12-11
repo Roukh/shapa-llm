@@ -235,7 +235,9 @@ def test_s10_the_hook_starts_without_the_cli_and_denies_when_it_cannot_start(lab
     assert done.returncode == 2 and "shapa guard" in done.stderr
     loaded = {line.rsplit("|", 1)[-1].strip() for line in done.stderr.splitlines() if "|" in line}
     assert "shapa.guard.hook" in loaded
-    assert not {"shapa.cli", "shapa.config", "shapa.registry"} & loaded, "the guard hook loads the modules of the CLI"
+    # The policy (guard.mode, the packs, the write roots) is read through shapa.policy, which needs config and registry
+    # to find the wikis; the CLI itself (argument parsing, every command's imports) must stay out.
+    assert "shapa.cli" not in loaded, "the guard hook loads the CLI"
     broken = tmp_path / "broken"
     (broken / "shapa" / "guard").mkdir(parents=True)
     (broken / "shapa" / "__init__.py").write_text("")

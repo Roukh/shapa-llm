@@ -2,7 +2,7 @@
 
 A policy pack can describe any command line tool in a ``[tables.cli_NAME]`` table, so the rules for a tool are
 data, not code, and the operator's own tools live in a private pack beside the global wiki (see
-:mod:`shapa.guard.packs` and ``shapa/assets/policy/private-example/``). The analyzer here reads every ``cli_*``
+:mod:`shapa.policypacks` and ``shapa/assets/policy/private-example/``). The analyzer here reads every ``cli_*``
 table, matches the command (by name, by a name pattern, through a symlink, or as a script an interpreter runs),
 applies the table, and reports ``cli.refused`` facts; the one rule in ``cli.toml`` denies them.
 
@@ -48,7 +48,7 @@ from pathlib import Path
 from shapa.guard import gitstate, ignore
 from shapa.guard.args import has_long, is_short
 from shapa.guard.facts import Fact, inside
-from shapa.guard.packs import PackError
+from shapa.policypacks import PackError
 
 KEYS = {"names", "names_regex", "resolve", "real_path_contains", "strict", "exact_command", "lock_command",
         "value_options", "bool_values", "env_allow", "deny_args", "deny_options", "path_only_options", "operator_verbs",

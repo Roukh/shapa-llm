@@ -4,7 +4,7 @@
 
     shapa remote login URL [--device NAME] [--scopes read,write,delete] [--token-stdin]
     shapa remote sync [--cwd DIR] [--all] [--key KEY] [--hook] [--if-changed] [--dry-run] [--json]
-    shapa remote status [--check] [--json]
+    shapa remote status [--check] [--json]   (--check exits 0 logged in, 1 logged out or unreachable, 2 token not readable here)
     shapa remote devices [--revoke ID | --revoke-all | --reverify ID | --delete-client ID]
     shapa remote devices --mint NAME --env-file PATH --env-var VAR [--reach baseline|full]
                          [--wikis KEYS] [--scopes read,write]
@@ -225,16 +225,22 @@ def cmd_mcp(args) -> int:
 
 
 def cmd_status(args) -> int:
-    creds = syncstate.load_credentials()
-    out: dict = {"logged_in": creds is not None, "wikis": [], "global_store": _global_store()}
+    """Exit codes with ``--check``: 0 logged in (the server answered), 1 logged out or the server did not answer,
+    2 a login is stored and its token is present but not readable here (an agent sandbox hides it)."""
+    login = syncstate.login_state()
+    creds = login.creds
+    out: dict = {"logged_in": login.state != "out", "login": {"ok": "ok", "unreadable": "token-unreadable",
+                                                              "out": "out"}[login.state],
+                 "wikis": [], "global_store": _global_store()}
     last = syncstate.read_hook_record()
     if last is not None:
         out["last_hook"] = {"line": last[0] or "moved nothing, failed at nothing", "age_s": last[1]}
     code = 0
-    if creds is None:
+    if login.state == "out":
         code = 1 if args.check else 0
     else:
-        out.update(url=creds.url, device=creds.device, device_id=creds.device_id)
+        out.update(url=login.url, device=login.device, device_id=login.device_id,
+                   token="readable" if creds else "present, not readable here")
         rdir = syncstate.remote_dir()
         for root in remotesync.wikis_in_scope(args.cwd, args.all):
             key = remotesync.wiki_key(root, rdir=rdir)
@@ -243,11 +249,13 @@ def cmd_status(args) -> int:
                                      "path": str(root), "pending": None, "last_sync": None,
                                      "needs_key": True})
                 continue
-            pending = sync.pending_changes(root, key=key, url=creds.url, rdir=rdir)
-            state = syncstate.load_state(syncstate.state_path(rdir, db.db_path(root)), key, creds.url)
+            pending = sync.pending_changes(root, key=key, url=login.url, rdir=rdir)
+            state = syncstate.load_state(syncstate.state_path(rdir, db.db_path(root)), key, login.url)
             out["wikis"].append({"key": key, "path": str(root), "pending": pending,
                                  "last_sync": state.get("last_sync") or None})
-        if args.check:
+        if args.check and creds is None:
+            out["server"], code = "not checked", 2  # the token is what the check needs, and it is hidden here
+        elif args.check:
             try:
                 _client(creds).request("GET", "/v1/whoami", timeout=5)
                 out["server"] = "ok"
@@ -256,11 +264,12 @@ def cmd_status(args) -> int:
     if args.json:
         print(json.dumps(out, indent=2))
         return code
-    if creds is None:
+    if login.state == "out":
         print("not logged in" + (" (a login is stored but its token cannot be read here)"
                                  if (syncstate.remote_dir() / syncstate.CONFIG_NAME).exists() else ""))
         return code
-    print(f"logged in as {creds.device} ({creds.device_id}) at {creds.url}")
+    note = "" if creds else " (token present, not readable here)"
+    print(f"logged in as {login.device} ({login.device_id}) at {login.url}{note}")
     if out["global_store"] == "hosted":
         print("global wiki: a cache of the hosted store (global_store = hosted)")
     for w in out["wikis"]:
@@ -572,7 +581,8 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("status", help="login and pending changes")
     st.add_argument("--cwd", default=None)
     st.add_argument("--all", action="store_true")
-    st.add_argument("--check", action="store_true", help="exit 1 if not logged in or unreachable")
+    st.add_argument("--check", action="store_true", help="check the login against the server: exit 1 if logged out or unreachable, "
+                    "2 if the token is present but not readable here (a sandbox)")
     st.add_argument("--json", action="store_true")
     dv = sub.add_parser("devices", help="list, revoke or mint devices (needs the owner key)")
     dv.add_argument("--revoke", default=None, metavar="ID")

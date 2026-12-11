@@ -17,10 +17,11 @@ import dataclasses
 import os
 import shlex
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from shapa import policy as policymod
 from shapa.guard import scope
 
 ALLOW, DENY, ASK = "allow", "deny", "ask"
@@ -54,6 +55,7 @@ class Event:
     search: tuple | None = None  # search kind: (the directory it walks, the name patterns that narrow it)
     web: dict | None = None      # web and mcp kinds: the tool's input, as sent
     texts: tuple[str, ...] = ()  # write kind: the text it writes (a file's content, a replacement, an edit's parts)
+    policy: object = field(default=None, compare=False, repr=False)  # the effective policy of the session
 
 
 # Tool name (lower case) -> kind, per harness. Lower case because OpenCode names tools in lower case and the
@@ -241,10 +243,9 @@ def _written_texts(data: dict) -> tuple[str, ...]:
 def normalize(harness: str, payload) -> Event:
     """The event a payload describes, with the roots a write may land in and the files no write may touch."""
     event = _normalize(harness, payload)
-    try:
-        return dataclasses.replace(event, roots=scope.write_roots(event.roots), protected=scope.protected_paths())
-    except scope.PolicyError as error:
-        raise Malformed(str(error)) from None
+    effective = policymod.load(event.roots[0])
+    return dataclasses.replace(event, roots=scope.write_roots(event.roots, effective),
+                               protected=scope.protected_paths(), policy=effective)
 
 
 def _normalize(harness: str, payload) -> Event:

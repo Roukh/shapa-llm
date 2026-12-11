@@ -35,6 +35,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -139,8 +140,16 @@ def repo_wiki_missing_here(start=None) -> bool:
 # --- agent harnesses: is anything actually wired to shapa? ------------------
 
 def _load_json(path: Path) -> dict:
+    """A JSON object from *path*; ``{}`` when it is absent, unreadable, not an object, over 16 MB or not a regular
+    file (a FIFO left in a repo's ``.claude`` must not hang the doctor)."""
+    limit = 16 * 1024 * 1024
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return {}
+            raw = fh.read(limit + 1)
+        data = json.loads(raw.decode("utf-8")) if len(raw) <= limit else {}
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -303,7 +312,15 @@ def gather(start=None, *, load_model: bool = True) -> dict:
             "repo_wiki_missing_here": repo_wiki_missing_here(start),
             "git_hooks": git_hooks_report(start),
             "harness": harness_report(start),
+            "policy": policy_report(start),
             "prompts": prompts_report(start)}
+
+
+def policy_report(start=None) -> dict:
+    """What the harness settings on this machine get wrong against the policy (``shapa/policydoctor.py``)."""
+    from shapa import policydoctor
+
+    return policydoctor.report(start)
 
 
 def prompts_report(start=None) -> dict:
@@ -354,6 +371,7 @@ def problems(report: dict) -> list[str]:
                    "re-run install.sh, which removes it")
     for kind, cmd in harness.get("broken", []):
         out.append(f"{kind} command does not resolve ({cmd!r}) - re-run the installer")
+    out.extend(f"policy: {f}" for f in (report.get("policy") or {}).get("findings", []))
     for p in (report.get("prompts") or {}).get("harnesses", []):
         for problem in p["problems"]:
             out.append(f"system prompt for {p['harness']}: {problem}")

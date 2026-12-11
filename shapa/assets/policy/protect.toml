@@ -77,3 +77,49 @@ kind = ["shell"]
 fact = "delete.mass"
 decision = "deny"
 reason = "This removes more than {limit} files in one command (starting at {path}, via {via}). Delete in smaller named steps that can be reviewed, or ask the operator to run a bulk removal."
+
+# Data the policy compilers read (shapa/policycompile.py): which files hold secrets, which home folders hold
+# credentials, where the shapa device token is, and which files are the harnesses' and the policy's own
+# settings. One pack, one loader: the guard engine and the compilers read this file through shapa/policypacks.py.
+
+# Files that hold secrets, as globs relative to a workspace.
+[tables.secret_files]
+globs = [".env", ".env.*", "**/.env", "**/.env.*", ".dev.vars", "**/.dev.vars", ".envrc", "**/*.pem", "**/*.key",
+         "**/id_rsa", "**/id_ed25519"]
+
+# Folders and files of the home directory that hold credentials.
+[tables.credential_dirs]
+home = ["~/.ssh", "~/.aws", "~/.kube", "~/.gnupg", "~/.netrc", "~/.npmrc", "~/.config/gh"]
+
+# shapa's own login: read-denied in a sandbox, never named in a write allow. The sync client reads it outside
+# the sandbox; a sandboxed agent session asks `shapa remote status` instead.
+[tables.device_token]
+home = ["~/.shapa/remote.token*"]
+
+# The policy's and the harnesses' own settings, relative to a workspace or the home directory: an agent never
+# writes them (the operator changes policy with `shapa policy set`). The plugin files are the OpenCode guard
+# itself (`shapa policy compile opencode --out shapa-guard.js`): an agent that can rewrite it has no guard.
+[tables.harness_settings]
+files = ["shapa.toml", ".shapa.toml", ".shapa/shapa.toml", "shapa/shapa.toml", ".shapa/AGENTS.md", "shapa/AGENTS.md",
+         ".claude/settings.json", ".claude/settings.local.json", ".codex/config.toml", ".codex/hooks.json",
+         "opencode.json", ".gemini/settings.json",
+         ".opencode/plugin/shapa-guard.js", ".opencode/plugin/shapa-guard.mjs",
+         ".opencode/plugins/shapa-guard.js", ".opencode/plugins/shapa-guard.mjs"]
+
+# shapa's own files an agent never writes: the pointer to the global wiki (moving it moves the global policy) and the
+# registry of repo wikis (the policy finds a repo's root there).
+[tables.shapa_home]
+files = ["~/.shapa/config.json", "~/.shapa/wikis.json"]
+
+# The harnesses' per-user settings and the OpenCode plugin in the home folder.
+[tables.home_settings]
+files = ["~/.claude/settings.json", "~/.claude/settings.local.json", "~/.codex/config.toml", "~/.codex/hooks.json",
+         "~/.gemini/settings.json", "~/.config/opencode/opencode.json",
+         "~/.config/opencode/plugin/shapa-guard.js", "~/.config/opencode/plugin/shapa-guard.mjs",
+         "~/.config/opencode/plugins/shapa-guard.js", "~/.config/opencode/plugins/shapa-guard.mjs"]
+
+# What a checkout runs on its own: a git hook runs with the operator's rights at the next commit, and the config
+# can name a program (core.hooksPath, core.fsmonitor). Not all of .git: a commit still has to write the index.
+[tables.git_files]
+files = [".git/config"]
+dirs = [".git/hooks"]

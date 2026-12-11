@@ -1,82 +1,24 @@
-"""Where a call may write: the launch directory, the global wiki, and the roots the operator's policy file adds.
+"""Where a call may write, and which files no write may touch.
 
-The policy file is ``~/.shapa/policy.toml`` (``$SHAPA_GUARD_POLICY`` overrides the path). It is outside every
-root the guard grants by default, and the guard refuses any write to it (see :func:`protected_paths`), so an
-agent cannot widen its own scope; only the operator edits it::
-
-    [write]
-    extra_roots = ["/srv/shared-scratch"]     # absolute, at most 20, never "/" or a directory holding the home
-
-A policy file that cannot be trusted (bad TOML, an unknown key, a relative or too wide root, a symlink, a file
-others can write) is not skipped: it raises, and the hook denies every call until it is fixed. Silently running
-without the operator's roots would be safe; silently running with half-read ones would not be.
+There is one policy (``shapa/policy.py``: ``shapa.toml`` of the global wiki, the repo wiki and a service folder, merged
+tighten-only) and no second file for the guard. The write roots are its ``sandbox.allow_write`` entries, resolved against
+the repo root and never wider than the directory the session was launched in, plus the global wiki. The files no write
+may touch are the global policy file, shapa's per-user files and the tables of the ``protect`` pack
+(``harness_settings``, ``home_settings``, ``shapa_home``, ``git_files``), the same list the policy compilers turn into
+the sandbox's deny rules, so the sandbox and the pre-tool hook share one list.
 """
 
 from __future__ import annotations
 
 import os
-import stat
-import tomllib
 from pathlib import Path
 
-POLICY_ENV = "SHAPA_GUARD_POLICY"
-MAX_EXTRA_ROOTS = 20
-MAX_POLICY_BYTES = 64 * 1024
-
-
-class PolicyError(ValueError):
-    pass
+#: Marks a protected entry that holds in any folder: ``**/shapa.toml``, ``**/.git/hooks/`` (a trailing separator is a directory).
+ANYWHERE = "**/"
 
 
 def home() -> Path:
     return Path(os.path.expanduser("~")).resolve()
-
-
-def policy_path() -> Path:
-    configured = os.environ.get(POLICY_ENV)
-    return Path(configured).expanduser() if configured else home() / ".shapa" / "policy.toml"
-
-
-def extra_roots() -> tuple[str, ...]:
-    path = policy_path()
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return ()
-    except OSError as error:
-        raise PolicyError(f"policy file {path} cannot be read ({type(error).__name__})")
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise PolicyError(f"policy file {path} must be a regular file, not a link")
-    if info.st_mode & 0o022:
-        raise PolicyError(f"policy file {path} is writable by others; fix its mode (0600)")
-    if info.st_size > MAX_POLICY_BYTES:
-        raise PolicyError(f"policy file {path} is larger than {MAX_POLICY_BYTES} bytes")
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
-        raise PolicyError(f"policy file {path} cannot be read ({type(error).__name__})")
-    unknown = set(data) - {"write"}
-    if unknown:
-        raise PolicyError(f"policy file {path}: unknown table {sorted(unknown)[0]!r}")
-    table = data.get("write", {})
-    if not isinstance(table, dict) or set(table) - {"extra_roots"}:
-        raise PolicyError(f"policy file {path}: [write] holds only extra_roots")
-    values = table.get("extra_roots", [])
-    if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
-        raise PolicyError(f"policy file {path}: extra_roots must be a list of paths")
-    if len(values) > MAX_EXTRA_ROOTS:
-        raise PolicyError(f"policy file {path}: more than {MAX_EXTRA_ROOTS} extra roots")
-    roots = []
-    here = home()
-    for value in values:
-        if not os.path.isabs(value):
-            raise PolicyError(f"policy file {path}: extra root {value!r} is not an absolute path")
-        resolved = Path(value).resolve()
-        if resolved == Path(resolved.anchor) or resolved == here or resolved in here.parents:
-            raise PolicyError(f"policy file {path}: extra root {value!r} is the filesystem root, the home "
-                              "directory or a directory above it")
-        roots.append(str(resolved))
-    return tuple(roots)
 
 
 def global_wiki() -> str | None:
@@ -87,14 +29,34 @@ def global_wiki() -> str | None:
         return None
 
 
-def write_roots(launch_roots: tuple[str, ...]) -> tuple[str, ...]:
+def _too_wide(path: Path) -> bool:
     here = home()
-    roots = [r for r in launch_roots
-             if Path(r).resolve() != Path(Path(r).resolve().anchor) and Path(r).resolve() != here
-             and Path(r).resolve() not in here.parents]
-    for extra in (global_wiki(), *extra_roots()):
-        if extra and extra not in roots:
-            roots.append(extra)
+    return path == Path(path.anchor) or path == here or path in here.parents
+
+
+def write_roots(launch_roots: tuple[str, ...], policy) -> tuple[str, ...]:
+    """The directories a write may land in: each ``sandbox.allow_write`` root of *policy* that meets a launch
+    directory (the launch directory itself when the root holds it, the root when it lies inside it), and the global
+    wiki. The filesystem root, the home directory and the directories above it are never a root."""
+    roots: list[str] = []
+    base = Path(policy.root).resolve() if policy.root else None
+    for launched in launch_roots:
+        launch = Path(launched).resolve()
+        if _too_wide(launch):
+            continue
+        for rel in policy.get("sandbox.allow_write"):
+            allowed = (base / rel).resolve() if base is not None else launch
+            if allowed == launch or allowed in launch.parents:
+                chosen = launch
+            elif launch in allowed.parents:
+                chosen = allowed
+            else:
+                continue
+            if str(chosen) not in roots and not _too_wide(chosen):
+                roots.append(str(chosen))
+    wiki = global_wiki()
+    if wiki and wiki not in roots:
+        roots.append(wiki)
     return tuple(roots)
 
 
@@ -103,13 +65,9 @@ PACKS_ENV = "SHAPA_GUARD_PACKS"
 
 def private_pack_dir() -> Path | None:
     """Where the operator's own policy packs live: ``policy/`` in the global wiki (``$SHAPA_GUARD_PACKS``
-    overrides it). A pack there adds rules (deny or ask only) and tables for the analyzers; its web tables may name the safe
-    tools of the operator's own servers. The directory is protected from every write by the agent."""
-    configured = os.environ.get(PACKS_ENV)
-    if configured:
-        return Path(configured).expanduser()
-    wiki = global_wiki()
-    return Path(wiki) / "policy" if wiki else None
+    overrides it). The directory is protected from every write by the agent."""
+    from shapa import policypacks
+    return policypacks.private_dir()
 
 
 #: What the operator owns inside shapa's per-user directory (and the directory ``$SHAPA_REMOTE_DIR`` moves the login
@@ -126,11 +84,14 @@ def remote_dir() -> Path:
 
 
 def protected_paths() -> tuple[str, ...]:
-    """Files and directories no write may touch even inside a root: the policy file, the pointer to the global
-    wiki, the private pack directory, and what the operator owns in shapa's per-user directory (a trailing separator
-    marks a directory: everything below it)."""
+    """Files and directories no write may touch even inside a root: the global wiki's ``shapa.toml`` (the policy's
+    base layer), the pointer to the global wiki, the private pack directory, and what the operator owns in shapa's
+    per-user directory (a trailing separator marks a directory: everything below it). A repo's or a service
+    folder's policy file is protected by name in any folder (:func:`table_protected`), not listed here: a path
+    listed here also protects every directory above it from a recursive command, and a checkout must stay
+    committable."""
     from shapa import config
-    paths = [policy_path(), Path(config.CONFIG_FILE), home() / ".shapa" / "config.json"]
+    paths = [Path(config.global_root()) / "shapa.toml", Path(config.CONFIG_FILE), home() / ".shapa" / "config.json"]
     bases = tuple(dict.fromkeys((home() / ".shapa", remote_dir())))
     for base in bases:
         paths += [base / name for name in OPERATOR_FILES]
@@ -143,12 +104,39 @@ def protected_paths() -> tuple[str, ...]:
     return tuple(dict.fromkeys(found))
 
 
+def table_protected(tables: dict) -> tuple[str, ...]:
+    """The protected entries the ``protect`` pack's tables name: ``harness_settings`` and ``git_files`` are relative
+    to any workspace (an entry that holds in any folder, ``**/NAME``), ``home_settings`` and ``shapa_home`` are
+    ``~`` paths. A table the pack does not have names nothing."""
+    found: list[str] = []
+    for name in tables.get("harness_settings", {}).get("files", ()):
+        found.append(ANYWHERE + name)
+    for table in ("home_settings", "shapa_home"):
+        for name in tables.get(table, {}).get("files", ()):
+            found.append(str(Path(os.path.expanduser(name)).resolve()))
+    found += [ANYWHERE + name for name in tables.get("git_files", {}).get("files", ())]
+    found += [ANYWHERE + name + os.sep for name in tables.get("git_files", {}).get("dirs", ())]
+    return tuple(dict.fromkeys(found))
+
+
 def is_protected(path: str, protected: tuple[str, ...], *, ancestors: bool = False) -> bool:
     """``path`` is a protected file; with ``ancestors`` also a directory holding one (a recursive delete or a
     move of a directory takes the file with it)."""
     path = path.casefold()
     for target in protected:
         target = target.casefold()
+        if target.startswith(ANYWHERE):
+            suffix = target[len(ANYWHERE):]
+            # A directory entry holds for the folder and everything below it; a file entry for that name alone.
+            # Which folders hold such a file below a directory is not known from the path, so ``ancestors`` does not
+            # widen these (the exact entries above do).
+            if suffix.endswith(os.sep):
+                folder = suffix.rstrip(os.sep)
+                if path.endswith(os.sep + folder) or (os.sep + suffix) in path:
+                    return True
+            elif path == suffix or path.endswith(os.sep + suffix):
+                return True
+            continue
         if target.endswith(os.sep):
             if path.startswith(target) or path == target.rstrip(os.sep):
                 return True

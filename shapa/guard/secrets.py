@@ -24,7 +24,7 @@ import re
 from pathlib import Path
 
 from shapa.guard import globs
-from shapa.guard.packs import PackError
+from shapa.policypacks import PackError
 
 # What another process (or this one) holds that the agent must not read: its environment, its memory, what its open
 # descriptors point at and the root directory it sees, for any pid, `self` and `thread-self`, and for each task.

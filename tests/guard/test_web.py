@@ -5,7 +5,9 @@ import json
 
 import pytest
 
-from shapa.guard import engine, event as ev, hook, packs, web
+from shapa import policypacks as packs
+from shapa.guard import engine, event as ev, hook, web
+from tests.guard.packset import name_private_pack
 
 TABS = "mcp__claude-in-chrome__"
 SECRET_TAB_URL = "https://supabase.com/dashboard/project/abcxyz/settings/api"
@@ -102,6 +104,7 @@ def private_pack(world, monkeypatch, body):
     directory = world["home"] / "private-packs"
     directory.mkdir()
     pack = directory / "web_private.toml"
+    name_private_pack(world, "web_private")
     pack.write_text(body)
     pack.chmod(0o600)
     monkeypatch.setenv("SHAPA_GUARD_PACKS", str(directory))
@@ -109,7 +112,7 @@ def private_pack(world, monkeypatch, body):
 
 PRIVATE = """
 [pack]
-name = "web-private"
+name = "web_private"
 version = 1
 
 [tables.web_private]

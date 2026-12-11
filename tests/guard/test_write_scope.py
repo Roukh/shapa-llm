@@ -1,5 +1,5 @@
-"""J210: where a call may write. The launch directory, the global wiki, roots the operator's policy file adds,
-docker bind mounts and apply_patch envelopes. Synthetic paths only."""
+"""J210: where a call may write. The launch directory (narrowed by the policy's sandbox.allow_write), the global
+wiki, docker bind mounts and apply_patch envelopes. Synthetic paths only."""
 
 import json
 import os
@@ -61,63 +61,72 @@ def test_a_call_made_from_inside_the_wiki_does_not_widen_the_boundary_to_its_par
     assert engine.decide(ev.normalize("claude", payload)).verdict == ev.DENY
 
 
-def test_extra_roots_come_from_the_policy_file(world):
-    write_policy(world, f'[write]\nextra_roots = ["{world["outside"]}"]\n')
-    assert call(world, "Write", {"file_path": str(world["outside"] / "a.txt")}).verdict == ev.ALLOW
-    cases(world, allowed=["echo x > @O@/note.md", "cp in.txt @O@/in.txt"], denied=["echo x > @H@/.bashrc"])
+def test_allow_write_of_the_one_policy_narrows_the_launch_directory(world):
+    write_policy(world, '[sandbox]\nallow_write = ["out"]\n')
+    assert call(world, "Write", {"file_path": str(world["root"] / "out" / "a.txt")}).verdict == ev.ALLOW
+    assert call(world, "Write", {"file_path": str(world["root"] / "in.txt")}).verdict == ev.DENY
+    assert call(world, "Write", {"file_path": str(world["wiki"] / "note.md")}).verdict == ev.ALLOW
+    cases(world, allowed=["echo x > out/note.md", "echo x > @W@/note.md"], denied=["echo x > in.txt", "echo x > @O@/note.md"])
     assert ev.normalize("claude", {"tool_name": "Read", "tool_input": {"file_path": "x"}, "cwd": str(world["root"])}) \
-        .roots[-1] == str(world["outside"])
+        .roots == (str(world["root"] / "out"), str(world["wiki"]))
 
 
-def test_a_policy_file_that_is_wrong_refuses_every_call_instead_of_widening_nothing(world):
+def test_a_root_the_policy_names_cannot_reach_beyond_the_launch_directory(world):
+    # allow_write is written relative to the folder of its file and may not climb out or name an absolute path:
+    # the policy fails closed (strict), whose write root is the launch directory itself and nothing wider.
     home = str(world["home"])
-    bad = {
-        "root": '[write]\nextra_roots = ["/"]\n',
-        "home": f'[write]\nextra_roots = ["{home}"]\n',
-        "above home": f'[write]\nextra_roots = ["{world["home"].parent}"]\n',
-        "relative": '[write]\nextra_roots = ["out"]\n',
-        "tilde": '[write]\nextra_roots = ["~/x"]\n',
-        "not a list": '[write]\nextra_roots = "/x"\n',
-        "an item that is not text": "[write]\nextra_roots = [5]\n",
-        "unknown key": '[write]\nextra_root = ["/x"]\n',
-        "unknown table": '[wirte]\nextra_roots = ["/x"]\n',
+    for name, text in {
+        "absolute": f'[sandbox]\nallow_write = ["{world["outside"]}"]\n',
+        "home": f'[sandbox]\nallow_write = ["{home}"]\n',
+        "climb": '[sandbox]\nallow_write = ["../outside"]\n',
+        "tilde": '[sandbox]\nallow_write = ["~/x"]\n',
         "toml": "this is = not toml [",
-        "too many": "[write]\nextra_roots = [%s]\n" % ", ".join(f'"/opt/r{i}"' for i in range(21)),
-    }
-    for name, text in bad.items():
+    }.items():
         write_policy(world, text)
-        with pytest.raises(ev.Malformed) as err:
-            ev.normalize("claude", {"tool_name": "Read", "tool_input": {"file_path": "x"}, "cwd": str(world["root"])})
-        assert "policy" in str(err.value), name
+        got = ev.normalize("claude", {"tool_name": "Read", "tool_input": {"file_path": "x"}, "cwd": str(world["root"])})
+        assert got.policy.failed_closed, name
+        assert got.roots == (str(world["root"]), str(world["wiki"])), name
+        assert call(world, "Write", {"file_path": str(world["outside"] / "a.txt")}).verdict == ev.DENY, name
 
 
-def test_a_policy_file_others_can_write_or_a_link_is_refused(world):
-    write_policy(world, '[write]\nextra_roots = ["/opt/x"]\n', mode=0o666)
-    with pytest.raises(ev.Malformed):
-        ev.normalize("claude", {"tool_name": "Read", "tool_input": {"file_path": "x"}, "cwd": str(world["root"])})
-    world["policy"].unlink()
+def test_a_policy_file_that_is_a_link_fails_closed_and_the_guard_still_enforces(world):
     real = world["outside"] / "real.toml"
-    real.write_text('[write]\nextra_roots = ["/opt/x"]\n')
-    real.chmod(0o600)
+    real.write_text('[sandbox]\nallow_write = ["out"]\n')
     world["policy"].symlink_to(real)
-    with pytest.raises(ev.Malformed):
-        ev.normalize("claude", {"tool_name": "Read", "tool_input": {"file_path": "x"}, "cwd": str(world["root"])})
+    got = ev.normalize("claude", {"tool_name": "Read", "tool_input": {"file_path": "x"}, "cwd": str(world["root"])})
+    assert got.policy.failed_closed and got.policy.get("guard.mode") == "enforce"
+    assert call(world, "Write", {"file_path": str(world["outside"] / "a.txt")}).verdict == ev.DENY
+    assert call(world, "Write", {"file_path": str(world["root"] / "in.txt")}).verdict == ev.ALLOW
 
 
 def test_no_policy_file_is_the_default_scope(world):
     assert not world["policy"].exists()
     got = ev.normalize("claude", {"tool_name": "Read", "tool_input": {"file_path": "x"}, "cwd": str(world["root"])})
     assert got.roots == (str(world["root"]), str(world["wiki"]))
+    assert got.policy.preset == "standard" and not got.policy.failed_closed
 
 
-def test_the_policy_file_and_the_pointer_cannot_be_written_even_when_a_root_covers_them(world):
-    write_policy(world, f'[write]\nextra_roots = ["{world["home"] / ".shapa"}"]\n')
-    for path in (world["policy"], world["home"] / ".shapa" / "config.json"):
+def test_guard_mode_off_allows_and_warn_allows_with_the_reason(world):
+    outside = {"file_path": str(world["outside"] / "a.txt")}
+    write_policy(world, '[guard]\nmode = "off"\n[hooks]\npretool = false\n')
+    assert call(world, "Write", outside).verdict == ev.ALLOW
+    write_policy(world, '[guard]\nmode = "warn"\n')
+    got = call(world, "Write", outside)
+    assert got.verdict == ev.ALLOW and got.reason.startswith("warn only") and got.rule
+    write_policy(world, '[guard]\nmode = "enforce"\n')
+    assert call(world, "Write", outside).verdict == ev.DENY
+
+
+def test_the_policy_files_and_the_pointer_cannot_be_written_even_when_a_root_covers_them(world):
+    repo_policy = world["root"] / ".shapa" / "shapa.toml"
+    service_policy = world["root"] / "out" / ".shapa.toml"
+    paths = (world["policy"], world["home"] / ".shapa" / "config.json", repo_policy, service_policy)
+    for path in paths:
         assert call(world, "Write", {"file_path": str(path)}).verdict == ev.DENY, path
         assert sh(world, f"echo x > {path}").verdict == ev.DENY, path
         assert sh(world, f"sed -i s/a/b/ {path}").verdict == ev.DENY, path
         assert sh(world, f"cp in.txt {path}").verdict == ev.DENY, path
-    assert call(world, "Write", {"file_path": str(world["home"] / ".shapa" / "other.json")}).verdict == ev.ALLOW
+    assert call(world, "Write", {"file_path": str(world["wiki"] / "other.json")}).verdict == ev.ALLOW
     link = world["root"] / "link"
     link.symlink_to(world["policy"])
     assert call(world, "Write", {"file_path": "link"}).verdict == ev.DENY

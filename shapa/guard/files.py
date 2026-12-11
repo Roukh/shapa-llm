@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from types import SimpleNamespace
 
-from shapa.guard.packs import PackError
+from shapa.policypacks import PackError
 
 from shapa.guard.event import Event
 from shapa.guard.facts import Budget, Fact, resolve

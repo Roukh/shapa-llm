@@ -32,7 +32,7 @@ from shapa.guard import globs
 from shapa.guard.facts import Budget, Fact, inside
 from shapa.guard.git import GITHUB_HTTP_TOOLS, Git, check_gh, check_github_http
 from shapa.guard.files import analyze as _analyze_files, archive_names, diff_paths
-from shapa.guard.packs import PackError
+from shapa.policypacks import PackError
 from shapa.guard.scope import is_protected
 from shapa.guard.secrets import ARG_PIECE_RE, EXTGLOB_RE, GLOB_OPTION_RE, Secrets, expand_braces as expand_secret_braces, target_fact
 from shapa.guard.walkers import Walkers

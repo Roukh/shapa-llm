@@ -20,7 +20,7 @@ from pathlib import Path
 from shapa.guard import gitstate
 from shapa.guard.args import has_long, has_short, is_short, operands_of, option_values
 from shapa.guard.facts import Fact
-from shapa.guard.packs import PackError
+from shapa.policypacks import PackError
 from shapa.guard.secrets import expand_braces
 
 RUNNING_ENV = {"GIT_EXEC_PATH", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_EDITOR",

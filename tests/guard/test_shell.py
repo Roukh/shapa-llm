@@ -336,6 +336,6 @@ def test_a_hostile_command_stays_inside_the_deadline(world):
 
 
 def test_the_wrapper_tables_come_from_the_pack_not_the_code(world):
-    from shapa.guard import packs
+    from shapa import policypacks as packs
     loaded = packs.load_default()
     assert "timeout" in loaded.tables["process_wrappers"] and "python3" in loaded.tables["inline_flags"]

@@ -5,7 +5,8 @@ Ported from the old guard's secret-file cases; every file and directory is synth
 
 import pytest
 
-from shapa.guard import engine, event as ev, packs, secrets
+from shapa import policypacks as packs
+from shapa.guard import engine, event as ev, secrets
 
 
 @pytest.fixture

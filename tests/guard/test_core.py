@@ -11,7 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from shapa.guard import engine, event as ev, hook, packs
+from shapa import policypacks as packs
+from shapa.guard import engine, event as ev, hook
+from tests.guard.packset import load_with
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -170,7 +172,7 @@ def test_budget_exhaustion_denies_with_a_reason(tmp_path, monkeypatch):
 
 # --- the pack format -------------------------------------------------------------------------
 
-def write_pack(dirpath, text, name="p.toml"):
+def write_pack(dirpath, text, name="t.toml"):
     dirpath.mkdir(exist_ok=True)
     (dirpath / name).write_text(text, encoding="utf-8")
     return dirpath
@@ -191,9 +193,9 @@ reason = "web needs a look"
 
 def test_a_pack_rule_without_a_fact_matches_the_event_alone(tmp_path):
     d = write_pack(tmp_path / "packs", GOOD)
-    got = decide("WebFetch", {"url": "https://example.com"}, tmp_path, packs=packs.load([d, packs.default_dir()]))
+    got = decide("WebFetch", {"url": "https://example.com"}, tmp_path, packs=load_with(d))
     assert (got.verdict, got.rule) == (ev.ASK, "t.web")
-    assert decide("Read", {"file_path": "x"}, tmp_path, packs=packs.load([d, packs.default_dir()])).verdict == ev.ALLOW
+    assert decide("Read", {"file_path": "x"}, tmp_path, packs=load_with(d)).verdict == ev.ALLOW
 
 
 def test_deny_beats_ask(tmp_path):
@@ -205,7 +207,7 @@ decision = "deny"
 reason = "no web"
 '''
     d = write_pack(tmp_path / "packs", text)
-    got = decide("WebFetch", {"url": "https://example.com"}, tmp_path, packs=packs.load([d, packs.default_dir()]))
+    got = decide("WebFetch", {"url": "https://example.com"}, tmp_path, packs=load_with(d))
     assert (got.verdict, got.rule) == (ev.DENY, "t.deny")
 
 
@@ -224,12 +226,12 @@ reason = "no web"
 def test_invalid_packs_are_refused(tmp_path, bad, why):
     d = write_pack(tmp_path / "packs", bad)
     with pytest.raises(packs.PackError) as err:
-        packs.load([d, packs.default_dir()])
+        load_with(d)
     assert why in str(err.value).lower()
 
 
 def test_a_broken_default_pack_makes_decide_deny(tmp_path, monkeypatch):
-    def broken():
+    def broken(*_a, **_k):
         raise packs.PackError("p.toml: invalid")
     monkeypatch.setattr(packs, "load_default", broken)
     got = engine.decide(ev.normalize("claude", claude("Read", {"file_path": "x"}, tmp_path)))
@@ -282,7 +284,7 @@ def test_deny_formats_per_harness(tmp_path):
 
 
 def ask_pack(tmp_path):
-    return packs.load([write_pack(tmp_path / "packs", GOOD), packs.default_dir()])
+    return load_with(write_pack(tmp_path / "packs", GOOD))
 
 
 def test_ask_is_json_for_claude_and_a_deny_where_the_harness_cannot_ask(tmp_path):

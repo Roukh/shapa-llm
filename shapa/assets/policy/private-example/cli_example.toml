@@ -1,7 +1,8 @@
 # A SYNTHETIC example of a private policy pack. Nothing here is loaded from the install: the shipped packs are the
 # `*.toml` files one directory up. The operator's own packs go in `policy/` inside the global wiki (or the directory
-# $SHAPA_GUARD_PACKS names), one file per concern, mode 0600. They are read with the shipped ones; a private pack
-# can only add rules and tables, never allow what a shipped rule denies, and the guard refuses any agent write to it.
+# $SHAPA_GUARD_PACKS names), one file per concern, mode 0600, and the file name is the pack name (example.toml).
+# A private pack runs only when `guard.packs` in the operator's shapa.toml names it. It can only add rules and
+# tables, never allow what a shipped rule denies, and the guard refuses any agent write to it.
 #
 # A tool is one `[tables.cli_NAME]` table (the table name is how it is told apart; use letters and underscores).
 # The one rule that denies what a table finds, `cli.refused`, ships in cli.toml, so a private pack needs no rules.
