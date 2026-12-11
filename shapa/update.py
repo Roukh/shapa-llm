@@ -420,6 +420,10 @@ def step_harness(ctx: Ctx) -> StepResult:
     from shapa import connect, harness
 
     plan = ctx.opts.dry_run
+    agent = connect.agent_session()
+    if agent and not plan:  # connect writes the guard and the sandbox, which only the operator does; a refusal here would fail the update
+        return _skip("harness", f"`shapa connect` is the operator's to run: {agent} is set, so this is an agent session; "
+                                "run `shapa connect` in your own terminal")
     checkout, _ = find_checkout(ctx)
     settings = harness.config_root("claude-code") / "settings.json"
     try:

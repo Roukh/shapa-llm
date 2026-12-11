@@ -68,6 +68,10 @@ def good_runner(secrets=("SHAPA_OWNER_KEY", "SHAPA_TOTP_KEY")):
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch, tmp_path):
+    from shapa import agentproc
+
+    for name in agentproc.AGENT_ENV_VARS:  # the suite may run inside an agent session, where the wiring step is skipped
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SHAPA_REGISTRY", str(tmp_path / "registry.json"))
     gwiki = tmp_path / "global-wiki"
     gwiki.mkdir()
@@ -320,6 +324,22 @@ def test_connect_needs_neither_bash_nor_jq_nor_the_checkouts_install_script(chec
     ctx = make_ctx(checkout, good_runner(), found=("uv", "shapa"))
     assert run_main(ctx, "--yes", "--local", "--json") == 0
     assert report(capsys)["steps"][1]["status"] == "done"
+
+
+def test_in_an_agent_session_the_wiring_step_is_a_skip_with_a_reason_not_a_failure(checkout, monkeypatch, capsys):
+    """`shapa connect` refuses to write in an agent session, and `shapa update` is not refused there: step 2 says it was
+    the operator's to run, and the update still exits 0."""
+    from shapa import connect
+
+    calls = []
+    monkeypatch.setattr(connect, "run", lambda opts: (calls.append(opts) or [connect.Report("claude-code", "wired")], 0))
+    monkeypatch.setenv("CLAUDECODE", "1")
+    assert run_main(make_ctx(checkout, good_runner()), "--yes", "--local", "--json") == 0
+    step = report(capsys)["steps"][1]
+    assert step["status"] == "skipped" and "shapa connect" in step["reason"] and "agent session" in step["reason"]
+    assert not calls  # nothing was written, and connect was not asked to refuse
+    assert run_main(make_ctx(checkout, good_runner()), "--dry-run", "--local", "--json") == 0
+    assert calls and calls[0].dry_run is True  # a plan writes nothing, so it is still shown
 
 
 def test_a_refused_harness_is_a_failure_not_a_silence(checkout, monkeypatch, capsys):
