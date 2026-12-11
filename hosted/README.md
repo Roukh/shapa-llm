@@ -75,8 +75,9 @@ curl -s -X POST localhost:8787/admin/devices -H "authorization: Bearer <that val
    hand; SHA-1, 6 digits, 30 s), then asks for the first code. The seed is shown once, never in `--json`,
    a log or a file; the command refuses a pipe or a redirect. Until the first code is confirmed nothing
    changes, so a failed scan costs nothing. A first enrolment is refused (403) unless you open the
-   enrolment window: add `"SHAPA_TOTP_ENROLL": "open"` to `vars` in `wrangler.jsonc` (or deploy with
-   `--var SHAPA_TOTP_ENROLL:open`), deploy, run the enrolment, then remove the variable and deploy again.
+   enrolment window: deploy with `--var SHAPA_TOTP_ENROLL:open` (only that form: never put the variable in
+   the config's `vars`, because every later deploy would then leave the window open, and `shapa update`
+   refuses such a config), run the enrolment, then deploy again without the flag.
    Without the window nobody who learned the owner key can enrol a seed of their own, or replace a
    pending one; confirming the first code needs no window.
 6. Optional but recommended: put a Cloudflare rate-limiting rule on `/register`, `/token` and
@@ -92,8 +93,9 @@ generated `SHAPA_TOTP_KEY` goes to `wrangler secret put` on stdin; `SHAPA_OWNER_
 `$SHAPA_OWNER_KEY` or type it at the hidden prompt), runs `npx wrangler deploy -c wrangler.deploy.jsonc` (the
 untracked deploy config, else `wrangler.jsonc`), and, when `GET /admin/totp` reports no second factor, runs
 step 5 above at your terminal: deploy with `SHAPA_TOTP_ENROLL:open`, `shapa remote totp enroll`, deploy
-again without it. The closing deploy runs whatever happens in between, three tries, and the run fails
-loudly if it cannot close the window. Without a terminal it refuses the enrolment. `shapa update
+again without it. The closing deploy runs whatever happens in between, three tries, with Ctrl-C, hangup
+and kill ignored while it runs, and the run fails loudly (naming the command to run by hand) if it cannot
+close the window. A config whose own `vars` set `SHAPA_TOTP_ENROLL` is refused before any deploy. Without a terminal it refuses the enrolment. `shapa update
 --dry-run` prints the plan and calls nothing; `--local` skips this step.
 
 On a VPS or another machine, run the same command there: without Cloudflare credentials the Worker step
@@ -104,7 +106,8 @@ CI alternative: `.github/workflows/deploy-worker.yml` deploys `hosted/` on a mer
 `npm run typecheck` and `npm test`, and only when the repository has the `CLOUDFLARE_API_TOKEN` and
 `CLOUDFLARE_ACCOUNT_ID` secrets. Add `SHAPA_DEPLOY_CONFIG` (the base64 of your `wrangler.deploy.jsonc`,
 which holds the KV namespace id) so it deploys to the same namespace. It never sets a secret and never
-touches the second factor; every deploy it makes also closes an enrolment window left open.
+touches the second factor; every deploy it makes also closes an enrolment window left open. Its actions
+are pinned by commit SHA, and a manual run of another branch tests it without deploying it.
 
 ## Operate
 
@@ -145,9 +148,9 @@ touches the second factor; every deploy it makes also closes an enrolment window
 
 There are no recovery codes. The owner holds the Worker account, so the recovery is a Worker secret:
 `npx wrangler secret put SHAPA_TOTP_KEY` with a NEW random value. The stored seed no longer opens, so
-nothing is granted; open the enrolment window (step 5: `SHAPA_TOTP_ENROLL=open`, deploy), run
-`shapa remote totp enroll` with the owner key, scan the new seed and confirm its first code, then remove
-the variable and deploy again. Existing grants and tokens are untouched, but each asks for a code at its
+nothing is granted; open the enrolment window (step 5: deploy with `--var SHAPA_TOTP_ENROLL:open`), run
+`shapa remote totp enroll` with the owner key, scan the new seed and confirm its first code, then deploy
+again without the flag. Existing grants and tokens are untouched, but each asks for a code at its
 next re-verification. If the owner key itself is lost or leaked: `npx wrangler secret put SHAPA_OWNER_KEY`
 with a new value, then `shapa remote devices --revoke-all` (a code is needed) and sign every app in
 again. Local run without the secrets: `npx wrangler dev --var SHAPA_OWNER_KEY:<long value> --var SHAPA_TOTP_KEY:<another long value>`.

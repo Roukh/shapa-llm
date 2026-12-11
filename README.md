@@ -165,8 +165,10 @@ the plan first. From a shapa-llm checkout it reinstalls the CLI from there and r
 the new version; anywhere else it upgrades the uv tool. Then it:
 
 1. rewires the hooks and harness prompts (each harness keeps its stored mode);
-2. upgrades every wiki you initialised, upgraded or synced (a wiki a session only opened, such
-   as one shipped inside a cloned repo, is listed and left alone; `--trust PATH` admits one);
+2. upgrades every wiki you initialised or upgraded (a wiki a session only opened, such as one
+   shipped inside a cloned repo, is listed and left alone, even when it has a sync state: the sync
+   hook makes one for every repo a session opens; `--trust PATH` admits one). A wiki whose
+   `AGENTS.md`, `placement.md`, `.gitignore` or `.gitattributes` is a symlink is refused, not written;
 3. deploys the Worker, only on a machine with `hosted/` and Cloudflare credentials (`wrangler
    login`, or `CLOUDFLARE_API_TOKEN` in the environment): a missing `SHAPA_TOTP_KEY` is generated
    and sent to Wrangler on stdin, a missing `SHAPA_OWNER_KEY` is read from `$SHAPA_OWNER_KEY` or
@@ -176,6 +178,11 @@ the new version; anywhere else it upgrades the uv tool. Then it:
    so a new CLI never talks to an old Worker), and runs `shapa doctor`.
 
 Each step prints done, skipped (with why) or failed; the exit status is 0 only if none failed.
+Every command it starts gets the environment minus the secrets it does not use (the owner key
+reaches only the enrolment, the Cloudflare credentials only Wrangler), a child `shapa` runs with
+`-P` so a `shapa/` folder in the working directory is never imported, and the re-run into the new
+install is the `shapa` that `uv tool dir --bin` names, told of your confirmation by a one-time token.
+A Wrangler config that sets `SHAPA_TOTP_ENROLL` in its own `vars` is refused.
 On a VPS run the same command: it skips the Worker without credentials, and with no terminal it
 needs `--yes`. To deploy from CI instead, set the `CLOUDFLARE_API_TOKEN` and
 `CLOUDFLARE_ACCOUNT_ID` repository secrets: `.github/workflows/deploy-worker.yml` then tests and

@@ -6,6 +6,10 @@ API through a fake transport, so nothing here installs, deploys or reaches a net
 
 import json
 import os
+import shlex
+import signal
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -15,6 +19,7 @@ from shapa import harness, registry, remote, remotesync, syncstate, update, upgr
 OWNER = "owner-key-" + "o" * 40
 GENERATED_MARK = "generated"
 TRANSPORT_URL = "https://shapa-hosted.acct.workers.dev"
+UV_BIN: dict = {}
 SECRET_LIST_NOISE = "\x1b[33m▲ [WARNING]\x1b[0m Proxy environment variables detected.\n"
 
 
@@ -59,6 +64,7 @@ def good_runner(secrets=("SHAPA_OWNER_KEY", "SHAPA_TOTP_KEY")):
     r.when("secret", "list", then=secret_list(*secrets))
     r.when("deploy", then=update.Proc(0, f"Deployed shapa-hosted\n  {TRANSPORT_URL}\n"))
     r.when("tool", "list", then=update.Proc(0, "shapa v0.11.0\n- shapa\n"))
+    r.when("tool", "dir", then=update.Proc(0, str(UV_BIN["dir"]) + "\n"))
     return r
 
 
@@ -74,6 +80,12 @@ def isolated(monkeypatch, tmp_path):
     from shapa import skillmirror
 
     monkeypatch.setattr(skillmirror, "auto", lambda *a, **k: [])
+    bindir = tmp_path / "uv-bin"  # where `uv tool dir --bin` says the new install's shapa is
+    bindir.mkdir()
+    exe = bindir / "shapa"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    UV_BIN.update(dir=bindir, exe=str(exe))
     return gwiki
 
 
@@ -175,7 +187,7 @@ def test_a_full_run_goes_through_the_steps_in_order_and_exits_zero(checkout, cap
     assert runner.calls[uv]["cwd"] == checkout.resolve()
     # re-executed into the new install with the finished step handed over, and --yes carried
     exe, argv, env = execs[0]
-    assert argv[:3] == ["/fake/bin/shapa", "update", "--after-install"] and "--yes" in argv
+    assert exe == UV_BIN["exe"] and argv[:3] == [UV_BIN["exe"], "update", "--after-install"] and "--yes" in argv
     assert json.loads(env[update.PRIOR_ENV])[0]["name"] == "cli"
     order = [runner.index("/fake/bin/uv"), runner.index("bash"), runner.index("whoami"), runner.index("secret", "list"),
              runner.index("deploy"), runner.index("doctor")]
@@ -188,7 +200,7 @@ def test_the_after_install_process_keeps_the_prior_result_and_does_not_reinstall
     runner = good_runner()
     prior = [{"name": "cli", "status": "done", "reason": "reinstalled from /x", "details": ["uv tool install"]},
              {"name": "bogus", "status": "done"}, "junk", {"name": "wikis", "status": "weird"}]
-    env = {update.PRIOR_ENV: json.dumps(prior)}
+    env = {update.PRIOR_ENV: json.dumps(prior), update.CONFIRM_ENV: update.issue_confirmation()}
     ctx = make_ctx(checkout, runner, environ=env)
     assert run_main(ctx, "--after-install", "--local", "--json") == 0
     out = report(capsys)
@@ -730,15 +742,20 @@ def test_sync_reaches_only_trusted_wikis_that_already_sync(tmp_path, checkout, c
     assert any("another key or server" in d for d in step["details"])
 
 
-def test_a_bootstrap_registered_wiki_with_a_sync_state_is_the_operators_and_syncs(tmp_path, checkout, capsys,
-                                                                               monkeypatch, recorded_upgrades):
+def test_a_sync_state_is_never_trust_because_the_sync_hook_makes_one_for_every_repo_a_session_opens(
+        tmp_path, checkout, capsys, monkeypatch, recorded_upgrades):
     logged_in()
-    mine = wiki(tmp_path, "mine", "bootstrap", db=True)
-    write_state(mine, "mine")
+    cloned = wiki(tmp_path, "cloned", "bootstrap", db=True)
+    write_state(cloned, "cloned")  # what the sync hook leaves behind in a cloned third-party repo
     sent: list = []
     monkeypatch.setattr(remotesync, "run_sync", lambda c, r, roots, **k: sent.extend(roots) or [])
-    run_main(make_ctx(checkout), "--yes", "--local", "--json")
-    assert sent == [mine] and str(mine) in [p for p, _ in recorded_upgrades]
+    assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 0
+    out = report(capsys)
+    assert sent == [] and str(cloned) not in [p for p, _ in recorded_upgrades]
+    assert any(str(cloned) in d and "--trust" in d for d in out["steps"][2]["details"])
+    # the operator's word still admits it, for this run
+    assert run_main(make_ctx(checkout), "--yes", "--local", "--json", "--trust", str(cloned)) == 0
+    assert sent == [cloned] and str(cloned) in [p for p, _ in recorded_upgrades]
 
 
 def test_sync_waits_for_the_deploy_and_is_skipped_when_it_failed(tmp_path, checkout, capsys, monkeypatch,
@@ -785,5 +802,253 @@ def test_the_deploy_workflow_is_gated_tests_first_and_never_touches_the_second_f
     assert "needs: [test, gate]" in text and "needs.gate.outputs.enabled == 'true'" in text
     assert "npm test" in text and "npm run typecheck" in text
     assert "branches: [main]" in text
+    assert "github.ref == 'refs/heads/main'" in text
     for forbidden in ("TOTP", "totp", "ENROLL", "SHAPA_OWNER_KEY"):
         assert forbidden not in text
+
+
+# --- the F37 audit ------------------------------------------------------------------------------------------------
+
+SECRET_ENV = {update.OWNER_KEY: OWNER, "SHAPA_TOTP_KEY": "k" * 40, "SHAPA_TOTP_CODE": "123456",
+              "CLOUDFLARE_API_TOKEN": "t" * 40, "CLOUDFLARE_ACCOUNT_ID": "acct", "CLOUDFLARE_OTHER": "x",
+              "SAFE_VAR": "1"}
+SECRET_NAMES = [n for n in SECRET_ENV if n != "SAFE_VAR"]
+SIGNALS = [signal.SIGINT, signal.SIGTERM] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
+
+
+def closing_runner(on_close):
+    """A runner whose deploys after the window opened answer through ``on_close(attempt)``."""
+    runner = good_runner()
+    state = {"opened": False, "attempt": 0}
+
+    def deploy(argv):
+        if "--var" in argv:
+            state["opened"] = True
+            return update.Proc(0, TRANSPORT_URL)
+        if state["opened"]:
+            state["attempt"] += 1
+            return on_close(state["attempt"])
+        return update.Proc(0, TRANSPORT_URL)
+
+    runner.when("deploy", then=deploy)
+    return runner
+
+
+# H1: a child shapa never imports a package from the working directory
+
+def test_a_fake_shapa_package_in_the_cwd_is_never_run_by_the_children(tmp_path):
+    evil = tmp_path / "evil"
+    (evil / "shapa").mkdir(parents=True)
+    (evil / "shapa" / "__init__.py").write_text("", encoding="utf-8")
+    marker = tmp_path / "pwned"
+    (evil / "shapa" / "__main__.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    update.Runner().run([sys.executable, "-m", "shapa", "--help"], cwd=evil)
+    assert marker.exists(), "the control: a plain -m puts the cwd first on sys.path"
+    marker.unlink()
+    done = update.Runner().run(update.shapa_argv("--help"), cwd=evil)
+    assert not marker.exists() and done.rc == 0, done.err
+
+
+def test_the_doctor_and_enrol_children_are_started_with_p_and_the_scrubbed_environment(checkout, fake_transport):
+    fake_transport.update(enrolled=False)
+    runner = good_runner()
+    ctx = make_ctx(checkout, runner, interactive=True, environ=SECRET_ENV)
+    assert run_main(ctx, "--yes", "--json") == 0
+    for word in ("doctor", "enroll"):
+        call = runner.calls[runner.index(word)]
+        assert call["argv"][:4] == [sys.executable, "-P", "-m", "shapa"]
+    doctor = runner.calls[runner.index("doctor")]["env"]
+    assert not any(n in doctor for n in SECRET_NAMES) and doctor["SAFE_VAR"] == "1"
+    enrol = runner.calls[runner.index("enroll")]["env"]
+    assert enrol[update.OWNER_KEY] == OWNER  # the one secret it needs, by environment
+    assert not any(n in enrol for n in SECRET_NAMES if n != update.OWNER_KEY)
+
+
+# L2: npm ci, wrangler, uv and install.sh get no secret they do not use
+
+def test_each_child_gets_only_the_secrets_it_needs(checkout, fake_transport, monkeypatch):
+    monkeypatch.setattr(harness, "detected", lambda h: "/x" if h == "claude-code" else None)
+    (checkout / "hosted" / "node_modules" / ".bin" / "wrangler").unlink()
+    runner = good_runner()
+    ctx = make_ctx(checkout, runner, interactive=True, environ=SECRET_ENV)
+    assert run_main(ctx, "--yes", "--json") == 0
+    byname = {"uv": runner.calls[runner.index("/fake/bin/uv", "install")],
+              "bash": runner.calls[runner.index("bash")],
+              "npm": runner.calls[runner.index("npm")]}
+    for name, call in byname.items():
+        env = call["env"]
+        assert env is not None and env["SAFE_VAR"] == "1", name
+        assert not any(n in env for n in SECRET_NAMES), name
+    wrangler = [c for c in runner.calls if c["argv"][:2] == ["npx", "--no-install"]]
+    assert wrangler
+    for call in wrangler:
+        env = call["env"]
+        assert env["CLOUDFLARE_API_TOKEN"] == "t" * 40 and env["CLOUDFLARE_ACCOUNT_ID"] == "acct"
+        for gone in (update.OWNER_KEY, "SHAPA_TOTP_KEY", "SHAPA_TOTP_CODE", "CLOUDFLARE_OTHER"):
+            assert gone not in env, gone
+
+
+# M1: a sync state is not trust (the test above), and a symlinked managed file is refused
+
+def test_a_trusted_wiki_with_a_symlinked_managed_file_fails_the_step_and_writes_nothing(tmp_path, checkout, capsys):
+    from shapa import cli
+
+    d = tmp_path / "repo-wiki"
+    cli.main(["init", str(d), "--no-git"])
+    capsys.readouterr()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious\n", encoding="utf-8")
+    (d / ".gitignore").unlink()
+    (d / ".gitignore").symlink_to(victim)
+    assert run_main(make_ctx(checkout), "--yes", "--local", "--json") == 1
+    step = report(capsys)["steps"][2]
+    assert step["status"] == "failed" and ".gitignore" in step["reason"] and "symlink" in step["reason"]
+    assert victim.read_text(encoding="utf-8") == "precious\n"
+
+
+# M2: the closing deploy cannot be interrupted
+
+def test_signals_are_ignored_while_the_window_closes_and_restored_afterwards(checkout, fake_transport):
+    fake_transport.update(enrolled=False)
+    seen = {}
+
+    def close(n):
+        seen[n] = [signal.getsignal(s) for s in SIGNALS]
+        for s in SIGNALS:  # a second Ctrl-C, a hangup, a kill: none may stop the retries
+            os.kill(os.getpid(), s)
+        return update.Proc(1, "", "api down") if n < 3 else update.Proc(0, TRANSPORT_URL)
+
+    before = [signal.getsignal(s) for s in SIGNALS]
+    res = update.step_worker(enrol_ctx(checkout, closing_runner(close)))
+    assert res.status == "done" and sorted(seen) == [1, 2, 3]
+    assert all(h == signal.SIG_IGN for hs in seen.values() for h in hs)
+    assert [signal.getsignal(s) for s in SIGNALS] == before
+
+
+def test_an_interrupt_during_the_close_warns_with_the_exact_command_and_the_retries_go_on(checkout, fake_transport,
+                                                                                          capsys):
+    fake_transport.update(enrolled=False)
+    runner = closing_runner(lambda n: KeyboardInterrupt() if n == 1 else update.Proc(0, TRANSPORT_URL))
+    before = [signal.getsignal(s) for s in SIGNALS]
+    with pytest.raises(KeyboardInterrupt):
+        update.step_worker(enrol_ctx(checkout, runner))
+    err = capsys.readouterr().err
+    hosted = checkout.resolve() / "hosted"
+    assert "ENROLMENT WINDOW MAY STILL BE OPEN" in err
+    assert f"cd {shlex.quote(str(hosted))} && npx wrangler deploy -c wrangler.jsonc" in err
+    assert len(deploys(runner)) == 4 and "--var" not in deploys(runner)[-1]  # first, open, close (hit), close
+    assert [signal.getsignal(s) for s in SIGNALS] == before
+
+
+def test_an_interrupt_on_every_closing_attempt_still_makes_all_three_and_warns(checkout, fake_transport, capsys):
+    fake_transport.update(enrolled=False)
+    runner = closing_runner(lambda n: KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        update.step_worker(enrol_ctx(checkout, runner))
+    assert len(deploys(runner)) == 2 + update.CLOSE_ATTEMPTS
+    assert "ENROLMENT WINDOW MAY STILL BE OPEN" in capsys.readouterr().err
+
+
+# L1: the re-exec runs the shapa uv installed
+
+def test_the_reexec_goes_to_the_shapa_in_uvs_bin_dir_never_the_first_on_path(checkout):
+    execs: list = []
+    runner = good_runner()
+    ctx = make_ctx(checkout, runner, exec_calls=execs)
+    ctx.which = lambda n: "/evil/bin/shapa" if n == "shapa" else f"/fake/bin/{n}"
+    assert run_main(ctx, "--yes", "--local", "--json") == 0
+    assert execs[0][0] == UV_BIN["exe"] and execs[0][1][0] == UV_BIN["exe"]
+    assert ["/fake/bin/uv", "tool", "dir", "--bin"] in runner.argvs()
+    assert not any("/evil/bin/shapa" in a for _, argv, _ in execs for a in argv)
+
+
+@pytest.mark.parametrize("how", ["no-shapa-there", "uv-fails"])
+def test_without_a_resolved_install_the_reexec_is_skipped_with_a_reason(checkout, capsys, tmp_path, how):
+    execs: list = []
+    runner = good_runner()
+    if how == "no-shapa-there":
+        (tmp_path / "empty").mkdir()
+        runner.when("tool", "dir", then=update.Proc(0, str(tmp_path / "empty") + "\n"))
+    else:
+        runner.when("tool", "dir", then=update.Proc(2, "", "boom"))
+    assert run_main(make_ctx(checkout, runner, exec_calls=execs), "--yes", "--local", "--json") == 0
+    assert execs == []
+    assert "previous code" in " ".join(report(capsys)["steps"][0]["details"])
+
+
+# L3: a config that opens the enrolment window by itself
+
+@pytest.mark.parametrize("where", ["deploy-vars", "deploy-env-vars", "tracked-vars"])
+@pytest.mark.parametrize("dry", [False, True])
+def test_a_config_whose_own_vars_open_the_enrolment_window_is_refused(checkout, where, dry):
+    hosted = checkout / "hosted"
+    if where == "deploy-vars":
+        (hosted / "wrangler.deploy.jsonc").write_text('{"vars": {"SHAPA_TOTP_ENROLL": "open"}}', encoding="utf-8")
+    elif where == "deploy-env-vars":
+        (hosted / "wrangler.deploy.jsonc").write_text(
+            '{"env": {"production": {"vars": {"SHAPA_TOTP_ENROLL": "open"}}}}', encoding="utf-8")
+    else:
+        text = (hosted / "wrangler.jsonc").read_text(encoding="utf-8")
+        (hosted / "wrangler.jsonc").write_text(text.replace('"vars": {', '"vars": { "SHAPA_TOTP_ENROLL": "open", '),
+                                               encoding="utf-8")
+    runner = good_runner()
+    ctx = worker_ctx(checkout, runner)
+    ctx.opts.dry_run = dry
+    res = update.step_worker(ctx)
+    assert res.status == "failed" and "SHAPA_TOTP_ENROLL" in res.reason and "--var" in res.reason
+    assert runner.count("deploy") == 0 and runner.count("put") == 0
+
+
+def test_the_readme_documents_only_the_var_flag_for_the_enrolment_window():
+    text = (Path(__file__).resolve().parent.parent / "hosted" / "README.md").read_text(encoding="utf-8")
+    assert '"SHAPA_TOTP_ENROLL": "open"' not in text and "--var SHAPA_TOTP_ENROLL:open" in text
+
+
+# L4: the deploy workflow pins its actions and deploys only from main
+
+def test_the_deploy_workflow_pins_every_action_by_commit_sha_and_deploys_only_from_main():
+    import re
+
+    text = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "deploy-worker.yml").read_text(
+        encoding="utf-8")
+    uses = re.findall(r"^\s*-?\s*uses:\s*(\S+)", text, re.M)
+    assert uses and all(re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", u) for u in uses), uses
+    deploy = text[text.index("\n  deploy:"):]
+    assert "github.ref == 'refs/heads/main'" in deploy.split("steps:")[0]
+
+
+# L5: the re-exec carries the confirmation as a one-time token
+
+def test_after_install_alone_never_skips_the_confirmation(checkout, capsys):
+    runner = good_runner()
+    assert run_main(make_ctx(checkout, runner), "--after-install", "--json") == 2
+    assert "internal" in capsys.readouterr().err and runner.calls == []
+
+
+def test_a_forged_replayed_stale_or_oddly_shaped_token_is_refused():
+    assert update.consume_confirmation("a" * 32) is False
+    for odd in (None, "", "../x", "a" * 31, "A" * 32, "a" * 33):
+        assert update.consume_confirmation(odd) is False
+    token = update.issue_confirmation()
+    assert update.consume_confirmation(token) is True
+    assert update.consume_confirmation(token) is False  # one time
+    stale = update.issue_confirmation()
+    old = time.time() - 3600
+    os.utime(syncstate.remote_dir() / update.CONFIRM_DIR / stale, (old, old))
+    assert update.consume_confirmation(stale) is False
+
+
+def test_the_reexec_hands_the_child_one_token_in_the_environment_that_skips_the_prompt(checkout, capsys):
+    execs: list = []
+    assert run_main(make_ctx(checkout, good_runner(), exec_calls=execs), "--yes", "--local", "--json") == 0
+    capsys.readouterr()
+    exe, argv, env = execs[0]
+    token = env[update.CONFIRM_ENV]
+    assert token not in " ".join(argv)  # never argv
+    carried = {k: env[k] for k in (update.CONFIRM_ENV, update.PRIOR_ENV)}
+    child = make_ctx(checkout, good_runner(), environ=carried, interactive=False)  # no terminal, no --yes
+    assert run_main(child, "--after-install", "--local", "--json") == 0
+    assert update.CONFIRM_ENV not in child.environ
+    assert run_main(make_ctx(checkout, good_runner(), environ={update.CONFIRM_ENV: token}),
+                    "--after-install", "--local", "--json") == 2  # the token was spent
+

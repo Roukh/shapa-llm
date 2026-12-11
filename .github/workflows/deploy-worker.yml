@@ -10,6 +10,8 @@ name: deploy-worker
 # no id, so Wrangler provisions a namespace: set it once you have a real deployment, or the OAuth
 # state (grants, tokens) may start empty.
 #
+# Every action is pinned to a commit SHA (the tag is in the comment); bump the SHA with the tag.
+#
 # What this never does: set a Worker secret, or run the second-factor enrolment. Those need a person
 # at a terminal: `shapa update` (docs: hosted/README.md, "Update").
 on:
@@ -32,9 +34,9 @@ jobs:
       run:
         working-directory: hosted
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
@@ -68,15 +70,16 @@ jobs:
 
   deploy:
     needs: [test, gate]
-    if: needs.gate.outputs.enabled == 'true'
+    # a manual run (workflow_dispatch) of another branch tests it but never deploys it
+    if: needs.gate.outputs.enabled == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: hosted
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm

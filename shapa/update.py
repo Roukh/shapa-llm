@@ -19,16 +19,24 @@ Six steps, in order. Each is idempotent, each reports ``done``, ``skipped`` (wit
 5. ``sync``    ``shapa remote sync`` for every trusted wiki that already has a sync state.
 6. ``doctor``  ``shapa doctor``.
 
-A registered wiki is trusted to upgrade or sync only when it is the global wiki, or the operator initialised,
-upgraded or synced it, or names it with ``--trust``: the registry also holds every wiki a session merely
-opened, and a cloned third-party repo may ship one. A wiki path that is a symlink, is another user's, or is
-gone is refused with its reason. The same rule keeps the checkout trusted: ``uv tool install`` builds the
-project, so only a checkout whose git origin is the shapa-llm repository (or one named with ``--checkout``)
-is installed from.
+A registered wiki is trusted to upgrade or sync only when it is the global wiki, or the operator initialised
+or upgraded it, or names it with ``--trust``: the registry also holds every wiki a session merely opened, and
+a cloned third-party repo may ship one (a sync state is no proof: the sync hook creates one for every repo a
+session opens). A wiki path that is a symlink, is another user's, or is gone is refused with its reason, and
+so is a wiki whose managed files (AGENTS.md, placement.md, .gitignore, .gitattributes) are symlinks. The same
+rule keeps the checkout trusted: ``uv tool install`` builds the project, so only a checkout whose git origin
+is the shapa-llm repository (or one named with ``--checkout``) is installed from.
 
 Secrets: a generated Worker secret goes to ``wrangler secret put`` on stdin only; the owner key comes from
 ``$SHAPA_OWNER_KEY`` or a hidden prompt and is never generated, shown or put in argv. Every line a command
-prints is cleaned of the secret values this run holds before it is kept.
+prints is cleaned of the secret values this run holds before it is kept. A child process gets the
+environment minus the secrets it does not use (``child_env``): the owner key only reaches the enrolment,
+the Cloudflare credentials only Wrangler. A child shapa runs with ``-P`` so a ``shapa/`` package in the
+working directory is never imported.
+
+The re-exec into the new install carries the confirmation as a one-time token (``issue_confirmation``: a
+file in the private sync directory plus its name in the environment), not as a flag: ``--after-install``
+without a live token is refused.
 """
 
 from __future__ import annotations
@@ -39,9 +47,13 @@ import json
 import os
 import re
 import secrets as _secrets
+import shlex
 import shutil
+import signal
+import stat as _stat
 import subprocess
 import sys
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,9 +68,18 @@ EXTRAS = "semantic,mcp"
 STEPS = ("cli", "harness", "wikis", "worker", "sync", "doctor")
 STATUSES = ("done", "skipped", "failed", "planned")
 PRIOR_ENV = "SHAPA_UPDATE_PRIOR"
+CONFIRM_ENV = "SHAPA_UPDATE_CONFIRMED"
+CONFIRM_DIR = "update-confirm"
+CONFIRM_TTL = 300
+_TOKEN = re.compile(r"^[0-9a-f]{32}$")
 OWNER_KEY = "SHAPA_OWNER_KEY"
 TOTP_KEY = "SHAPA_TOTP_KEY"
-ENROLL_VAR = "SHAPA_TOTP_ENROLL:open"
+ENROLL_NAME = "SHAPA_TOTP_ENROLL"
+ENROLL_VAR = f"{ENROLL_NAME}:open"
+#: Environment names (or prefixes) a child never inherits unless it is named in ``keep``.
+_SECRET_ENV = (OWNER_KEY, "SHAPA_TOTP_", "CLOUDFLARE_", "CF_API_", "SHAPA_MCP_TOKEN", PRIOR_ENV, CONFIRM_ENV)
+#: What Wrangler authenticates with; every other secret stays out of its environment.
+WRANGLER_ENV = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL")
 MIN_SECRET = 32
 CONFIG_TIMEOUT = 900
 CLOSE_ATTEMPTS = 3
@@ -158,6 +179,10 @@ class Ctx:
     def clean(self, text, limit: int = 300) -> str:
         return self.redactor.clean(text, limit)
 
+    def child_env(self, keep: tuple[str, ...] = ()) -> dict:
+        """This run's environment for a child, without the secrets it was not named to receive."""
+        return {k: v for k, v in self.environ.items() if k in keep or not k.startswith(_SECRET_ENV)}
+
     def tail(self, proc: Proc, lines: int = 4) -> str:
         text = (proc.err.strip() or proc.out.strip()).splitlines()[-lines:]
         return self.clean(" | ".join(t.strip() for t in text if t.strip()), 400)
@@ -179,6 +204,44 @@ def _ask(question: str) -> bool:
 
 def _skip(name: str, reason: str) -> StepResult:
     return StepResult(name, "skipped", reason)
+
+
+def shapa_argv(*args: str) -> list[str]:
+    """A child ``shapa``: ``-P`` keeps the working directory off ``sys.path``, so a cloned repo that ships a
+    ``shapa/`` package is never imported with the operator's environment."""
+    return [sys.executable, "-P", "-m", "shapa", *args]
+
+
+# --- the confirmation that travels through the re-exec -------------------------------------------------
+
+def _confirm_dir() -> Path:
+    return syncstate.remote_dir() / CONFIRM_DIR
+
+
+def issue_confirmation() -> str:
+    """Record that the operator confirmed this run: a token, and a 0600 file of that name in a 0700 directory
+    that only this user can write. Raises OSError when it cannot."""
+    d = _confirm_dir()
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    token = _secrets.token_hex(16)
+    fd = os.open(d / token, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    return token
+
+
+def consume_confirmation(token) -> bool:
+    """True once for a token this user issued in the last few minutes; the file is deleted as it is read."""
+    if not isinstance(token, str) or not _TOKEN.match(token):
+        return False
+    path = _confirm_dir() / token
+    try:
+        st = os.lstat(path)
+        fresh = time.time() - st.st_mtime <= CONFIRM_TTL
+        mine = not hasattr(os, "getuid") or st.st_uid == os.getuid()
+        os.unlink(path)  # spent, whatever the answer
+    except OSError:
+        return False
+    return fresh and mine and _stat.S_ISREG(st.st_mode)
 
 
 # --- the checkout and the wikis we trust ---------------------------------------------------------
@@ -226,7 +289,7 @@ class Wiki:
     reason: str = ""
 
 
-def classify_wiki(path: str, entry: dict, ctx: Ctx, rdir: Path) -> Wiki:
+def classify_wiki(path: str, entry: dict, ctx: Ctx) -> Wiki:
     """Whether the wiki registered at *path* may be upgraded and synced by an unattended command."""
     p = Path(path)
     if not p.is_absolute():
@@ -244,12 +307,11 @@ def classify_wiki(path: str, entry: dict, ctx: Ctx, rdir: Path) -> Wiki:
     via = str(entry.get("via", ""))
     if via in ("init", "upgrade", "import-memri"):
         return Wiki(path, True)
-    if has_sync_state(p, rdir):
-        return Wiki(path, True)
     if any(_same(p, Path(t).expanduser()) for t in ctx.opts.trust):
         return Wiki(path, True)
-    return Wiki(path, False, f"registered by {via or 'a session'} only, never initialised, upgraded or synced "
-                             f"by you: check the repo, then `shapa update --trust {path}`")
+    return Wiki(path, False, f"registered by {via or 'a session'} only, never initialised or upgraded by you "
+                             f"(a sync state proves nothing: the sync hook makes one for every repo a session "
+                             f"opens): check the repo, then `shapa update --trust {path}`")
 
 
 def _same(a: Path, b: Path) -> bool:
@@ -263,20 +325,11 @@ def _state_file(root: Path, rdir: Path) -> Path:
     return syncstate.state_path(rdir, db.db_path(root))
 
 
-def has_sync_state(root: Path, rdir: Path) -> bool:
-    try:
-        data = json.loads(_state_file(root, rdir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and data.get("version") == syncstate.STATE_VERSION
-
-
 def wikis(ctx: Ctx) -> list[Wiki]:
     if "wikis" not in ctx.cache:
-        rdir = syncstate.remote_dir()
         entries = dict(registry.load())
         entries.setdefault(os.path.realpath(config.global_root()), {"via": "global"})
-        ctx.cache["wikis"] = [classify_wiki(p, e, ctx, rdir) for p, e in sorted(entries.items())]
+        ctx.cache["wikis"] = [classify_wiki(p, e, ctx) for p, e in sorted(entries.items())]
     return ctx.cache["wikis"]
 
 
@@ -290,25 +343,42 @@ def step_cli(ctx: Ctx) -> StepResult:
     if checkout:
         argv, cwd, label = [uv, "tool", "install", "--force", f".[{EXTRAS}]"], checkout, f"from {checkout}"
     else:
-        listed = ctx.runner.run([uv, "tool", "list"])
+        listed = ctx.runner.run([uv, "tool", "list"], env=ctx.child_env())
         if not any(line.startswith("shapa ") for line in listed.out.splitlines()):
             return _skip("cli", f"shapa is not a uv tool here, and {why}")
         argv, cwd, label = [uv, "tool", "upgrade", "shapa"], None, "from the package index"
     shown = " ".join(argv[1:])
     if ctx.opts.dry_run:
         return StepResult("cli", "planned", details=[f"uv {shown}  ({label}), then re-execute into the new install"])
-    proc = ctx.runner.run(argv, cwd=cwd)
+    proc = ctx.runner.run(argv, cwd=cwd, env=ctx.child_env())
     if proc.rc != 0:
         return StepResult("cli", "failed", f"uv {shown} exited {proc.rc}: {ctx.tail(proc)}")
     return StepResult("cli", "done", f"reinstalled {label}", [f"uv {shown}"])
 
 
+def installed_shapa(ctx: Ctx) -> str | None:
+    """The absolute path of the ``shapa`` that uv just installed (``uv tool dir --bin``), never the first
+    ``shapa`` on PATH, which anything earlier on PATH could be."""
+    uv = ctx.which("uv")
+    if not uv:
+        return None
+    proc = ctx.runner.run([uv, "tool", "dir", "--bin"], env=ctx.child_env())
+    lines = proc.out.strip().splitlines() if proc.rc == 0 else []
+    if not lines:
+        return None
+    exe = Path(lines[-1].strip()) / ("shapa.exe" if os.name == "nt" else "shapa")
+    if exe.is_absolute() and exe.is_file() and os.access(exe, os.X_OK):
+        return str(exe)
+    return None
+
+
 def reexec(ctx: Ctx, results: list[StepResult]) -> str:
     """Replace this process with the new install's ``shapa update --after-install``; the steps so far travel in
     the environment. Returns why it did not, or "" (only a test's exec returns)."""
-    exe = ctx.which("shapa")
+    exe = installed_shapa(ctx)
     if not exe:
-        return "the reinstalled `shapa` is not on PATH; the remaining steps ran with the previous code"
+        return "the reinstalled `shapa` was not found in uv's tool bin directory; the remaining steps ran " \
+               "with the previous code"
     o = ctx.opts
     argv = [exe, "update", "--after-install"]
     argv += [f for f, on in (("--local", o.local), ("--yes", o.yes), ("--json", o.json),
@@ -320,10 +390,16 @@ def reexec(ctx: Ctx, results: list[StepResult]) -> str:
         argv += ["--trust", t]
     env = dict(ctx.environ)
     env[PRIOR_ENV] = json.dumps([r.as_dict() for r in results])
+    try:
+        env[CONFIRM_ENV] = issue_confirmation()  # what the operator confirmed here, handed on once
+    except OSError as exc:
+        return f"could not record the confirmation ({type(exc).__name__}); the remaining steps ran with the " \
+               "previous code"
     sys.stdout.flush()
     try:
         ctx.exec_fn(exe, argv, env)
     except OSError as exc:
+        consume_confirmation(env[CONFIRM_ENV])  # nobody will use it
         return f"could not re-execute ({type(exc).__name__}); the remaining steps ran with the previous code"
     return ""
 
@@ -373,7 +449,8 @@ def step_harness(ctx: Ctx) -> StepResult:
             if plan:
                 details.append(f"hooks: install.sh --harness {short} (cwd {checkout})")
                 continue
-            proc = ctx.runner.run(argv, cwd=checkout)  # cwd is the trusted checkout: install.sh registers its wiki
+            # cwd is the trusted checkout: install.sh registers its wiki
+            proc = ctx.runner.run(argv, cwd=checkout, env=ctx.child_env())
             if proc.rc == 0:
                 details.append(f"hooks: install.sh --harness {short}")
             else:
@@ -418,6 +495,9 @@ def step_wikis(ctx: Ctx) -> StepResult:
         trusted += 1
         try:
             check = upgrade.upgrade_wiki(w.path, check=True)
+            if check.status == "refused":  # a managed file is a symlink: the operator has to look
+                failed.append(f"{w.path}: {check.work[0].message} ({', '.join(check.work[0].files)})")
+                continue
             if check.status in ("ahead", "missing", "not-a-wiki"):
                 details.append(f"skipped {w.path}: {check.status}"
                                + (" (written by a newer shapa)" if check.status == "ahead" else ""))
@@ -495,6 +575,26 @@ def required_secrets(hosted: Path) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def enroll_var_configs(hosted: Path) -> list[str]:
+    """The Wrangler configs in *hosted* that set ``SHAPA_TOTP_ENROLL`` in ``vars`` (top level, or in any
+    ``env.*``). Raises ValueError for a config that does not parse."""
+    found: list[str] = []
+    for fname in ("wrangler.jsonc", "wrangler.deploy.jsonc"):
+        path = hosted / fname
+        if not path.is_file():
+            continue
+        try:
+            conf = jsonc_loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{fname} is not readable JSON with comments ({type(exc).__name__})") from None
+        envs = conf.get("env") if isinstance(conf, dict) else None
+        scopes = [conf, *(e for e in envs.values() if isinstance(e, dict))] if isinstance(envs, dict) \
+            else ([conf] if isinstance(conf, dict) else [])
+        if any(isinstance(s.get("vars"), dict) and ENROLL_NAME in s["vars"] for s in scopes):
+            found.append(fname)
+    return found
+
+
 def parse_secret_names(out: str) -> set[str] | None:
     """The names in ``wrangler secret list``'s JSON, or None when the output holds no such list."""
     dec = json.JSONDecoder()
@@ -509,7 +609,8 @@ def parse_secret_names(out: str) -> set[str] | None:
 
 
 def _wr(ctx: Ctx, hosted: Path, args: list[str], **kw) -> Proc:
-    return ctx.runner.run(["npx", "--no-install", "wrangler", *args], cwd=hosted, **kw)
+    return ctx.runner.run(["npx", "--no-install", "wrangler", *args], cwd=hosted,
+                          env=ctx.child_env(keep=WRANGLER_ENV), **kw)
 
 
 def _hosted(ctx: Ctx) -> tuple[Path | None, Path | None, str]:
@@ -553,6 +654,15 @@ def step_worker(ctx: Ctx) -> StepResult:
         required = required_secrets(hosted)
     except ValueError as exc:
         return StepResult("worker", "failed", str(exc))
+    try:
+        opened = enroll_var_configs(hosted)
+    except ValueError as exc:
+        return StepResult("worker", "failed", str(exc))
+    if opened:
+        return StepResult("worker", "failed", (
+            f"{', '.join(opened)} set {ENROLL_NAME} in its own vars, so every deploy (the closing one too) "
+            f"would leave the enrolment window open: remove it; the window is opened only by this command's "
+            f"`--var {ENROLL_VAR}` and closed by the next deploy"))
     if o.dry_run:
         return StepResult("worker", "planned", details=[
             f"npm ci in hosted/ when node_modules is missing; Cloudflare credentials must be present "
@@ -564,7 +674,7 @@ def step_worker(ctx: Ctx) -> StepResult:
             "`shapa remote totp enroll` at the terminal, deploy closed (always)"])
     details: list[str] = []
     if not (hosted / "node_modules" / ".bin" / "wrangler").exists():
-        proc = ctx.runner.run(["npm", "ci", "--no-audit", "--no-fund"], cwd=hosted)
+        proc = ctx.runner.run(["npm", "ci", "--no-audit", "--no-fund"], cwd=hosted, env=ctx.child_env())
         if proc.rc != 0:
             return StepResult("worker", "failed", f"npm ci in hosted/ exited {proc.rc}: {ctx.tail(proc)}")
         details.append("npm ci in hosted/")
@@ -647,26 +757,67 @@ def _enrolment_window(ctx: Ctx, hosted: Path, cfg: Path, url: str, owner: str, d
             problems.append(f"deploying with the window open exited {opened.rc}: {ctx.tail(opened)}")
         else:
             details.append("enrolment window opened")
-            env = dict(ctx.environ)
-            env[OWNER_KEY] = owner  # the child's environment: never argv
-            enrol = ctx.runner.run([sys.executable, "-m", "shapa", "remote", "totp", "enroll", "--url", url],
-                                   env=env, capture=False)
+            env = ctx.child_env()
+            env[OWNER_KEY] = owner  # the child's environment, the one secret it needs: never argv
+            enrol = ctx.runner.run(shapa_argv("remote", "totp", "enroll", "--url", url), env=env, capture=False)
             if enrol.rc != 0:
                 problems.append(f"`shapa remote totp enroll` exited {enrol.rc}")
             else:
                 details.append("second factor enrolled")
     finally:
-        closed = Proc(1)
-        for _ in range(CLOSE_ATTEMPTS):
-            closed = _deploy(ctx, hosted, cfg)
-            if closed.rc == 0:
-                break
+        closed = _close_window(ctx, hosted, cfg)
         if closed.rc == 0:
             details.append("enrolment window closed")
         else:
-            problems.append(f"THE ENROLMENT WINDOW MAY STILL BE OPEN: the closing deploy failed {CLOSE_ATTEMPTS} "
-                            f"times ({ctx.tail(closed)}); run `cd {hosted} && npx wrangler deploy -c {cfg.name}` now")
+            problems.append(f"{WINDOW_OPEN}: the closing deploy failed {CLOSE_ATTEMPTS} times "
+                            f"({ctx.tail(closed)}); run `{_close_command(hosted, cfg)}` now")
     return StepResult("worker", "failed" if problems else "done", "; ".join(problems), details)
+
+
+WINDOW_OPEN = "THE ENROLMENT WINDOW MAY STILL BE OPEN"
+_HANDLED_SIGNALS = tuple(getattr(signal, n) for n in ("SIGINT", "SIGHUP", "SIGTERM") if hasattr(signal, n))
+
+
+def _close_command(hosted: Path, cfg: Path) -> str:
+    return f"cd {shlex.quote(str(hosted))} && npx wrangler deploy -c {shlex.quote(cfg.name)}"
+
+
+def _close_window(ctx: Ctx, hosted: Path, cfg: Path) -> Proc:
+    """The closing deploy, up to ``CLOSE_ATTEMPTS`` tries, that a second Ctrl-C, a hangup or a kill cannot stop
+    (the signals are ignored, and restored after; the children inherit that). Whatever still interrupts it
+    (a signal that came before the first was ignored, an exception) is announced with the exact command and
+    re-raised once the tries are done."""
+    saved = []
+    for sig in _HANDLED_SIGNALS:
+        try:
+            saved.append((sig, signal.signal(sig, signal.SIG_IGN)))
+        except (ValueError, OSError):  # not the main thread: nothing to ignore
+            pass
+    closed = Proc(1)
+    interrupted: BaseException | None = None
+    try:
+        for _ in range(CLOSE_ATTEMPTS):
+            try:
+                closed = _deploy(ctx, hosted, cfg)
+            except BaseException as exc:  # noqa: BLE001 - the window must not outlive the command
+                print(f"{WINDOW_OPEN}: the closing deploy was interrupted ({type(exc).__name__}); "
+                      f"if it does not finish, run `{_close_command(hosted, cfg)}` now", file=sys.stderr, flush=True)
+                interrupted = interrupted or exc
+                closed = Proc(1)
+                continue
+            if closed.rc == 0:
+                break
+    finally:
+        for sig, previous in saved:
+            try:
+                signal.signal(sig, previous)
+            except (ValueError, OSError):
+                pass
+    if interrupted is not None:
+        if closed.rc == 0:
+            print("the enrolment window is closed", file=sys.stderr, flush=True)
+        raise interrupted
+    return closed
 
 
 # --- 5. sync -------------------------------------------------------------------------------------------
@@ -719,7 +870,7 @@ def _read_state(root: Path, rdir: Path) -> dict | None:
 def step_doctor(ctx: Ctx) -> StepResult:
     if ctx.opts.dry_run:
         return StepResult("doctor", "planned", details=["shapa doctor"])
-    proc = ctx.runner.run([sys.executable, "-m", "shapa", "doctor"], cwd=ctx.cwd)
+    proc = ctx.runner.run(shapa_argv("doctor"), cwd=ctx.cwd, env=ctx.child_env())
     lines = [ctx.clean(ln, 300) for ln in proc.out.splitlines() if ln.strip()][-12:]
     if proc.rc != 0:
         return StepResult("doctor", "failed", f"doctor exited {proc.rc}: the install needs a hand", lines)
@@ -786,6 +937,12 @@ def main(argv: list[str] | None = None, *, ctx: Ctx | None = None) -> None:
         ctx = Ctx(opts, Path.cwd(), Redactor(env), environ=env, interactive=interactive)
     else:
         ctx.opts = opts
+    token = ctx.environ.pop(CONFIRM_ENV, None)
+    os.environ.pop(CONFIRM_ENV, None)  # the steps' own children do not inherit it
+    if opts.after_install and not consume_confirmation(token):
+        print("shapa update: --after-install is internal: it needs the one-time confirmation the first process "
+              "hands over; run `shapa update` itself", file=sys.stderr)
+        sys.exit(2)
     if not (opts.dry_run or opts.yes or opts.after_install):
         if not ctx.interactive:
             print("shapa update: no terminal to confirm on; run it in one, or pass --yes (or --dry-run)",

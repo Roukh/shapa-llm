@@ -512,6 +512,51 @@ class TestCli(UpgradeTestCase):
         self.assertIn("name: shapa-upgrade", out)
 
 
+class TestSymlinkedManagedFiles(UpgradeTestCase):
+    """A managed file that is a symlink is refused, never written through (it may point anywhere)."""
+
+    def _linked(self, name: str, tag: str = "linked"):
+        wiki = self.repo_wiki(tag)
+        wiki.mkdir(parents=True)
+        victim = self.tmp / f"victim-{tag}.txt"
+        victim.write_text("precious\n", encoding="utf-8")
+        if name != "AGENTS.md":
+            (wiki / "AGENTS.md").write_text("# w\n", encoding="utf-8")
+        (wiki / name).symlink_to(victim)
+        return wiki, victim
+
+    def test_each_managed_file_that_is_a_symlink_is_refused_and_its_target_untouched(self):
+        for name in ("AGENTS.md", "placement.md", ".gitignore", ".gitattributes"):
+            for check in (True, False):
+                with self.subTest(name=name, check=check):
+                    wiki, victim = self._linked(name, f"{name.strip('.').replace('.', '-')}-{check}")
+                    rep = upgrade.upgrade_wiki(wiki, check=check)
+                    self.assertEqual(rep.status, "refused")
+                    self.assertIn(name, rep.work[0].files)
+                    self.assertIn("symlink", rep.work[0].message)
+                    self.assertEqual(victim.read_bytes(), b"precious\n")
+
+    def test_a_dangling_symlink_is_refused_too(self):
+        wiki = self.repo_wiki("dangling")
+        wiki.mkdir(parents=True)
+        (wiki / "AGENTS.md").write_text("# w\n", encoding="utf-8")
+        (wiki / ".gitignore").symlink_to(self.tmp / "does-not-exist")
+        self.assertEqual(upgrade.upgrade_wiki(wiki).status, "refused")
+        self.assertFalse((self.tmp / "does-not-exist").exists())
+
+    def test_the_cli_names_the_file_and_exits_nonzero(self):
+        wiki, victim = self._linked(".gitignore")
+        code, out = self.run_cli([str(wiki)])
+        self.assertEqual(code, 1, out)
+        self.assertIn("refused", out)
+        self.assertIn(".gitignore", out)
+        self.assertEqual(victim.read_bytes(), b"precious\n")
+
+    def test_a_plain_wiki_is_not_refused(self):
+        wiki = make_old_wiki(self.repo_wiki("plain"))
+        self.assertNotEqual(upgrade.upgrade_wiki(wiki).status, "refused")
+
+
 class TestSkillAsset(unittest.TestCase):
     def test_frontmatter_meets_every_harness_contract(self):
         text = upgrade.SKILL_ASSET.read_text(encoding="utf-8")
