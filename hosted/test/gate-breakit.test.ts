@@ -61,9 +61,23 @@ describe("break-it: quota flood", () => {
     const r = await send("POST", "/admin/devices", { token: OWNER, body: { name: "flooder", scopes: ["read", "write"], reach: "baseline" } });
     const w = freshKey();
     await wiki((await mintAll("setup")).token, w);
+    // The log starts just under its cap, so the flood has to cross it: the bound is the cap itself, not a cap plus a slack.
+    await sql((s) => { for (let i = 0; i < CALLS_PER_DEVICE - 10; i++) s.exec(`INSERT INTO call_log (ts, device, tool, outcome) VALUES ('2026-12-01T00:00:00Z', ?, 'save', 'ok')`, r.body.id); });
     for (let i = 0; i < 60; i++) await tool(r.body.token, "save", { wiki: w, type: "idea", summary: `Refused by the gate number ${i} here.` });
     expect(await n("write_log", `device = '${r.body.id}'`)).toBe(0);
-    expect(await n("call_log", `device = '${r.body.id}'`)).toBeLessThanOrEqual(CALLS_PER_DEVICE + 25);
+    expect(await n("call_log", `device = '${r.body.id}'`)).toBe(CALLS_PER_DEVICE);
+  });
+
+  it("a device whose calls never land on a multiple of the trim step is still held to its cap, whoever else is calling", async () => {
+    const other = await mintAll("other-caller");
+    const d = await narrowed({ name: "builder" });
+    // Round robin: this device never writes the row whose id is a multiple of 25, the other device always does.
+    await sql((s) => {
+      s.exec(`DELETE FROM call_log`);
+      for (let i = 0; i < (CALLS_PER_DEVICE + 300) * 25; i++) s.exec(`INSERT INTO call_log (ts, device, tool, outcome) VALUES ('2026-12-01T00:00:00Z', ?, 'x', 'ok')`, i % 25 === 24 ? other.id : d.id);
+    });
+    await tool(d.token, "skill_match", { text: "keep going" });
+    expect(await n("call_log", `device = '${d.id}'`)).toBeLessThanOrEqual(CALLS_PER_DEVICE);
   });
 });
 

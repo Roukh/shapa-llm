@@ -2,7 +2,8 @@
 // wiki it named, how it ended and where it came from. Nothing secret goes in (no token, no body, no record text): the tool and wiki
 // names, the outcome, and the first words of a refusal. It is a table of its own, bounded three ways, so a device that calls in a
 // loop cannot push a security event out of `device_events` (audit.ts) or another device's calls out of this one:
-//   - at most CALLS_PER_DEVICE rows a device (its own oldest go first, checked as it writes);
+//   - at most CALLS_PER_DEVICE rows a device (its own oldest go first, checked on every row it writes, in the same synchronous
+//     block as the insert, so no other device's interleaving can leave it over: a row count a device could outrun is no bound);
 //   - at most CALLS_MAX_ROWS rows in all, and CALLS_KEEP_DAYS days;
 //   - every text field is cut to its own width before it is stored.
 // Read by the owner only (`GET /admin/calls`, `shapa remote events --calls`).
@@ -18,8 +19,6 @@ const DETAIL_MAX = 160;
 const ABOUT_MAX = 64;
 const TOOL_MAX = 32;
 const CODE_MAX = 24;
-/** How often a device's own rows are trimmed to the per-device cap: every Nth row it writes. */
-const TRIM_EVERY = 25;
 
 export type CallOutcome = "ok" | "denied" | "quota" | "gate" | "error";
 
@@ -46,14 +45,13 @@ export class Calls {
   constructor(private readonly sql: SqlStorage) {}
 
   add(c: { device: string; tool: string; wiki: string; outcome: CallOutcome; code?: string; detail?: string; session?: string }, meta: ReqMeta): void {
-    const id = Number(
-      this.sql.exec(
-        `INSERT INTO call_log (ts, device, tool, wiki, outcome, code, detail, ip, country, session) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-        nowIso(), oneLine(c.device, 16), oneLine(c.tool, TOOL_MAX), oneLine(c.wiki, ABOUT_MAX), c.outcome, oneLine(c.code ?? "", CODE_MAX),
-        oneLine(c.detail ?? "", DETAIL_MAX), oneLine(meta.ip, 64), oneLine(meta.country, 4), oneLine(c.session ?? "", 12),
-      ).one()["id"],
+    const device = oneLine(c.device, 16);
+    this.sql.exec(
+      `INSERT INTO call_log (ts, device, tool, wiki, outcome, code, detail, ip, country, session) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      nowIso(), device, oneLine(c.tool, TOOL_MAX), oneLine(c.wiki, ABOUT_MAX), c.outcome, oneLine(c.code ?? "", CODE_MAX),
+      oneLine(c.detail ?? "", DETAIL_MAX), oneLine(meta.ip, 64), oneLine(meta.country, 4), oneLine(c.session ?? "", 12),
     );
-    if (id % TRIM_EVERY === 0) this.trim(oneLine(c.device, 16));
+    this.trim(device);
   }
 
   /** Keep a device's newest CALLS_PER_DEVICE rows. */
