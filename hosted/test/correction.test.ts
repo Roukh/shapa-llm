@@ -149,6 +149,15 @@ describe("correction tool: limits", () => {
     expect((await tool(other.token, "correction", { wiki: w, text: "A correction from a different device." })).isError).toBe(false);
   });
 
+  it("the tool description promises no cap of its own, since the code has none", async () => {
+    await setup();
+    const bot = await tokenDevice("reader-of-docs");
+    const tools = (await rpc(bot.token, "tools/list")).json.result.tools as { name: string; description: string }[];
+    const description = tools.find((t) => t.name === "correction")?.description ?? "";
+    expect(description).toMatch(/operator's own words/);
+    expect(description).not.toMatch(/\d+\s+an hour|per hour|hourly/i);
+  });
+
   it("ordinary issues another device saved do not count against a device that files a correction", async () => {
     const { operator, w } = await setup();
     for (let i = 0; i < 25; i++) expect((await send("POST", rec(w), { token: operator.token, body: { type: "issue", summary: `Ordinary issue number ${i} in this wiki.` } })).status).toBe(201);

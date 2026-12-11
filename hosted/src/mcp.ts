@@ -325,7 +325,7 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
     {
       title: "File a correction the operator gave you",
       description:
-        "Call this the moment the operator corrects you or states how they want work done, so the learning loop never repeats the mistake: give `text`, the operator's own words (a sentence or two, as they said it, not your summary of it) and optionally `before`, what you had just said or done. The server files an issue row tagged for the learning loop in `wiki` (a repo wiki's key, or `global`) and records this device as its writer; you set no tag. The same words filed twice are one row; at most 20 an hour. Never file your own opinion or a rule you made up: a standing rule you propose goes through `save` (type rule). Not held back by the skill gate.",
+        "Call this the moment the operator corrects you or states how they want work done, so the learning loop never repeats the mistake: give `text`, the operator's own words (a sentence or two, as they said it, not your summary of it) and optionally `before`, what you had just said or done. The server files an issue row tagged for the learning loop in `wiki` (a repo wiki's key, or `global`) and records this device as its writer; you set no tag. The same words filed twice are one row; the device profile's write quota is the only limit. Never file your own opinion or a rule you made up: a standing rule you propose goes through `save` (type rule). Not held back by the skill gate.",
       inputSchema: z.object({
         wiki: wikiKey,
         text: z.string().min(1).max(2000).describe("The operator's words, verbatim: the correction."),
