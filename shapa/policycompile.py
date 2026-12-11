@@ -147,16 +147,16 @@ def _reaches(entry: str, protected: tuple[str, ...]) -> bool:
     return False
 
 
-def _hooks(settings: dict, groups: list[dict]) -> None:
-    """Replace every hook of ours in ``hooks.PreToolUse`` by *groups* (none: remove ours)."""
+def _hooks(settings: dict, groups: list[dict], event: str = "PreToolUse") -> None:
+    """Replace every hook of ours in ``hooks.<event>`` by *groups* (none: remove ours)."""
     hooks = _section(settings, "hooks")
-    existing = hooks.get("PreToolUse", [])
+    existing = hooks.get(event, [])
     if not isinstance(existing, list):
-        raise CompileError("the settings key hooks.PreToolUse is not a list")
+        raise CompileError(f"the settings key hooks.{event} is not a list")
     kept = []
     for group in existing:
         if not isinstance(group, dict) or not isinstance(group.get("hooks", []), list):
-            raise CompileError("a hooks.PreToolUse entry is not a hook group")
+            raise CompileError(f"a hooks.{event} entry is not a hook group")
         original = group.get("hooks", [])
         rest = [h for h in original
                 if not (isinstance(h, dict) and str(h.get("command", "")).startswith(HOOK_PREFIX))]
@@ -166,9 +166,9 @@ def _hooks(settings: dict, groups: list[dict]) -> None:
             kept.append({**group, "hooks": rest})
     kept += groups
     if kept:
-        hooks["PreToolUse"] = kept
+        hooks[event] = kept
     else:
-        hooks.pop("PreToolUse", None)
+        hooks.pop(event, None)
     if not hooks:
         settings.pop("hooks")
 
@@ -295,11 +295,14 @@ def read_settings(path) -> dict | None:
 
 
 def write_settings(path, settings: dict) -> bool:
-    """Write *settings* to *path*: a first write of an existing file is kept as ``<file>.shapa-bak`` (once), the
+    return write_text(path, json.dumps(settings, indent=2) + "\n")
+
+
+def write_text(path, text: str) -> bool:
+    """Write *text* to *path*: a first write over an existing file is kept as ``<file>.shapa-bak`` (once), the
     new text goes through a temp file in the same folder, and a symlink is never written through. Returns
     whether the file changed."""
     path = Path(path)
-    text = json.dumps(settings, indent=2) + "\n"
     if path.is_symlink():
         raise CompileError(f"{path} is a symbolic link, which is not followed")
     mode = 0o600
@@ -325,4 +328,138 @@ def write_settings(path, settings: dict) -> bool:
     return True
 
 
-COMPILERS = {"claude": claude}
+# --- Codex, Gemini CLI, OpenCode --------------------------------------------------------------------------------
+
+def _hook_table(policy: policymod.Policy, base, device: str, event: str, command: str, entry: dict,
+                fail_note: str | None) -> tuple[dict, Plan]:
+    """The settings with our one hook under *event* (or none when the guard is off); the operator's stay."""
+    p = plan(policy, device)
+    settings = _object(base)
+    if p.guard and p.fail_closed and fail_note:
+        p.notes.append(fail_note)
+    group = [{"hooks": [{"type": "command", "command": command, **entry}]}] if p.guard else []
+    if group or "hooks" in settings:
+        _hooks(settings, group, event)
+    return settings, p
+
+
+def codex(policy: policymod.Policy, base=None, device: str = "codex",
+          hook: str = "shapa hook pretool --harness codex") -> tuple[dict, list[str]]:
+    """Codex ``hooks.json`` (``$CODEX_HOME/hooks.json`` or a trusted project's ``.codex/hooks.json``). The
+    sandbox lives in ``config.toml``, see :func:`codex_toml`."""
+    probe = plan(policy, device)
+    entry = {"timeout": HOOK_TIMEOUT, **({"onFailure": "block"} if probe.fail_closed else {})}
+    settings, p = _hook_table(policy, base, device, "PreToolUse", hook, entry, None)
+    if p.guard:
+        p.notes.append("Codex runs a hook only after it is trusted: review it in /hooks (trust is bound to the "
+                       "hook's hash, so a changed command is skipped until trusted again)")
+        p.notes.append("Codex does not support ask: a rule that would ask is denied by the hook")
+    return settings, p.notes
+
+
+def codex_toml(policy: policymod.Policy, device: str = "codex") -> tuple[str, list[str]]:
+    """The ``config.toml`` lines for the sandbox, to merge by hand (shapa does not rewrite the operator's
+    config.toml). Nothing is asked for when the policy has no sandbox."""
+    from shapa.hierarchy import _text
+    p = plan(policy, device)
+    notes = list(p.notes)
+    if not p.sandbox:
+        return "# the policy asks for no sandbox\n", notes
+    lines = ['sandbox_mode = "workspace-write"', "", "[sandbox_workspace_write]"]
+    extra = [r for r in p.roots if r != "."]
+    if extra:
+        lines.append("writable_roots = [" + ", ".join(_text(r) for r in extra) + "]")
+        notes.append("writable_roots are relative to the repo root here: Codex wants absolute paths, make them so")
+    lines.append(f"network_access = {'true' if p.network == 'open' else 'false'}")
+    if p.network == "filtered":
+        notes.append("sandbox.network = filtered cannot be expressed: network_access = false turns the network off")
+    if p.required:
+        notes.append("Codex documents no switch that fails closed when the sandbox cannot start: it may run "
+                     "commands unsandboxed")
+    notes.append("reading secret files and credential folders cannot be denied in config.toml: that is "
+                 "[permissions.filesystem] deny_read in a managed requirements.toml (sandbox.deny_read of the policy "
+                 "is not compiled for Codex)")
+    return "\n".join(lines) + "\n", notes
+
+
+def gemini(policy: policymod.Policy, base=None, device: str = "gemini",
+           hook: str = "shapa hook pretool --harness gemini") -> tuple[dict, list[str]]:
+    """Gemini CLI ``settings.json`` (``~/.gemini`` or a project's ``.gemini``): a BeforeTool hook, and the sandbox
+    when the policy requires it (a Gemini sandbox that is asked for fails closed, so it cannot be best effort)."""
+    entry = {"name": "shapa-guard", "timeout": HOOK_TIMEOUT * 1000}
+    settings, p = _hook_table(policy, base, device, "BeforeTool", hook, entry,
+                              "Gemini hooks fail open (a crash, a timeout or non-JSON output lets the call run): "
+                              "hooks.fail = closed cannot be honoured here")
+    if p.guard:
+        _section(settings, "hooksConfig")["enabled"] = True
+    if p.sandbox and p.required:
+        tools = _section(settings, "tools")
+        tools["sandbox"] = True
+        if p.network != "filtered":
+            tools["sandboxNetworkAccess"] = p.network == "open"
+        else:
+            p.notes.append("sandbox.network = filtered cannot be expressed: Gemini's sandbox network access stays "
+                           "at its default (off)")
+        extra = [r for r in p.roots if r != "."]
+        if extra:
+            _add(_list(tools, "sandboxAllowedPaths", "tools"), extra)
+    elif p.sandbox:
+        p.notes.append("the Gemini sandbox is left off: one that is asked for fails closed, so it is set only "
+                       "when the policy requires it")
+    p.notes.append("secret files and credential folders cannot be denied in settings.json: Gemini's policy "
+                   "engine files (~/.gemini/policies/*.toml) are not compiled yet")
+    return settings, p.notes
+
+
+_SHIM = '''// Generated by `shapa policy compile opencode`. Do not edit: compile again.
+// Asks `shapa hook pretool --harness opencode` before every tool call and blocks unless it allows.
+import { spawnSync } from "node:child_process";
+
+const COMMAND = "shapa";
+const ARGS = ["hook", "pretool", "--harness", "opencode"];
+const LIMIT_MS = 30000;
+const REASON_MAX = 1000;
+
+function timeoutMs() {
+  const asked = Number(process.env.SHAPA_GUARD_TIMEOUT_MS);
+  return Number.isFinite(asked) && asked > 0 ? Math.min(asked, LIMIT_MS) : LIMIT_MS;
+}
+
+function clean(text) {
+  return String(text ?? "").replace(/[^\\x20-\\x7e\\u00a0-\\uffff]+/g, " ").trim().slice(0, REASON_MAX);
+}
+
+function refuse(reason) {
+  throw new Error(`shapa guard refused the call: ${clean(reason) || "no reason given"}`);
+}
+
+export const ShapaGuard = async ({ directory }) => ({
+  "tool.execute.before": async (input, output) => {
+    const call = JSON.stringify({ tool: input.tool, args: output.args ?? {}, cwd: directory, session: input.sessionID });
+    const run = spawnSync(COMMAND, ARGS, { input: call, encoding: "utf8", timeout: timeoutMs(), maxBuffer: 1 << 20 });
+    if (run.error || run.signal) refuse(`the guard did not answer (${run.error?.code ?? run.signal}), so the call is refused`);
+    if (run.status === 0) return;
+    let reason = run.stderr;
+    try {
+      reason = JSON.parse(run.stdout).reason || reason;
+    } catch {}
+    refuse(reason || `the guard exited with ${run.status}`);
+  },
+});
+'''
+
+
+def opencode(policy: policymod.Policy, base=None, device: str = "opencode") -> tuple[str, list[str]]:
+    """The OpenCode plugin source: it asks the guard before every tool call and throws unless it allows. OpenCode
+    has no sandbox and no settings that deny; the plugin is the one enforcement point."""
+    p = plan(policy, device)
+    if not p.guard:
+        raise CompileError("the policy has the guard off (guard.mode or hooks.pretool): there is no plugin to write")
+    p.notes.append("put the file in .opencode/plugin/ (the project) or ~/.config/opencode/plugin/; OpenCode does "
+                   "not document what a plugin crash does to the call: the plugin blocks on every failure it can see")
+    p.notes.append("OpenCode has no sandbox: sandbox.* of the policy is not compiled for it")
+    return _SHIM, p.notes
+
+
+COMPILERS = {"claude": claude, "codex": codex, "gemini": gemini, "opencode": opencode}
+TEXT_HARNESSES = ("opencode",)

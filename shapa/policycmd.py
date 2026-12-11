@@ -254,17 +254,26 @@ def cmd_set(args, cwd) -> int:
 def cmd_compile(args, cwd) -> int:
     if args.out:
         refuse_unless_operator()  # harness settings are the operator's, like the policy itself
-    source = args.out or args.base
-    base = policycompile.read_settings(source) if source else None
     kwargs = {"device": args.device} if args.device else {}
-    settings, notes = policycompile.COMPILERS[args.harness](policy.load(cwd), base, **kwargs)
+    text_kind = args.harness in policycompile.TEXT_HARNESSES
+    if args.toml and args.harness != "codex":
+        raise CommandError("--toml is for codex: its sandbox is lines of config.toml")
+    if args.toml:
+        text, notes = policycompile.codex_toml(policy.load(cwd), **kwargs)
+    else:
+        source = None if text_kind else (args.out or args.base)
+        base = policycompile.read_settings(source) if source else None
+        settings, notes = policycompile.COMPILERS[args.harness](policy.load(cwd), base, **kwargs)
+        text = settings if text_kind else json.dumps(settings, indent=2) + "\n"
     for note in notes:
         print(f"note: {note}", file=sys.stderr)
+    if args.out and args.toml:
+        raise CommandError("the config.toml fragment is printed, not written: merge it by hand")
     if args.out:
-        changed = policycompile.write_settings(args.out, settings)
+        changed = policycompile.write_text(args.out, text)
         print(f"{'wrote' if changed else 'unchanged'} {args.out}")
     else:
-        print(json.dumps(settings, indent=2))
+        print(text, end="")
     return 0
 
 
@@ -287,6 +296,7 @@ def run(argv: list[str], cwd=None) -> int:
     k.add_argument("harness", choices=sorted(policycompile.COMPILERS))
     k.add_argument("--out", help="merge into this settings file (the operator's: needs a terminal); default: print")
     k.add_argument("--base", help="when printing, merge into a copy of this settings file")
+    k.add_argument("--toml", action="store_true", help="codex: print the config.toml lines for the sandbox")
     k.add_argument("--device", help="the policy's device name for this harness (default: the harness)")
     args = p.parse_args(argv)
     here = Path(cwd if cwd is not None else Path.cwd())

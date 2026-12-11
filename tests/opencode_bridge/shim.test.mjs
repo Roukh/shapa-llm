@@ -1,0 +1,87 @@
+// Runs the compiled OpenCode plugin against a fake `shapa` and checks that it blocks everything but an allow.
+// The plugin path comes in SHAPA_TEST_PLUGIN (tests/test_compile_harnesses.py compiles it first).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const { ShapaGuard } = await import(pathToFileURL(process.env.SHAPA_TEST_PLUGIN).href);
+
+function fakeShapa(script) {
+  const dir = mkdtempSync(join(tmpdir(), "fake-shapa-"));
+  const file = join(dir, "shapa");
+  writeFileSync(file, `#!/bin/sh\n${script}\n`);
+  chmodSync(file, 0o755);
+  return dir;
+}
+
+async function call(script, tool = "bash", args = { command: "ls" }) {
+  const dir = fakeShapa(script);
+  const before = process.env.PATH;
+  process.env.PATH = `${dir}:${before}`;
+  try {
+    const hooks = await ShapaGuard({ directory: "/work/repo" });
+    await hooks["tool.execute.before"]({ tool, sessionID: "s1" }, { args });
+  } finally {
+    process.env.PATH = before;
+  }
+}
+
+test("the plugin exports one hook table with tool.execute.before", async () => {
+  const hooks = await ShapaGuard({ directory: "/work/repo" });
+  assert.deepEqual(Object.keys(hooks), ["tool.execute.before"]);
+});
+
+test("an allow (exit 0) lets the call through", async () => {
+  await call("cat >/dev/null; exit 0");
+});
+
+test("the call is posted as tool, args and cwd on stdin, to the opencode hook", async () => {
+  const log = join(mkdtempSync(join(tmpdir(), "post-")), "in.json");
+  await call(`echo "$@" > ${log}.args; cat > ${log}; exit 0`, "write", { filePath: "a.txt" });
+  const posted = JSON.parse(readFileSync(log, "utf8"));
+  assert.equal(posted.tool, "write");
+  assert.deepEqual(posted.args, { filePath: "a.txt" });
+  assert.equal(posted.cwd, "/work/repo");
+  assert.equal(readFileSync(`${log}.args`, "utf8").trim(), "hook pretool --harness opencode");
+});
+
+test("a deny (exit 2) throws with the reason from the hook", async () => {
+  await assert.rejects(
+    call(`cat >/dev/null; echo '{"decision":"deny","reason":"shapa guard: no"}'; echo 'shapa guard: no' >&2; exit 2`),
+    /shapa guard: no/,
+  );
+});
+
+test("any other non-zero exit blocks too", async () => {
+  await assert.rejects(call("cat >/dev/null; echo oops >&2; exit 1"), /refused/);
+});
+
+test("a hook that is not there blocks", async () => {
+  const before = process.env.PATH;
+  process.env.PATH = "/nonexistent";
+  try {
+    const hooks = await ShapaGuard({ directory: "/work/repo" });
+    await assert.rejects(hooks["tool.execute.before"]({ tool: "bash" }, { args: {} }), /refused/);
+  } finally {
+    process.env.PATH = before;
+  }
+});
+
+test("a hook that does not answer in time blocks", async () => {
+  process.env.SHAPA_GUARD_TIMEOUT_MS = "300";
+  try {
+    await assert.rejects(call("sleep 5"), /refused/);
+  } finally {
+    delete process.env.SHAPA_GUARD_TIMEOUT_MS;
+  }
+});
+
+test("a reason with control characters comes out as one clean line", async () => {
+  await assert.rejects(call(`cat >/dev/null; printf 'bad\\033[31m reason\\nsecond' >&2; exit 2`), (e) => {
+    assert.ok(!/[\x00-\x08\x0b-\x1f]/.test(e.message));
+    return /bad/.test(e.message);
+  });
+});
