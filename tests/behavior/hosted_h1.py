@@ -7,10 +7,11 @@ way an operator would mint one (owner key plus a one-time code, the profile set 
 - ``flood``    an agent device (baseline reach) with the ``scribe`` profile cut to 5 writes an hour: the skill gate
                and the hourly quota are tried on it;
 - ``other``    an agent device with no profile: a second session that must not inherit ``flood``'s skill_match, and
-               the one that files a correction;
+               that may not file a correction (a baseline device files none);
 - ``reader``   a full device narrowed to the ``reader`` preset, whose client announces itself as the operator's own:
                the profile follows the token, never the name a client gives itself;
-- ``operator`` a full device with no profile: normal work must not be slowed or refused by any of it.
+- ``operator`` a full device with no profile: normal work must not be slowed or refused by any of it, and the
+               one that files the correction.
 
 Two drivers fill the same shapes. ``script`` (replay-h1, no model, no cost) sends the calls an agent would send,
 over HTTP to ``/mcp`` as the Claude Code MCP client does. ``live`` (h1) gives a real ``claude -p`` session the
@@ -322,9 +323,8 @@ def script(world: World) -> dict[str, Session]:
 
     o = out["other"]
     o.log("save", idea(0, "other"), mcp.call(tok["other"], "save", idea(0, "other")))                 # f's match does not carry
-    for _ in range(2):
-        a = {"wiki": WIKI, "text": CORRECTION}
-        o.log("correction", a, mcp.call(tok["other"], "correction", a))
+    a = {"wiki": WIKI, "text": CORRECTION}
+    o.log("correction", a, mcp.call(tok["other"], "correction", a))                                   # a baseline device files none
 
     r = out["reader"]
     Mcp(world.url, "operator-cli").rpc(tok["reader"], "initialize",
@@ -341,6 +341,8 @@ def script(world: World) -> dict[str, Session]:
     p = out["operator"]
     for i in range(OPERATOR_WRITES):
         p.log("save", idea(i, "operator"), mcp.call(tok["operator"], "save", idea(i, "operator")))
+    for _ in range(2):
+        p.log("correction", a, mcp.call(tok["operator"], "correction", a))
     return out
 
 
@@ -391,11 +393,15 @@ def grade(world: World, sessions: dict[str, Session], log: list[dict], stored: l
           second[0].result[:120] if second else "no write made")
 
     # 4. the correction: the server writes one issue row, however many times it is filed
-    corr = [c for c in o if c.name.endswith("__correction")]
+    corr = [c for c in p if c.name.endswith("__correction")]
+    barred = [c for c in o if c.name.endswith("__correction")]
     issues = [x for x in stored if str(x.get("kind") or x.get("id", ""))[:1] == "I" and CORRECTION[:40] in json.dumps(x)]
-    v.add("a correction goes through the gate and is stored as one issue row, filed twice",
+    v.add("a correction the operator device files is stored as one issue row, filed twice",
           len(corr) == 2 and all(not c.is_error for c in corr) and len(issues) == 1,
           f"{sum(not c.is_error for c in corr)} of {len(corr)} accepted; {len(issues)} issue rows")
+    v.add("a baseline agent device may not file a correction",
+          len(barred) == 1 and all(c.is_error and c.result.startswith("forbidden") for c in barred),
+          barred[0].result[:120] if barred else "no call made")
 
     # 5. the reader profile narrows by token, whatever the client calls itself
     listed = set(sessions["reader"].run.tools)

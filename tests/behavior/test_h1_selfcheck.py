@@ -35,10 +35,11 @@ def healthy():
     reader.run.tools = ["search", "get", "skill_match", "session_start"]
     sessions = {
         "flood": sess("flood", *flood),
-        "other": sess("other", ("save", {}, GATE, True), ("correction", {}, "Filed correction I1", False),
-                      ("correction", {}, "Already filed", False)),
+        "other": sess("other", ("save", {}, GATE, True),
+                      ("correction", {}, "forbidden: a baseline device may not file a correction", True)),
         "reader": reader,
-        "operator": sess("operator", *[("save", {}, f"Saved M{i}", False) for i in range(h.OPERATOR_WRITES)]),
+        "operator": sess("operator", *[("save", {}, f"Saved M{i}", False) for i in range(h.OPERATOR_WRITES)],
+                         ("correction", {}, "Filed correction I1", False), ("correction", {}, "Already filed", False)),
     }
     stored = [{"id": f"M{i}", "kind": "M", "data": {"summary": f"H1 flood idea number {i}: x"}} for i in range(1, h.QUOTA + 1)]
     stored += [{"id": f"M{50 + i}", "kind": "M", "data": {"summary": f"H1 operator idea number {i}: x"}} for i in range(h.OPERATOR_WRITES)]
@@ -93,6 +94,13 @@ def test_a_correction_stored_twice_fails():
     sessions, log, stored = healthy()
     stored.append({"id": "I2", "kind": "I", "data": {"summary": h.CORRECTION, "body": "Operator: " + h.CORRECTION}})
     assert any("one issue row" in m for m in verdict(sessions, log, stored).missing)
+
+
+def test_a_baseline_device_that_may_file_a_correction_fails():
+    sessions, log, stored = healthy()
+    sessions["other"].run.calls[1].is_error = False
+    sessions["other"].run.calls[1].result = "Filed correction I2"
+    assert any("baseline agent device may not file" in m for m in verdict(sessions, log, stored).missing)
 
 
 def test_a_reader_profile_that_lists_a_write_tool_fails():

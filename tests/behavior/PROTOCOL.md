@@ -122,7 +122,8 @@ every 30 seconds, so a run takes about 50 seconds.
 
 The replay checks, from the rows the Worker holds and its `/admin/calls` log: a write before `skill_match` is refused
 and stores nothing; exactly 5 of 12 writes by a device capped at 5 an hour go through and each refusal names the cap; a
-second agent device does not inherit the first one's `skill_match`; a correction filed twice is one issue row; a
+second agent device does not inherit the first one's `skill_match`; a baseline agent device is refused a correction, and one
+the operator device files twice is one issue row; a
 `reader`-profile device lists no write tool although its client names itself the operator's CLI, is refused by name and
 over REST, and still reads; the operator's own device writes twelve ideas with no gate and no cap; the call log agrees with
 what each agent was told and holds no token. The live `h1` gives one real session the capped device's token as an HTTP MCP
