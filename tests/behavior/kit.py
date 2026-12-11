@@ -111,6 +111,7 @@ class Sandbox:
             "SHAPA_REMOTE_DIR": str(self.home / "remote"),
             "SHAPA_SKILLS_DIR": str(self.skills_dir),
             "SHAPA_UPKEEP": "0",
+            "SHAPA_CLASSIFY_MODEL": "0",     # a replay never makes a model call
             "SHAPA_LEARNING": "1",
             "SHAPA_INLINE_SNAPSHOT": "1",
             "PYTHONPATH": str(self.code),

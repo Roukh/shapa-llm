@@ -168,12 +168,17 @@ function planSupersede(repo: Repo, d: Device, wiki: string, text: string, refs: 
   return olds;
 }
 
+const BASELINE_EDIT_EVENT = "baseline_edit";
+const hourAgo = (): string => new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+
 /** An agent device's baseline changes in the last hour (the stage-0 rules it wrote or edited, and the ones it retired), with
  *  `adding` more, stay under AGENT_BASELINE_PER_HOUR: the operator's baseline is never taken apart quickly, whatever the
  *  survivor-age rule leaves open. */
 function agentBaselineBudget(repo: Repo, d: Device, adding: number): void {
-  const since = new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
-  const n = Number(
+  const since = hourAgo();
+  // each further edit of a rule this device already touched in the hour is one event (the rows below count a rule once)
+  const edits = Number(repo.raw.sql.exec(`SELECT COUNT(*) AS n FROM device_events WHERE device = ? AND event = ? AND ts >= ?`, d.id, BASELINE_EDIT_EVENT, since).one()["n"]);
+  const n = edits + Number(
     repo.raw.sql
       .exec(
         `SELECT COUNT(*) AS n FROM records WHERE wiki = 'global' AND kind = 'R' AND device = ? AND updated >= ?
@@ -325,6 +330,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   if (kind === "R" && hasBaseline(tags)) {
     const over = budgetProblem(repo, wiki, n, olds.map((o) => o.id));
     if (over) fail("invalid", over);
+    if (isAgent(d) && !olds.some((o) => hasBaseline(o.tags))) agentBaselineBudget(repo, d, 1);   // a supersede of stage 0 counted itself
   }
   const saved = repo.save(wiki, n, d.name, existing);
   // A lesson is filed into a skill only from the operator's own writers: never from a baseline device.
@@ -499,10 +505,21 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
   };
   if (contentKey({ ...next, updated: rec.updated }) === contentKey(norm(rec)) && alias === rec.alias) return { record: toWire(rec), unchanged: true };
   if (editsBaseline) {
-    // The same limits as a stage-0 supersede: the baseline budget (this rule's old text leaves it) and the hourly count.
+    // The same limits as a stage-0 supersede: the same subject and not the opposite (an inverted rule is a conflict for the
+    // operator), the baseline budget (this rule's old text leaves it) and the hourly count, which counts every edit.
+    const was = String(rec.data["summary"] ?? "");
+    const wasBody = String(rec.data["body"] ?? "");
+    const nowSummary = String(next.data["summary"] ?? "");
+    const nowBody = String(next.data["body"] ?? "");
+    if ((nowSummary !== was || nowBody !== wasBody) && !sameSubject(nowSummary !== was ? nowSummary : nowBody, was, wasBody)) {
+      fail("invalid", `${rec.id} is baseline (stage 0): an edit keeps its subject and never turns it around or replaces it with another; the operator rewrites it`);
+    }
     agentBaselineBudget(repo, d, 1);
     const over = budgetProblem(repo, wiki, next);
     if (over) fail("invalid", over);
+    if (rec.device === d.name && String(rec.updated) >= hourAgo()) {
+      repo.raw.sql.exec(`INSERT INTO device_events (ts, device, event, detail) VALUES (?, ?, ?, ?)`, nowIso(), d.id, BASELINE_EDIT_EVENT, rec.id);
+    }
   }
   const done =(r: Patched): Patched => (warnings.length ? { ...r, warnings } : r);
   if (k === "D") {

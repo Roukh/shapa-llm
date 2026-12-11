@@ -262,3 +262,27 @@ def test_the_cli_reports_a_line_per_change_and_unclear_and_supports_json_and_dry
     assert w["changes"][0]["id"] == ok and w["changes"][0]["added"] == ["action:deploy"] and w["unclear"][0]["id"] == vague
     assert action_of(wikis.conn(wikis.global_wiki), ok) == "deploy"
     assert json.loads(cli("--scope", "global", "--json"))["wikis"][0]["changes"] == []
+
+
+# --- the learning loop's own sections are not the rule (review B2) ---------------------------------------------------
+
+BOILERPLATE = ("Why: the operator asked for it, with sources and evidence of the documentation.\n"
+               "Also: cite the sources; read the docs.\n"
+               "Evidence:\n- I12 my-repo 2026-12-01: research the evidence, compare sources, browse the docs")
+
+
+def test_evidence_why_and_also_sections_are_not_scored(g):
+    plain, _ = db.add_row(g, "R", "Keep the core engine small", BOILERPLATE)
+    rep = classify.classify_conn(g, "global", None, vectors=False)
+    assert action_of(g, plain) is None and any(u.id == plain for u in rep.unclear), "the boilerplate steered the action"
+    real, _ = db.add_row(g, "R", "Deploy to staging before production", "Why: safety.\nEvidence:\n- I1 repo 2026-12-01: research sources\n\n"
+                                                                    "Keep a rollback ready for every release to production.")
+    classify.classify_conn(g, "global", None, vectors=False)
+    assert action_of(g, real) == "deploy"          # the part of the body outside the sections still counts
+
+
+def test_a_principle_body_with_evidence_lines_keeps_its_action_by_the_summary(g):
+    rid, _ = db.add_row(g, "R", "Write a failing test first, then make the unit tests pass; keep the suite green", BOILERPLATE,
+                        tags=["principle"], privileged=True, source="learn")
+    classify.classify_conn(g, "global", None, vectors=False)
+    assert action_of(g, rid) == "test"

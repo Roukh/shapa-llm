@@ -469,3 +469,18 @@ def test_the_skill_list_page_size_matches_the_worker():
     from shapa import skills
 
     assert _number("LIST_PAGE_CHARS") == skills.LIST_PAGE_CHARS
+
+
+def test_the_scope_heading_the_unscoped_line_and_the_note_name_one_tool_alike_on_both_sides():
+    from shapa import mcp, scope
+
+    consts = _consts()
+    assert consts["SCOPE_HEADING"] == scope.HEADING
+    assert consts["UNSCOPED_NOTE"] == bootstrap.UNSCOPED_NOTE.replace("{{", "{").replace("}}", "}")
+    assert consts["SCOPE_NOTE"] == bootstrap.SCOPE_NOTE
+    # one name for the tool on both sides, and in every sentence that tells an agent to call it
+    assert "scope_load" in "".join(t["name"] for t in mcp.TOOLS if t["name"] == "scope_load")
+    for text in (bootstrap.SCOPE_NOTE, bootstrap.UNSCOPED_NOTE, consts["RELOAD_LINE"]):
+        assert "scope_load" in text
+    assert "wiki" in bootstrap.SCOPE_NOTE and "wiki" in consts["RELOAD_LINE"] and "summary of your context" in bootstrap.SCOPE_NOTE
+    assert "operator's rules" not in scope.HEADING and "written by an agent" in scope.HEADING

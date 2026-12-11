@@ -943,6 +943,20 @@ def takes_scope(letter: str, tags=()) -> bool:
     return takes_stage(letter, tags)
 
 
+#: The longest device name an agent label shows (the hosted `AGENT_LABEL_MAX`).
+AGENT_LABEL_MAX = 24
+
+
+def agent_label(source) -> str:
+    """The label that opens the text of a record an agent wrote (its ``source`` is ``agent:NAME``): the name is cut to letters,
+    digits and ``._-`` so it can neither break the JSON nor pass for text. "" for any other source."""
+    source = str(source or "")
+    if not source.startswith(AGENT_SOURCE_PREFIX):
+        return ""
+    name = re.sub(r"[^A-Za-z0-9._-]", "", source[len(AGENT_SOURCE_PREFIX):])[:AGENT_LABEL_MAX] or "device"
+    return f"[{AGENT_SOURCE_PREFIX}{name}] "
+
+
 def scope_tags_of(tags) -> dict[str, list[str]]:
     """The values of each scope family a tag list carries: ``{"action": [...], "service": [...], "folder": [...]}``
     (well-formed values only, sorted, no duplicates)."""

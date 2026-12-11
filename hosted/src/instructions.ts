@@ -17,6 +17,7 @@ import { ledgerTree } from "./ledger.js";
 import { readNodes, sameGroup } from "./nodes.js";
 import { AGENT_SOURCE_PREFIX, LIMITS, NORTHSTAR_MAX, oneLine, type Data } from "./records.js";
 import { redact } from "./redact.js";
+import { unscopedCount } from "./scopeload.js";
 import type { Repo } from "./repo.js";
 import { matchTask } from "./skills.js";
 import { STAGE_MAX, stageOf } from "./tags.js";
@@ -33,9 +34,11 @@ export const SKILL_GATE =
  *  agent when to ask for it. The local engine prints the first two alike (`bootstrap.RELOAD_HEAD`, `RELOAD_SKILLS`; tests/test_parity.py). */
 export const RELOAD_HEAD = "RELOAD ({trigger}): the standing rules and focus below are loaded again because your context changed; apply them to the work in front of you without being asked.";
 /** The fixed line that says how everything but the stage-0 rules is loaded. The local engine prints the same (`bootstrap.SCOPE_NOTE`; tests/test_parity.py). */
-export const SCOPE_NOTE = "SCOPED LOAD: only the stage-0 rules are above. The other rules, memories, skills and workflows load in full by scope: call `scope_load` {action, service, folder} when you start a task or enter a folder (a hook may also add them when a tool call touches one).";
+export const SCOPE_NOTE = "SCOPED LOAD: only the stage-0 rules are above. The other rules, memories, skills and workflows load in full by scope: at each new task, after any summary of your context, and when you enter a folder, call `scope_load` {wiki, action, service, folder} (a hook may also add them when a tool call touches one).";
+/** One line when records carry no scope tag: no scoped load brings them (`bootstrap.UNSCOPED_NOTE`; tests/test_parity.py). */
+export const UNSCOPED_NOTE = "UNSCOPED: {n} rules, memories, skills and workflows carry no action, service or folder tag, so no scoped load brings them: list them with `scope_load` {unscoped: true} (shapa scope load --unscoped); `shapa classify` tags them.";
 export const RELOAD_SKILLS = "SKILLS FOR THIS TASK (invoke each through the skill tool before other work): {names}";
-export const RELOAD_LINE = "RELOAD: at the start of every new task, and after any compaction or summary of your context, call `session_start` {reload: true, wiki, text: the task} and follow what it returns.";
+export const RELOAD_LINE = "RELOAD: at the start of every new task, and after any compaction or summary of your context, call `session_start` {reload: true, wiki, text: the task} and follow what it returns, then call `scope_load` {wiki, action, service, folder} for the work you are about to do.";
 /** The most characters of one reload: lean, so it is cheap to ask for at every task. */
 export const RELOAD_BUDGET = 5000;
 export const RELOAD_TRIGGERS = ["task", "compact"] as const;
@@ -319,6 +322,10 @@ export function composeInstructions(
   const write = baseline ? WRITE_BASELINE : WRITE_FULL;
   const visible = repo.wikis().filter((w) => wikiAllowed(d, w.key) && (opts.wiki === undefined || w.key === opts.wiki || w.key === "global"));
   const hasGlobal = visible.some((w) => w.key === "global");
+  // records no scope brings: a count the start prints, so nothing is silently missing
+  const counts = visible.map((w) => unscopedCount(repo, w.key));
+  const unscoped = counts.reduce((n, c) => n + c.n, 0);
+  const unscopedLine = unscoped > 0 ? `${UNSCOPED_NOTE.replace("{n}", `${unscoped}${counts.every((c) => c.exact) ? "" : "+"}`)}\n` : "";
 
   // A reload is the lean text: the focus, the rules a task needs (stage 0, principles, this repo's, the project's own), the names
   // of the skills the task text matches, the gate and the write-back line. It is logged by the store with `loaded`.
@@ -328,8 +335,8 @@ export function composeInstructions(
   const parts: string[] = [];
   const head = reload ? `${RELOAD_HEAD.replace("{trigger}", reload)}\n\n${section("PRECEDENCE", PRECEDENCE)}` : section("PRECEDENCE", PRECEDENCE);
   const tail = reload
-    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${SCOPE_NOTE}\n${SKILL_GATE}\n${write}`
-    : `${RELOAD_LINE}\n${SCOPE_NOTE}\n${SKILL_GATE}\n${write}`;
+    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${write}`
+    : `${RELOAD_LINE}\n${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${write}`;
   let room = budget - head.length - tail.length - 8;
   // Each section gets a share of what is left after the fixed text, so one long note cannot
   // starve the focus and the mempm (they keep at least a fifth).

@@ -651,9 +651,9 @@ def tool_scope(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
         page = int(args.get("page") or 1)
     except (TypeError, ValueError):
         return {"error": "page is a number, 1 upward"}
-    scopes = scope.Scopes(many("action"), many("service"), many("folder"))
+    scopes = scope.Scopes(many("action"), many("service"), many("folder"), args.get("unscoped") is True)
     if not scope.valid(scopes):
-        return {"error": f"name at least one scope: action (one of {', '.join(scope.db.ACTIONS)}), service or folder"}
+        return {"error": f"name at least one scope: action (one of {', '.join(scope.db.ACTIONS)}), service or folder, or unscoped: true"}
     return scope.load(config.wiki_roots(args.get("root") or cwd), scopes, page)
 
 
@@ -908,7 +908,7 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], str | None], dict[str, Any]]] = {
     "skill": tool_skill,
     "skill_match": tool_skill_match,
     "workflow": tool_workflow,
-    "scope": tool_scope,
+    "scope_load": tool_scope,
     "serial": tool_serial,
     "reload": tool_reload,
     "partition": tool_partition,
@@ -1189,14 +1189,15 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "scope",
+        "name": "scope_load",
         "description": (
-            "The operator's rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut: "
+            "Rules, memories, skills and workflows tagged for what you are doing, IN FULL and none cut (one marked [agent:NAME] was written by an agent): "
             "`action` (build, review, test, deploy, commit, research, write, plan), `service` (a service folder) and `folder` "
             "(a repo-relative path; its parent folders are not added, name each) load the records tagged for them from the "
             "global and this repo's wiki. The result is paged: `pages` says how many, `page` picks one, and a `SCOPE MORE` line "
             "in the text names the next call. Call it when you start on an action or enter a folder, and for the next page; "
-            "a harness with hooks delivers it by itself."
+            "a harness with hooks delivers it by itself. `unscoped: true` lists the records that carry no scope tag, which no "
+            "scope brings."
         ),
         "inputSchema": {
             "type": "object",
@@ -1204,6 +1205,7 @@ TOOLS: list[dict[str, Any]] = [
                 "action": {"type": ["string", "array"], "items": {"type": "string", "enum": ["build", "review", "test", "deploy", "commit", "research", "write", "plan"]}},
                 "service": {"type": ["string", "array"], "items": {"type": "string"}},
                 "folder": {"type": ["string", "array"], "items": {"type": "string"}},
+                "unscoped": {"type": "boolean"},
                 "page": {"type": "integer"}, "root": {"type": "string"},
             },
         },

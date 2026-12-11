@@ -874,10 +874,12 @@ describe("agent device: the 6,000-character baseline", () => {
     const name = `budget-${k}`.toLowerCase();
     const v1 = uniqId("D");
     expect((await sync(op, "global", { ops: [put(skillDoc(v1, name, 1, "active", ["stage:0"], "old description", "old text"))] })).status).toBe(200);
-    // fill it with agent rules until the first refusal
+    // fill it with agent rules until the first refusal; one device is held to the hourly baseline cap, so a new one every ten
     let refused: { status: number; body: { error: { message: string } } } | null = null;
-    for (let i = 0; i < 60 && !refused; i++) {
-      const r = await create(agent, "global", { type: "rule", summary: `Fill ${i} ${k}`.padEnd(160, "f"), tags: ["stage:0"] });
+    let filler = agent;
+    for (let i = 0; i < 80 && !refused; i++) {
+      if (i > 0 && i % 10 === 0) filler = await agentToken();
+      const r = await create(filler, "global", { type: "rule", summary: `Fill ${i} ${k} ${Array.from({ length: 24 }, (_, j) => `w${i}x${j}z`).join(" ")}`, tags: ["stage:0"] });
       if (r.status === 400) refused = r;
       else expect(r.status).toBe(201);
     }

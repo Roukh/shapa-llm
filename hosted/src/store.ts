@@ -523,7 +523,7 @@ export class ShapaStore extends DurableObject<Env> {
   }
 
   /** The records tagged for an action, service or folder, in full, one page at a time. Every device, through its own view. */
-  scopeLoad(cred: Cred, wiki: string, scopes: scopeload.Scopes, page = 1): Out<scopeload.ScopeLoad> {
+  scopeLoad(cred: Cred, wiki: string | undefined, scopes: scopeload.Scopes, page = 1): Out<scopeload.ScopeLoad> {
     return this.act(cred, (repo, d) => scopeload.loadScope(repo, d, wiki, scopes, page));
   }
 

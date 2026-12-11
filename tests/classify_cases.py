@@ -72,7 +72,7 @@ CASES = [
     ("rule", "Decide with data", None),
     ("rule", "When asked how to improve something, answer concretely", None),
     ("rule", "Ask before pushing; a push needs a go", None),
-    ("memory", "Roukh prefers dark mode", None),
+    ("memory", "The team prefers dark mode", None),
     ("rule", "Test the deploy", None),
     ("rule", "Close every task with a summary", None),
     ("rule", "Do not guess", None),
