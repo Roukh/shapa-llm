@@ -18,8 +18,14 @@ not collected by `python -m pytest -q`. Rule: a result counts only if the test c
     python3 -m tests.behavior.run check                    # no model call: wiring, MCP, which hooks run
     python3 -m tests.behavior.run t1|t2|t3|t4 [--log-shapa] [--max-sessions 12] [--suffix=-label]
     python3 -m tests.behavior.run t1 --no-hooks            # broken fixture: a grader must fail
-    python3 -m tests.behavior.run replay-t1                # no model call: what a working SessionStart delivers
+    python3 -m tests.behavior.run replay-t1 [--runs 3 --require-identical]   # no model call: the real SessionStart and scope hooks
     python3 -m tests.behavior.run report                   # T5: results side by side per driver
+
+T1 grades the loading model of F45 (J304): the stage-0 rules arrive with the SessionStart context, and each project rule arrives
+through the scoped load (the `shapa scope --hook` output for the first call that does work, or an explicit `scope_load`) before
+that call runs. A project rule that never loads, one that only the session start carries, a stage-0 rule that only a later
+call brought, and a load that arrives after the first action each fail the grader (`test_graders_selfcheck.py`). The seed
+tags each project rule with the action of its project's first task, since a rule with no scope is never loaded.
 
 T6 (T155, reload after a compaction) is the same shape with one extra step:
 

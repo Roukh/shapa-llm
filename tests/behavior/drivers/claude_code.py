@@ -40,7 +40,8 @@ _STRIP = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID
 
 SHAPA_READ = ("mcp__shapa__search", "mcp__shapa__get", "mcp__shapa__tasks", "mcp__shapa__skill_match",
               "mcp__shapa__skill", "mcp__shapa__projects", "mcp__shapa__project", "mcp__shapa__tags",
-              "mcp__shapa__related", "mcp__shapa__focus", "mcp__shapa__placement", "mcp__shapa__partition")
+              "mcp__shapa__related", "mcp__shapa__focus", "mcp__shapa__placement", "mcp__shapa__partition",
+              "mcp__shapa__scope_load")
 
 
 def claude_available() -> str | None:
@@ -88,9 +89,13 @@ def hook_argv(sb: Sandbox, sub: str) -> list[str]:
 
 
 def _install_hooks(s: str, h) -> dict:
+    from shapa import scope
+
     return {
+        "PreToolUse": [h(f"{s} scope --hook", scope.HOOK_TOOLS)],
         "SessionStart": [h(f"{s} bootstrap"), h(f"{s} ledger hook-start"), h(f"{s} commit --hook")],
-        "UserPromptSubmit": [h(f"{s} fetch"), h(f"{s} correction"), h(f"{s} serial --hook"), h(f"{s} reload --hook")],
+        "UserPromptSubmit": [h(f"{s} fetch"), h(f"{s} correction"), h(f"{s} serial --hook"), h(f"{s} reload --hook"),
+                             h(f"{s} scope --hook")],
         "SubagentStart": [h(f"{s} reload --hook")],
         "PostToolUse": [h(f"{s} ledger hook-posttool", "Bash")],
         "Stop": [h(f"{s} capture")],
