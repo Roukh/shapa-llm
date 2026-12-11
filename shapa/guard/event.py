@@ -49,6 +49,7 @@ class Event:
     patch: str | None = None     # write kind: an apply_patch envelope
     session: str = ""
     protected: tuple[str, ...] = ()  # files no write may touch, resolved
+    search: tuple | None = None  # search kind: (the directory it walks, the name patterns that narrow it)
 
 
 # Tool name (lower case) -> kind, per harness. Lower case because OpenCode names tools in lower case and the
@@ -153,6 +154,17 @@ def _workdir(data: dict, cwd: str) -> str:
     return cwd
 
 
+def _search_dir(data: dict, cwd: str) -> str:
+    """The directory a search or glob call walks: its ``path`` or ``dir_path``, else where it runs."""
+    for key in ("path", "dir_path", "directory"):
+        value = data.get(key)
+        if value is None:
+            continue
+        value = os.path.expanduser(_text(value, key))
+        return value if os.path.isabs(value) else str(Path(cwd) / value)
+    return cwd
+
+
 def default_roots(cwd: str) -> tuple[str, ...]:
     """The directory the session was launched in. Claude Code pins ``CLAUDE_PROJECT_DIR`` to it, so a later
     ``cd`` cannot move the boundary; ``SHAPA_PROJECT_DIR`` is the same pin for a harness that sets nothing of
@@ -214,6 +226,10 @@ def _normalize(harness: str, payload) -> Event:
         if not all(paths):
             raise Malformed("write call with an empty path")
         return Event(harness, name, "write", cwd, default_roots(cwd), paths=paths, patch=patch, session=session)
-    keys = READ_PATH_KEYS + READ_GLOB_KEYS + (("pattern",) if name.lower() in GLOB_TOOLS else ())
+    glob_tool = name.lower() in GLOB_TOOLS
+    keys = READ_PATH_KEYS + READ_GLOB_KEYS + (("pattern",) if glob_tool else ())
+    search = None
+    if kind == "search":
+        search = (_search_dir(data, cwd), _names(data, READ_GLOB_KEYS + (("pattern",) if glob_tool else ())))
     return Event(harness, name, kind, cwd, default_roots(cwd), paths=_names(data, keys) if kind in ("read", "search") else (),
-                 session=session)
+                 session=session, search=search)

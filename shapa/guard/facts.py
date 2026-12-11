@@ -19,6 +19,8 @@ KNOWN: dict[str, tuple[str, ...]] = {
     "file.patch_unreadable": ("detail",),
     "secret.access": ("via", "arg", "why"),
     "secret.dynamic": ("via", "arg"),
+    "secret.walk": ("via", "path", "why"),
+    "secret.names_unknown": ("via", "why"),
     "shell.write": ("path", "raw", "via", "create", "recursive", "root_delete", "protected"),
     "shell.dynamic_write": ("raw", "via", "why"),
     "shell.dynamic_command": ("raw",),

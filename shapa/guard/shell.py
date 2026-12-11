@@ -22,12 +22,14 @@ import shlex
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from shapa.guard.args import has_long, has_short, is_short, operands_of, option_values
 from shapa.guard.event import PATCH_START, Event
 from shapa.guard.facts import Budget, Fact, inside
 from shapa.guard.files import analyze as _analyze_files
 from shapa.guard.packs import PackError
 from shapa.guard.scope import is_protected
 from shapa.guard.secrets import ARG_PIECE_RE, Secrets, expand_braces as expand_secret_braces, target_fact
+from shapa.guard.walkers import Walkers
 
 MAX_DEPTH = 6          # nested shell -c, eval, $( ) and find -exec levels
 MAX_SEGMENTS = 20000   # commands read in one call
@@ -264,85 +266,6 @@ def expand_braces(text: str, limit: int = MAX_BRACE) -> list[str]:
     return results[:limit]
 
 
-# --- argument readers (GNU option conventions) -------------------------------------------------------------------
-
-def is_short(arg: str) -> bool:
-    return arg.startswith("-") and not arg.startswith("--") and len(arg) > 1
-
-
-def has_short(args, wanted: str, value_letters: str = "") -> bool:
-    """Some short-option cluster holds one of ``wanted``, before any letter that takes a value."""
-    for arg in args:
-        if arg == "--":
-            break
-        if is_short(arg):
-            for char in arg[1:]:
-                if char in value_letters:
-                    break
-                if char in wanted:
-                    return True
-    return False
-
-
-def has_long(args, full: str, minimum: int = 3) -> bool:
-    for arg in args:
-        if arg == "--":
-            break
-        if arg.startswith("--"):
-            option = arg[2:].partition("=")[0]
-            if len(option) >= minimum and full.startswith(option):
-                return True
-    return False
-
-
-def operands_of(args, value_letters: str = "") -> list:
-    """What is neither an option nor an option's value; ``--`` ends the options."""
-    operands, index, done = [], 0, False
-    while index < len(args):
-        arg = args[index]
-        index += 1
-        if done or arg == "-" or not arg.startswith("-"):
-            operands.append(arg)
-        elif arg == "--":
-            done = True
-        elif is_short(arg):
-            for position, char in enumerate(arg[1:], 1):
-                if char in value_letters:
-                    index += 1 if position == len(arg) - 1 else 0
-                    break
-    return operands
-
-
-def option_values(args, wanted_short: str, wanted_long, value_letters: str) -> list:
-    """The values of ``-oVALUE``, ``-o VALUE``, ``--output=VALUE``, ``--output VALUE`` for the named options (a
-    long name by any unique prefix of three letters or more). A short cluster is read up to the first letter
-    that takes a value."""
-    values, index = [], 0
-    while index < len(args):
-        arg = args[index]
-        index += 1
-        if arg == "--":
-            break
-        if arg.startswith("--"):
-            option, equals, value = arg[2:].partition("=")
-            if option in wanted_long or (len(option) >= 3 and any(full.startswith(option) for full in wanted_long)):
-                if not equals:
-                    value = args[index] if index < len(args) else ""
-                    index += 1
-                values.append(value)
-        elif is_short(arg):
-            for position, char in enumerate(arg[1:], 1):
-                if char in value_letters:
-                    value = arg[position + 1:]
-                    if not value:
-                        value = args[index] if index < len(args) else ""
-                        index += 1
-                    if char in wanted_short:
-                        values.append(value)
-                    break
-    return values
-
-
 # --- sed and awk programs ----------------------------------------------------------------------------------------
 
 def _sed_skip(script: str, i: int, delim: str) -> int:
@@ -570,6 +493,9 @@ class _Scan:
         self.sec = Secrets(budget.tables)
         self.assigned: dict[str, list[str]] = {}  # every value the command gives a variable, for the secret checks
         self.candidates = 0
+        self.walk = Walkers(self)
+        self.pending_find = None  # the find whose names the next command in a pipeline reads
+        self.pending_feed = None  # (name, args, cwd) of the command whose output the next one reads
 
     # -- facts -------------------------------------------------------------------------------------------------
 
@@ -791,7 +717,9 @@ class _Scan:
 
     def segment(self, segment: list, preceding, following, cwd, depth: int, cdpath: bool):
         words, bodies = [], []
-        heredoc = herestring = procsub = False
+        heredoc = herestring = procsub = stdin_redirected = False
+        feeding, self.pending_find = self.pending_find, None
+        fed_by, self.pending_feed = self.pending_feed, None
         index = 0
         while index < len(segment):
             value, operator = segment[index]
@@ -807,6 +735,7 @@ class _Scan:
                     index += 1
                 heredoc = heredoc or value in ("<<", "<<-")
                 herestring = herestring or value == "<<<"
+                stdin_redirected = stdin_redirected or value in ("<", "<<", "<<-", "<<<", "<&", "<>")
                 if target is None:
                     procsub = procsub or (value == "<" and index >= len(segment) and following == "(")
                     continue
@@ -824,6 +753,8 @@ class _Scan:
                 self.command(body, effective, depth + 1)
             return cwd
         name, args = t.tool(words[0]), words[1:]
+        if following == "|":
+            self.pending_feed = (name, args, effective)
         base = Path(words[0]).name
         if _dynamic(base) or (glob.has_magic(base) and base not in ("[", "[[")):
             self.facts.append(Fact("shell.dynamic_command", {"raw": words[0][:80]}))
@@ -833,6 +764,8 @@ class _Scan:
                 if ASSIGNMENT_RE.match(arg):
                     self.assign(arg)
         self.secret_args(name, words[0], args, effective)
+        self.walkers(name, args, effective, (feeding, fed_by if preceding == "|" else None), preceding,
+                     stdin_redirected, replace is not None)
         sourcing = words[0] in (".", "source")
         shellish = name in t.shells or normalize_interpreter(name) in t.interpreters
         if (shellish or sourcing) and (heredoc or herestring):
@@ -861,13 +794,27 @@ class _Scan:
                 self.targets_of(operands_of(args, "IMmCDdFVxE")[1:], effective, "perl -i", replace, True)
             return cwd
         if name == "find":
-            self.find(args, effective, depth)
+            self.find(args, effective, depth, following)
             return cwd
         if name in t.containers:
             self.container(args, effective)
             return cwd
         self.writers(name, args, effective, replace)
         return cwd
+
+    def walkers(self, name: str, args: list, cwd, feeders, preceding, stdin_redirected: bool, via_xargs: bool) -> None:
+        """The commands that read a whole directory, or take the names of what they read from standard input."""
+        walk = self.walk
+        if name in ("fd", "fdfind") and any(a in ("-x", "-X", "--exec", "--exec-batch") or a.startswith(("--exec=", "--exec-batch=", "-x", "-X"))
+                                            for a in args):
+            walk.list_file(name, "runs a command on the files it finds, which cannot be seen here; use `find -exec`, "
+                                 "which this check reads")
+        if name in self.sec.grep_family:
+            walk.grep(name, args, cwd)
+        else:
+            walk.archive_and_copy(name, args, cwd)
+        if via_xargs or walk.reads_names_from_stdin(name, args):
+            walk.reader_after_find(name, *feeders, preceding, stdin_redirected, via_xargs)
 
     def container(self, args: list, cwd) -> None:
         """A bind mount (-v SRC:DST, --volume, --mount type=bind,source=SRC) gives the container the same reach
@@ -1163,7 +1110,10 @@ class _Scan:
 
     # -- find --------------------------------------------------------------------------------------------------
 
-    def find(self, args: list, cwd, depth: int) -> None:
+    def find(self, args: list, cwd, depth: int, following=None) -> None:
+        exposure, acting = self.walk.find(args, cwd)
+        if following == "|" and not acting:
+            self.pending_find = exposure
         i = 0
         while i < len(args) and (args[i] in ("-H", "-L", "-P") or args[i].startswith("-O")):
             i += 1

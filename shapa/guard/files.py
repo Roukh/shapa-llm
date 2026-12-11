@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 
 from shapa.guard.event import Event
 from shapa.guard.facts import Budget, Fact, resolve
 from shapa.guard.scope import is_protected
 from shapa.guard.secrets import Secrets, target_fact
+from shapa.guard.walkers import Walkers
 
 PATCH_HEADER_RE = re.compile(r"\*\*\* (?:Add File|Update File|Delete File|Move to):(.*)")
 PATCH_MARKERS = ("*** Begin Patch", "*** End Patch", "*** End of File", "*** Environment ID:")
@@ -49,11 +51,22 @@ def analyze_reads(event: Event, budget: Budget) -> list[Fact]:
     secrets = Secrets(budget.tables)
     names_only = event.tool.lower() in secrets.listing_tools  # a listing shows names, a read or a search opens files
     facts = []
+    patterns = event.search[1] if event.search else ()
     for raw in event.paths:
         budget.check()
+        if raw in patterns:
+            # a search tool's glob narrows the directory it walks, so what it matches on disk is the walk's to
+            # say below; only a pattern that names a secret outright is refused here
+            if secrets.looks_like_secret(raw):
+                facts.append(Fact("secret.access", {"via": event.tool, "arg": raw[:120], "why": "by name"}))
+            continue
         found = target_fact(secrets, raw, event.cwd, event.tool, directories=not names_only)
         if found:
             facts.append(found)
+    if event.search is not None:
+        directory, patterns = event.search
+        Walkers(SimpleNamespace(sec=secrets, budget=budget, facts=facts)).search_tool(
+            event.tool, directory, patterns, contents=not names_only)
     return facts
 
 

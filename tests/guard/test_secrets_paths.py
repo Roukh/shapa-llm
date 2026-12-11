@@ -174,7 +174,7 @@ def test_the_read_grep_and_glob_tools_deny_secret_targets(world):
         ("claude", "Read", {"file_path": str(world["home"] / ".shapa" / "remote.json")}),
         ("claude", "Read", {"file_path": str(world["home"] / ".shapa" / "memory" / "note.md")}),
         ("claude", "Grep", {"pattern": ".env", "path": f"{root}/plain"}), ("claude", "Grep", {"pattern": "SECRET", "path": f"{root}/plain"}),
-        ("claude", "Grep", {"pattern": "process\\.env\\.X"}), ("claude", "Grep", {"pattern": "x", "glob": "*.py"}),
+        ("claude", "Grep", {"pattern": "process\\.env\\.X", "path": f"{root}/plain"}), ("claude", "Grep", {"pattern": "x", "glob": "*.py"}),
         ("claude", "Glob", {"pattern": "*.ts"}), ("claude", "Glob", {"pattern": "**/*.py"}), ("claude", "Glob", {"pattern": "plain/*"}),
         ("gemini", "read_file", {"file_path": "in.txt"}), ("gemini", "glob", {"pattern": "*.py"}),
         ("gemini", "list_directory", {"dir_path": str(world["home"] / ".ssh")}), ("claude", "Glob", {"pattern": "x", "path": str(world["home"] / ".ssh")}),
