@@ -1,0 +1,27 @@
+# Data the policy compilers read: which files hold secrets, which home folders hold credentials, where the
+# shapa device token is, and which files are the harness's and the policy's own settings. No rules: the guard
+# rules that use these tables are the engine's. Format: shapa/policypacks.py (the guard engine reads the same).
+
+[pack]
+name = "protect"
+version = 1
+
+# Files that hold secrets, as globs relative to a workspace.
+[tables.secret_files]
+globs = [".env", ".env.*", "**/.env", "**/.env.*", ".dev.vars", "**/.dev.vars", ".envrc", "**/*.pem", "**/*.key",
+         "**/id_rsa", "**/id_ed25519"]
+
+# Folders and files of the home directory that hold credentials.
+[tables.credential_dirs]
+home = ["~/.ssh", "~/.aws", "~/.kube", "~/.gnupg", "~/.netrc", "~/.npmrc", "~/.config/gh"]
+
+# shapa's own login: read-denied in a sandbox, never named in a write allow. The sync client reads it outside
+# the sandbox; a sandboxed agent session asks `shapa remote status` instead.
+[tables.device_token]
+home = ["~/.shapa/remote.token*"]
+
+# The policy's and the harnesses' own settings, relative to a workspace or the home directory: an agent never
+# writes them (the operator changes policy with `shapa policy set`).
+[tables.harness_settings]
+files = ["shapa.toml", ".shapa.toml", ".shapa/shapa.toml", "shapa/shapa.toml", ".claude/settings.json",
+         ".claude/settings.local.json", ".codex/config.toml", ".codex/hooks.json", "opencode.json", ".gemini/settings.json"]
