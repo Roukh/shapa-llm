@@ -81,6 +81,7 @@ PROCESS_WRAPPERS = {
 XARGS_VALUE_OPTIONS = {"-a", "-d", "-E", "-e", "-I", "-i", "-J", "-L", "-l", "-n", "-P", "-R", "-S", "-s"}
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 PYTHON_FAMILY = {"python", "ipython", "jupyter"}
+PYTHON_CODE_MODULES = {"code", "codeop", "pdb", "timeit", "IPython", "ptpython", "bpython", "idlelib"}
 HELP_FLAGS = {"--version", "-V", "-v", "--help", "-h"}
 _MAX_UNWRAP = 12
 
@@ -165,6 +166,8 @@ def is_inline_code_form(cmd: list[str]) -> bool:
     for _ in range(_MAX_UNWRAP):
         if not words:
             return False
+        if _runner_shell_string(words):
+            return True
         inner = _unwrap_once(words)
         if inner is None:
             break
@@ -186,12 +189,37 @@ def is_inline_code_form(cmd: list[str]) -> bool:
             return True
         if name in PYTHON_FAMILY and any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a) for a in rest):
             return True  # a flag cluster such as -Sc
+        if name in PYTHON_FAMILY and "-m" in rest[:-1] and \
+                rest[rest.index("-m") + 1].split(".")[0] in PYTHON_CODE_MODULES:
+            return True  # python -m timeit 'code', python -m code: modules whose job is to run typed code
         if name == "deno" and rest[:1] == ["eval"]:
             return True
     if name in SHELL_NAMES or name in INTERPRETER_INLINE_FLAGS:
         positional = [a for a in rest if not a.startswith("-") or a == "-"]
         if "-" in rest or (not positional and not any(a in HELP_FLAGS for a in rest)):
             return True  # code read from stdin, or a REPL
+    return False
+
+
+def _runner_shell_string(words: list[str]) -> bool:
+    """`npx -c 'cmd'` and `npm exec --call=cmd` hand a shell string to a shell: inline code."""
+    name = Path(words[0]).name
+    if name not in PACKAGE_RUNNERS:
+        return False
+    required = PACKAGE_RUNNERS[name]
+    rest = list(words[1:])
+    if required is not None:
+        skip = 0
+        while skip < len(rest) and rest[skip].startswith("-"):
+            skip += 1
+        if skip >= len(rest) or rest[skip] not in required:
+            return False
+        rest = rest[skip + 1:]
+    for arg in rest:
+        if not arg.startswith("-") or arg == "--":
+            return False  # the package name: what follows belongs to the package
+        if arg in ("-c", "--call") or arg.startswith("--call="):
+            return True
     return False
 
 
@@ -408,11 +436,21 @@ def _secret_files(args, workdir: Path) -> list[Path] | None:
     """The files to load, or None after printing why there are none to be had."""
     if args.env_file:
         path = Path(args.env_file).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
         if not path.is_file():
             print(f"shapa env run: --env-file is not a file: {path}", file=sys.stderr)
             return None
-        return [path.resolve()]
+        if not envsecrets.in_repo(path, workdir):
+            print(f"shapa env run: --env-file {path} is outside the repository; only the secret files of the "
+                  "repo can be loaded.", file=sys.stderr)
+            return None
+        return [Path(os.path.realpath(path))]
     directory = Path(args.dir).expanduser().resolve() if args.dir else envsecrets.secret_dir(workdir)
+    if args.dir and not envsecrets.in_repo(directory, workdir):
+        print(f"shapa env run: --dir {directory} is outside the repository; only the secret files of the "
+              "repo can be loaded.", file=sys.stderr)
+        return None
     return envsecrets.secret_files_in(directory)
 
 

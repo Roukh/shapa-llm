@@ -7,7 +7,7 @@ per tool::
     {"format": 1,
      "tools": {"rea":     {"package": "example-rea", "version": "1.0.0", "lockfile": "rea/package-lock.json",
                            "entry": "node_modules/example-rea/bin/rea.mjs", "args": ["mcp"],
-                           "workspace": "~/rea"},
+                           "workspace": "~/rea", "cdp_ports": [9333]},
                "browser": {"package": "example-browser", "version": "1.0.0", "lockfile": "browser/package-lock.json",
                            "binaries": {"linux-x64": "node_modules/example-browser/bin/browser-linux-x64"}}}}
 
@@ -39,16 +39,40 @@ MAX_LOCK_BYTES = 20 * 1024 * 1024
 MAX_PACK_BYTES = 1024 * 1024
 INSTALL_TIMEOUT = 600
 KNOWN_TOOLS = ("rea", "browser")
+PROXY_PORT = 3128  # the port of the proxy relay inside the rea sandbox (toolrea.PROXY_PORT)
 
 
 class PackError(ValueError):
     """The pack is missing or does not pass the checks; the message says what and where."""
 
 
+def trusted_home() -> Path:
+    """The home directory of the user this process runs as, from the account database, never from $HOME."""
+    try:
+        import pwd
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        return Path.home()
+
+
+def trusted_environ() -> dict[str, str]:
+    """What the launchers locate the pack and the install from: the user's real home and no variable that
+    names a pack, a home or a prefix. A launcher that runs a binary outside any sandbox, or binds a prefix
+    into one, must not let the environment of whoever typed the command point it somewhere else. The REA_*
+    variables pass through: they are the settings of the sandboxed tool, which sees nothing else."""
+    source = os.environ
+    env = {"PATH": source.get("PATH", os.defpath), "HOME": str(trusted_home())}
+    for name in ("LANG", "TERM"):
+        if source.get(name):
+            env[name] = source[name]
+    env.update((name, value) for name, value in source.items() if name.startswith("REA_"))
+    return env
+
+
 def shapa_home(environ=None) -> Path:
     environ = os.environ if environ is None else environ
     value = environ.get("SHAPA_HOME")
-    return Path(value).expanduser() if value else Path.home() / ".shapa"
+    return Path(value).expanduser() if value else trusted_home() / ".shapa"
 
 
 def pack_dir(environ=None) -> Path:
@@ -122,6 +146,12 @@ def _check_tool(name: str, spec, base: Path) -> dict:
         if not isinstance(args, list) or not all(isinstance(a, str) and "\0" not in a for a in args):
             raise PackError(f"{what}: args must be a list of strings")
         clean["args"] = list(args)
+    if "cdp_ports" in spec:
+        ports = spec["cdp_ports"]
+        if (not isinstance(ports, list) or len(ports) > 16
+                or not all(type(p) is int and 1 <= p <= 65535 and p != PROXY_PORT for p in ports)):
+            raise PackError(f"{what}: cdp_ports must be a list of at most 16 port numbers (1-65535, not {PROXY_PORT})")
+        clean["cdp_ports"] = list(dict.fromkeys(ports))
     if "workspace" in spec:
         if not isinstance(spec["workspace"], str) or not spec["workspace"] or "\0" in spec["workspace"]:
             raise PackError(f"{what}: workspace must be a path")

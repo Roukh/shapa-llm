@@ -33,8 +33,14 @@ def _ignorable(ch: str) -> bool:
     return ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf")
 
 
+def _fold(ch: str) -> str:
+    """The character as the matcher compares it: compatibility-normalised (fullwidth and other look-alike
+    forms become the plain character) and case-folded, so a value printed in capitals matches too."""
+    return unicodedata.normalize("NFKC", ch).casefold()
+
+
 def _squash(text: str) -> str:
-    return "".join(ch for ch in text if not _ignorable(ch))
+    return "".join(_fold(ch) for ch in text if not _ignorable(ch))
 
 
 def _encoded_forms(value: str, alignments: bool) -> set[str]:
@@ -60,7 +66,9 @@ def whole_forms(value: str) -> set[str]:
 
 
 class Redactor:
-    """Streaming redaction of one output stream. One instance per stream, fed in order."""
+    """Streaming redaction of one output stream. One instance per stream, fed in order. Runs of 8 or more
+    characters match regardless of case and of fullwidth or other compatibility forms; a value or encoding
+    shorter than a run is matched whole and as written."""
 
     def __init__(self, values):
         windows: set[str] = set()
@@ -121,8 +129,14 @@ class Redactor:
         return spans
 
     def _window_spans(self, text: str) -> list[tuple[int, int]]:
-        positions = [i for i, ch in enumerate(text) if not _ignorable(ch)]
-        new = "".join(text[i] for i in positions)
+        positions: list[int] = []  # for each folded character, where it came from in the text
+        folded: list[str] = []
+        for i, ch in enumerate(text):
+            if not _ignorable(ch):
+                for part in _fold(ch):
+                    folded.append(part)
+                    positions.append(i)
+        new = "".join(folded)
         ctx = self._squashed_ctx
         squashed = ctx + new
         self._squashed_ctx = squashed[-self._tail:]

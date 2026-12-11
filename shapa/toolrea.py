@@ -17,7 +17,7 @@ LANG, TERM, the caller's REA_* variables and the proxy variables below.
 PID, IPC, UTS, cgroup and network namespaces are private: the tool has only its own loopback, where socat
 relays listen, each through a Unix socket in a fresh 0700 directory under the tool's run state, bound read-only
 into the sandbox:
-- browser DevTools: 127.0.0.1:9222, and each port in SHAPA_REA_CDP_PORTS (comma-separated), leads to the same
+- browser DevTools: 127.0.0.1:9222, and each port the tool pack names (``cdp_ports``), leads to the same
   port on the host's 127.0.0.1;
 - the internet: 127.0.0.1:3128 leads to ``toolproxy.py``, an HTTP forward proxy that reaches public addresses
   only. HTTP_PROXY and HTTPS_PROXY (both cases) point at it, NO_PROXY keeps 127.0.0.1 and localhost direct, and
@@ -28,8 +28,14 @@ exits with bwrap's status. bwrap runs this file's ``--inner`` stage with /usr/bi
 inside relays and then execs node. Standard library at the top of this file only: the inner stage imports nothing
 else.
 
-Known gaps: the mask list is built once at launch, so a secret file copied into the workspace while the tool
-runs is visible to it until it restarts; a DevTools connection can steer that browser (its tabs, cookies and logged-in sessions), so give the
+A bind cannot be added to a running sandbox, so the launcher polls the workspace once a second and stops the
+sandbox (exit status 3, the file named on stderr) when a secret file appears: one named like a secret file, or a
+small text file shaped like one (two or more NAME=value lines, one named like a credential). The same test
+masks such a file at launch. The launcher is located from the real home of the user and the tool pack, never
+from the environment of its caller, and relays only the DevTools ports the pack names.
+
+Known gaps: a secret copied in and read inside one polling interval is seen before the sandbox stops; a copy
+that is not shaped like an env file (a key file under another name) is not recognised; a DevTools connection can steer that browser (its tabs, cookies and logged-in sessions), so give the
 tool a separate browser profile with no logged-in sessions; and a launcher killed outright (SIGKILL) leaves its
 socat relays and socket directory behind (the proxy exits with it).
 """
@@ -37,6 +43,7 @@ socat relays and socket directory behind (the proxy exits with it).
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -59,8 +66,10 @@ RELAY_START_SECONDS = 5.0
 FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 LOOPBACK_HEX = "0100007F" if sys.byteorder == "little" else "7F000001"  # 127.0.0.1 in /proc/net/tcp.
 TCP_LISTEN = "0A"
-CDP_PORTS_VAR = "SHAPA_REA_CDP_PORTS"
-PREFIX_VAR = "SHAPA_REA_PREFIX"
+WATCH_EXIT = 3  # the sandbox was stopped because a secret file appeared in the workspace
+WATCH_INTERVAL = 1.0
+SNIFF_BYTES = 64 * 1024
+MAX_SCAN_FILES = 20000
 DEFAULT_CDP_PORT = 9222
 PROXY_PORT = 3128  # Inside the sandbox only.
 PROXY_URL = f"http://127.0.0.1:{PROXY_PORT}"
@@ -68,7 +77,12 @@ NO_PROXY = "127.0.0.1,localhost"
 
 
 def workspace(spec=None):
-    return Path(os.path.expanduser((spec or {}).get("workspace") or WORKSPACE))
+    """The workspace of the pack (default ~/rea), with ``~`` meaning the user's real home, not $HOME."""
+    from shapa import toolpack
+    text = (spec or {}).get("workspace") or WORKSPACE
+    if text == "~" or text.startswith("~/"):
+        return toolpack.trusted_home() / text[2:]
+    return Path(text)
 
 
 def targets_dir(spec=None):
@@ -101,10 +115,9 @@ def run_root(environ=None):
 
 
 def rea_prefix(environ):
-    """SHAPA_REA_PREFIX (tests, a scratch install) or the tool's own prefix."""
+    """The tool's own prefix, never one the environment names: the prefix is bound into the sandbox."""
     from shapa import toolpack
-    value = environ.get(PREFIX_VAR)
-    return Path(value).expanduser() if value else toolpack.prefix("rea", environ)
+    return toolpack.prefix("rea", environ)
 
 
 def new_run_dir(environ=None):
@@ -118,29 +131,21 @@ def within(path, parent):
     return path == parent or parent in path.parents
 
 
-def cdp_ports(environ):
-    """The DevTools ports the tool may reach: 9222 plus SHAPA_REA_CDP_PORTS' comma-separated ones, and an
-    (entry, reason) pair per skipped entry."""
-    ports, skipped = [DEFAULT_CDP_PORT], []
-    for entry in (part.strip() for part in environ.get(CDP_PORTS_VAR, "").split(",")):
-        if not entry:
-            continue
-        port = int(entry) if entry.isascii() and entry.isdigit() else 0
-        if not 1 <= port <= 65535:
-            skipped.append((entry, "not a port number, 1-65535"))
-        elif port == PROXY_PORT:
-            skipped.append((entry, f"{PROXY_PORT} is the proxy port"))
-        elif port not in ports:
-            ports.append(port)
-    return ports, skipped
+def cdp_ports(spec):
+    """The DevTools ports the tool may reach on the host's loopback: 9222 plus the ones the tool pack names
+    (``cdp_ports``, checked by the pack loader). Never the environment's: each port is a door to whatever
+    listens there, and the environment is the caller's."""
+    ports = [DEFAULT_CDP_PORT]
+    ports += [p for p in (spec or {}).get("cdp_ports", []) if p not in ports]
+    return ports, []
 
 
 def masks(folders):
     """What the workspace folders hide from the tool: (secret files, nested .git entries). A secret-named
     link is masked at its target, unless that target is outside every folder (already invisible: the link
     dangles)."""
-    from shapa import envsecrets  # Here, not at the top: the --inner stage imports nothing from the package.
     secrets, gits = [], []
+    scanned = 0
     for folder in folders:
         for current, dirs, files in os.walk(folder):
             here = Path(current)
@@ -148,11 +153,64 @@ def masks(folders):
                 gits.append(here / ".git")
             dirs[:] = sorted(name for name in dirs if name not in WALK_SKIP)
             for name in sorted(files):
-                if envsecrets.is_secret_name(name):
+                scanned += 1
+                if scanned > MAX_SCAN_FILES:
+                    break
+                if is_secret_file(here / name):
                     target = Path(os.path.realpath(here / name))
                     if any(within(target, granted) for granted in folders):
                         secrets.append(target)
     return list(dict.fromkeys(secrets)), gits
+
+
+ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\S")
+SECRETISH_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|PRIVATE|DATABASE_URL|DSN", re.I)
+
+
+def looks_like_env_text(text):
+    """Whether text has the shape of an env file: at least two NAME=value lines and one of them named like a
+    credential. A copy of a secret file under another name still has this shape."""
+    names = [m.group(1) for m in map(ENV_LINE.match, text.splitlines()[:500]) if m]
+    return len(names) >= 2 and any(SECRETISH_NAME.search(n) for n in names)
+
+
+def is_secret_file(path, cache=None):
+    """A secret file by its name (``envsecrets.is_secret_name``) or, for a small text file, by its content."""
+    from shapa import envsecrets  # Here, not at the top: the --inner stage imports nothing from the package.
+    if envsecrets.is_secret_name(path.name):
+        return True
+    try:
+        stat = path.lstat()
+        if not path.is_file() or path.is_symlink() or stat.st_size > SNIFF_BYTES or stat.st_size == 0:
+            return False
+        key = (stat.st_mtime_ns, stat.st_size)
+        if cache is not None and cache.get(path, (None,))[0] == key:
+            return cache[path][1]
+        data = path.read_bytes()
+    except OSError:
+        return False
+    result = b"\0" not in data[:4096] and looks_like_env_text(data.decode("utf-8", "ignore"))
+    if cache is not None:
+        cache[path] = (key, result)
+    return result
+
+
+def secret_copies(folders, masked, cache=None):
+    """Secret files in the workspace folders that were not masked when the sandbox started: a file copied or
+    created while the tool runs is visible to it, since a bind cannot be added to a running sandbox."""
+    masked = {Path(p) for p in masked}
+    found, scanned = [], 0
+    for folder in folders:
+        for current, dirs, files in os.walk(folder):
+            dirs[:] = sorted(name for name in dirs if name not in WALK_SKIP)
+            for name in sorted(files):
+                scanned += 1
+                if scanned > MAX_SCAN_FILES:
+                    return found
+                path = Path(current) / name
+                if path not in masked and Path(os.path.realpath(path)) not in masked and is_secret_file(path, cache):
+                    found.append(path)
+    return found
 
 
 def find_node(environ):
@@ -305,10 +363,12 @@ def stop(processes):
             process.wait()
 
 
-def run_sandbox(argv, run_dir=None, relays=()):
+def run_sandbox(argv, run_dir=None, relays=(), watch=None, interval=WATCH_INTERVAL):
     """Start each (port, command) outside end, then bwrap as a child on this process's stdio, forwarding
     SIGTERM and SIGINT to it; stop the outside ends once it exits. Returns bwrap's exit status (128 + N
-    after signal N)."""
+    after signal N). With ``watch`` (a function returning the secret files that appeared), it is called every
+    ``interval`` seconds while the sandbox runs, and a non-empty answer stops the sandbox: the exit status is
+    WATCH_EXIT and the message names the files, never what is in them."""
     started, sandbox = [], None
 
     def forward(signum, frame):
@@ -327,8 +387,23 @@ def run_sandbox(argv, run_dir=None, relays=()):
             sandbox = subprocess.Popen(argv)
         except OSError as error:
             return fail(f"could not start bwrap ({error}): install bubblewrap")
-        code = sandbox.wait()
-        return code if code >= 0 else 128 - code
+        while True:
+            try:
+                code = sandbox.wait(timeout=interval if watch else None)
+                return code if code >= 0 else 128 - code
+            except subprocess.TimeoutExpired:
+                appeared = watch()
+                if appeared:
+                    names = ", ".join(sorted(str(p) for p in appeared)[:5])
+                    print(f"shapa tool rea: stopped the sandbox because a secret file appeared in its "
+                          f"workspace ({names}); remove it and start the tool again.", file=sys.stderr)
+                    sandbox.terminate()
+                    try:
+                        sandbox.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        sandbox.kill()
+                        sandbox.wait()
+                    return WATCH_EXIT
     finally:
         stop(started)  # Still forwarding: a late signal doesn't cut the cleanup short.
         for signum, handler in previous.items():
@@ -357,8 +432,10 @@ def inner(args, execv=os.execv):
 
 
 def main(argv=None, environ=None, run=run_sandbox):
-    environ = os.environ if environ is None else environ
     from shapa import toolpack
+    # Located from the user's real home and nothing the caller's environment names: the prefix and the
+    # workspace are bound into the sandbox, and the ports are doors to the host's loopback.
+    environ = toolpack.trusted_environ() if environ is None else environ
     try:
         spec = toolpack.tool("rea", environ)
     except toolpack.PackError as error:
@@ -379,9 +456,7 @@ def main(argv=None, environ=None, run=run_sandbox):
         return fail(f"rea's relays need socat in {', '.join(SYSTEM_PATH)}: install socat")
     if not Path(INNER_PYTHON).is_file():
         return fail(f"rea's relays need {INNER_PYTHON}")
-    ports, skipped = cdp_ports(environ)
-    for item, reason in skipped:
-        print(f"rea: skipping {item!r} in {CDP_PORTS_VAR}: {reason}", file=sys.stderr)
+    ports, _ = cdp_ports(spec)
     try:
         targets, reports = ensure_workspace(spec)
     except OSError as error:
@@ -393,7 +468,9 @@ def main(argv=None, environ=None, run=run_sandbox):
         argv_ = sandbox_argv(targets, reports, prefix, home.resolve(), node, environ, entry,
                              spec.get("args", ["mcp"]), [*ports, PROXY_PORT], run_dir)
         relays = [(port, outside_relay(socat, run_dir, port)) for port in ports]
-        return run(argv_, run_dir, relays + [(PROXY_PORT, proxy_command(run_dir))])
+        masked, cache = set(masks((targets, reports))[0]), {}
+        return run(argv_, run_dir, relays + [(PROXY_PORT, proxy_command(run_dir))],
+                   watch=lambda: secret_copies((targets, reports), masked, cache))
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
 

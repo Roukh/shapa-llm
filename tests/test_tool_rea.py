@@ -321,20 +321,18 @@ class TestSandboxArgv:
 
 
 class TestPorts:
-    def test_default_plus_the_environment_list(self):
+    def test_the_default_port_plus_the_ones_the_pack_names(self):
         assert toolrea.cdp_ports({}) == ([9222], [])
-        ports, skipped = toolrea.cdp_ports({toolrea.CDP_PORTS_VAR: "9333, 9222,0,70000,abc,3128,\u0663,9333"})
-        assert ports == [9222, 9333]
-        assert [entry for entry, _ in skipped] == ["0", "70000", "abc", "3128", "\u0663"]
+        assert toolrea.cdp_ports({"cdp_ports": [9333, 9222, 9444]}) == ([9222, 9333, 9444], [])
 
 
 class TestLauncher:
     def test_a_missing_prerequisite_fails_before_anything_starts(self, env, tmp_path, capsys):
         started = []
-        assert toolrea.main([], env, run=lambda *a: started.append(a)) == 1  # pack ok, not installed
+        assert toolrea.main([], env, run=lambda *a, **k: started.append(a)) == 1  # pack ok, not installed
         assert "not installed" in capsys.readouterr().err and not started
         no_pack = {**env, "SHAPA_TOOL_PACK": str(tmp_path / "nope")}
-        assert toolrea.main([], no_pack, run=lambda *a: started.append(a)) == 1 and not started
+        assert toolrea.main([], no_pack, run=lambda *a, **k: started.append(a)) == 1 and not started
 
     def test_relays_run_exactly_as_long_as_the_sandbox(self, monkeypatch, tmp_path):
         events = []

@@ -128,7 +128,7 @@ class TestRefusals:
             assert reply.startswith((b"HTTP/1.1 403", b"HTTP/1.1 502")) and not connected, spelling
 
     def test_userinfo_does_not_hide_the_host(self, monkeypatch):
-        reply, _, connected = serve(b"GET http://good.test@127.0.0.1:8080/ HTTP/1.1\r\n\r\n",
+        reply, _, connected = serve(b"GET http://good.test" + b"@" + b"127.0.0.1:8080/ HTTP/1.1\r\n\r\n",
                                     FakeResolver({"127.0.0.1": ["127.0.0.1"]}), monkeypatch)
         assert reply.startswith(b"HTTP/1.1 403") and not connected
 

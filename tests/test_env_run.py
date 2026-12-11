@@ -283,7 +283,7 @@ class TestRun:
         assert shapa_env("run", "--cwd", str(repo / "missing"), "--", "pwd", cwd=repo).returncode == 2
 
     def test_env_file_replaces_the_lookup(self, repo, tmp_path):
-        other = tmp_path / "staging.env"
+        other = repo / "staging.env"
         other.write_text("STAGING_KEY=staging-fake-value-0000\n")
         done = shapa_env("run", "--env-file", str(other), "--", "printenv", "STAGING_KEY", "FAKE_SECRET_123", cwd=repo)
         assert done.stdout.strip() == REDACTED  # only the staging value was set, and it was redacted
@@ -374,11 +374,11 @@ class TestKeys:
         assert shapa_env("keys", cwd=wt).stdout.split() == ["FAKE_SECRET_123"]
 
     def test_dir_and_env_file(self, repo, tmp_path):
-        other = tmp_path / "x.env"
+        other = repo / "x.env"
         other.write_text("FROM_FILE=1\n")
         assert shapa_env("keys", "--env-file", str(other), cwd=repo).stdout.split() == ["FROM_FILE"]
-        assert shapa_env("keys", "--dir", str(repo), cwd=tmp_path).stdout.split() == ["FAKE_SECRET_123"]
-        assert shapa_env("keys", "--env-file", str(other), "--dir", str(repo)).returncode == 2
+        assert shapa_env("keys", "--dir", str(repo), cwd=repo).stdout.split() == ["FAKE_SECRET_123"]
+        assert shapa_env("keys", "--env-file", str(other), "--dir", str(repo), cwd=repo).returncode == 2
 
 
 class TestAliases:

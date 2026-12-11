@@ -128,6 +128,22 @@ def main_checkout(root: Path) -> Path | None:
     return None if main == Path(root).resolve() else main
 
 
+def in_repo(path: Path, start: Path) -> bool:
+    """Whether the real location of ``path`` (symlinks followed) lies inside the repo that holds ``start``,
+    or inside the main checkout when that is a linked worktree. An env file is read for its KEY=VALUE lines
+    and any file with an equals sign in it has them, so a file outside the repo is not one to load."""
+    root = repo_root(start)
+    roots = [root.resolve()]
+    main = main_checkout(root)
+    if main is not None:
+        roots.append(main.resolve())
+    try:
+        real = Path(os.path.realpath(path))
+    except (OSError, ValueError):
+        return False
+    return any(real == r or r in real.parents for r in roots)
+
+
 def secret_files_in(directory: Path) -> list[Path]:
     """The directory's own secret files (no recursion)."""
     if not directory.is_dir():

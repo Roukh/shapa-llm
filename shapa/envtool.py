@@ -33,9 +33,15 @@ def keys_main(argv: list[str] | None = None, prog: str = "shapa env keys") -> in
         if not path.is_file():
             print(f"{prog}: --env-file is not a file: {path}", file=sys.stderr)
             return 2
+        if not envsecrets.in_repo(path, Path.cwd()):
+            print(f"{prog}: --env-file {path} is outside the repository.", file=sys.stderr)
+            return 2
         files = [path]
     else:
         directory = Path(args.dir).expanduser().resolve() if args.dir else envsecrets.secret_dir(Path.cwd())
+        if args.dir and not envsecrets.in_repo(directory, Path.cwd()):
+            print(f"{prog}: --dir {directory} is outside the repository.", file=sys.stderr)
+            return 2
         files = envsecrets.secret_files_in(directory)
     seen: set[str] = set()
     for path in files:

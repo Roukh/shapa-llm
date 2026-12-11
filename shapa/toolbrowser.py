@@ -212,15 +212,19 @@ def launch_argv(binary: Path, config: Path, args) -> list[str]:
 
 def main(argv=None, environ=None, execve=os.execve) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    # The binary runs outside any sandbox, so where it is found never comes from the environment of the
+    # caller: the pack and the prefix are located from the user's real home. The caller's environment is still
+    # what the browser gets, after launcher_env has dropped what could run other code.
+    locate = toolpack.trusted_environ() if environ is None else environ
     environ = dict(os.environ if environ is None else environ)
     if argv[:1] == ["--"]:
         argv = argv[1:]
     try:
-        spec = toolpack.tool("browser", environ)
+        spec = toolpack.tool("browser", locate)
     except toolpack.PackError as error:
         print(f"shapa tool browser: {error}", file=sys.stderr)
         return 1
-    prefix = toolpack.prefix("browser", environ)
+    prefix = toolpack.prefix("browser", locate)
     key = platform_key()
     binary_rel = (spec.get("binaries") or {}).get(key or "")
     if not binary_rel:
