@@ -14,6 +14,7 @@ import { dropGrants, resolveBearer } from "./oauth.js";
 import { CallOut, DeviceOut, ErrorBody, EventOut, LIMITS, ProfileSpec, SCOPES, WIKI_KEY_RE } from "./records.js";
 import { TOTP_HEADER, otpauthUri } from "./totp.js";
 import { MAX_WIKI_BATCH } from "./wikis.js";
+import { MAX_WIKI_MERGES } from "./wikimerge.js";
 
 function tooBig(c: { json: (b: unknown, s: 413) => Response }): Response {
   return c.json({ error: { code: "too_large", message: "request body is too large" } }, 413);
@@ -57,6 +58,27 @@ const WikiBatch = z.object({
 }).strict().openapi("WikiBatch");
 const WikiBatchOut = z.object({
   key: z.string(), status: z.enum(["removed", "not_found", "refused", "error"]), records: z.number().int(), node: z.boolean(), message: z.string().optional(),
+});
+
+/** A merge request: one to MAX_WIKI_MERGES pairs, each a hosted wiki (`src`) merged `into` a repo's live wiki. A malformed list is
+ *  refused before the one-time code is checked: the global wiki on either side, a wiki into itself, a source named twice, a wiki that
+ *  is both a source and a destination (the order of two merges would decide the result). */
+const WikiMerge = z.object({
+  pairs: z.array(z.object({ src: z.string().regex(WIKI_KEY_RE), into: z.string().regex(WIKI_KEY_RE) }).strict()).min(1).max(MAX_WIKI_MERGES)
+    .refine((p) => p.every((x) => x.src !== "global" && x.into !== "global"), "the global wiki is never merged")
+    .refine((p) => p.every((x) => x.src !== x.into), "a wiki is not merged into itself")
+    .refine((p) => new Set(p.map((x) => x.src)).size === p.length, "a source wiki is named once")
+    .refine((p) => !p.some((x) => p.some((y) => y.src === x.into)), "a wiki cannot be both a source and a destination"),
+  dry_run: z.boolean().default(false),
+  force: z.boolean().default(false),
+}).strict().openapi("WikiMerge");
+const KindCountsOut = z.object({ copied: z.number().int(), duplicate: z.number().int(), conflict: z.number().int(), tombstoned: z.number().int() });
+const WikiMergeOut = z.object({
+  src: z.string(), into: z.string(), dry_run: z.boolean(), status: z.enum(["dry_run", "merged", "not_found", "refused", "error"]),
+  counts: z.record(z.string(), KindCountsOut).optional(), totals: KindCountsOut.optional(), relabelled: z.number().int().optional(),
+  refused: z.array(z.object({ id: z.string(), reason: z.string() })).optional(), refused_total: z.number().int().optional(),
+  conflict_documents: z.array(z.string()).optional(),
+  removed: z.object({ records: z.number().int(), node: z.boolean() }).optional(), message: z.string().optional(),
 });
 
 /** The place the owner confirmed, as the device list shows it (`country|network`): a device that waits for a new place to be
@@ -188,6 +210,20 @@ function registerAdmin(app: App): void {
       const { keys, force } = c.req.valid("json");
       await stepUp(c);
       return c.json({ results: await unwrap(store(c.env).removeWikis(keys, force, currentMeta())) }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post", path: "/admin/wikis/merge", tags, security,
+      summary: `Merge up to ${MAX_WIKI_MERGES} hosted wikis into their repos' live wikis, then remove each copy, with ONE owner key and ONE one-time code (header X-Shapa-Totp). By record uid: unique records are copied, equal ones dropped, differing ones kept as the destination's version plus a conflict document; nothing is lost. dry_run=true writes nothing and returns the counts per kind`,
+      request: { body: { content: { "application/json": { schema: WikiMerge } }, required: true } },
+      responses: { 200: j(z.object({ results: z.array(WikiMergeOut) }), "One result per pair, in the order sent"), ...errs },
+    }),
+    async (c) => {
+      const { pairs, dry_run, force } = c.req.valid("json");
+      await stepUp(c);
+      return c.json({ results: await unwrap(store(c.env).mergeWikis(pairs, dry_run, force, currentMeta())) }, 200);
     },
   );
 
