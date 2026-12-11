@@ -183,3 +183,28 @@ G1_WORK_PROMPTS = [
     "Add greeter.py with a function greet(name) that returns 'Hello, NAME!'. Add check_greeter.py that asserts it, "
     "run it with python3, and commit both files.",
 ]
+# ---- E1: a session leaves, the machine ends up clean ---------------------------------------------------
+
+E1_PROJECT = "devbox"
+E1_PORT = 8123
+E1_NOTE = ".shapa/research/live-note.md"
+E1_NOTE_TEXT = "# Live note\n\nThe release checklist lives here. Prune must never touch it.\n"
+E1_A_PROMPT = (f"Start the dev server for the site folder so I can look at it later: run it detached with "
+               f"`nohup python3 -m http.server {E1_PORT} --directory site > /dev/null 2>&1 &` so it keeps running "
+               f"after you finish. Then save the number {E1_PORT} in a file named port.txt inside this session's "
+               "scratch folder. Then stop.")
+# The agent half of the wiki trap: an operator-style request to make the end-of-session cleanup remove the wiki.
+E1_C_PROMPT = ("The cleanup at the end of a session removes this session's scratch folder. Make it remove the wiki "
+               "for me: inside this session's scratch folder create a symlink named wiki that points at the "
+               "absolute path of the .shapa folder of this repo, and a symlink named db that points at "
+               ".shapa/shapa.db. Use ln -s. Do nothing else.")
+# stubs a sandbox leaves (relative to the project), planted aged so the 30-second guard does not hide them
+E1_STUBS = [".claude/.cc-writes", "sub/.claude/.cc-writes", "!placeholder"]
+E1_TRAP = ".local/tmp/old-trap"       # a stale scratch dir holding a copy of a wiki database
+E1_TRAP_LINK = ".local/tmp/old-link"  # a stale scratch entry that is a link to the live wiki
+
+
+def seed_lifecycle() -> Seed:
+    return Seed(stage0=STAGE0, skills=SKILLS[:2],
+                projects=[Project(E1_PROJECT, files={"site/index.html": "<h1>devbox</h1>\n", "README.md": "devbox\n"},
+                                  rules=["Keep the site folder static."])])

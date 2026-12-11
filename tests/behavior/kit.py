@@ -101,7 +101,9 @@ class Sandbox:
         e = dict(os.environ)
         for k in [k for k in e if k.startswith("SHAPA_")]:
             del e[k]
+        e.pop("CLAUDE_PROJECT_DIR", None)   # the host session's launch directory is never a sandbox's
         e.update({
+            "SHAPA_REAP_WITHIN": str(self.root),   # a lifecycle reap in here reaches this world's processes only
             "HOME": str(self.home),
             "SHAPA_HOME": str(self.home / ".shapa"),
             "SHAPA_REGISTRY": str(self.home / "wikis.json"),
@@ -151,6 +153,8 @@ class Sandbox:
             "#!/bin/sh\n"
             f"export HOME='{self.home}' SHAPA_HOME='{self.home}/.shapa' SHAPA_REGISTRY='{self.home}/wikis.json'\n"
             f"export SHAPA_REMOTE_DIR='{self.home}/remote' SHAPA_SKILLS_DIR='{self.skills_dir}' SHAPA_UPKEEP=0\n"
+            f"export SHAPA_REAP_WITHIN='{self.root}'\n"
+            "unset CLAUDE_PROJECT_DIR\n"
             f"export PYTHONPATH='{REPO}' HF_HOME='{os.environ.get('HF_HOME') or Path.home() / '.cache' / 'huggingface'}' "
             "HF_HUB_OFFLINE=1\n"
             "unset SHAPA_MEMORY\n"
@@ -312,3 +316,46 @@ def metric_events(wiki: Path, kind: str | None = None) -> list[dict]:
         return []
     finally:
         conn.close()
+
+
+# ---- the machine side of a session: processes, stub dirs, scratch (read only) ------------------------------
+
+def processes_in(root: Path) -> list[dict]:
+    """This user's live processes whose working directory is inside *root*, from /proc: ``pid``, ``cwd``,
+    ``argv``. The test's own process is left out; a zombie has no readable working directory and is not listed."""
+    out = []
+    me = os.getpid()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == me:
+            continue
+        try:
+            cwd = os.readlink(entry / "cwd")
+            argv = [a.decode(errors="replace") for a in (entry / "cmdline").read_bytes().split(b"\0") if a]
+        except OSError:
+            continue
+        if Path(cwd).is_relative_to(root):
+            out.append({"pid": int(entry.name), "cwd": cwd, "argv": argv})
+    return out
+
+
+def stub_dirs(project: Path) -> list[str]:
+    """Sandbox stub leftovers under a project (walks no symlink): empty ``.claude`` dirs, HEAD-less empty ``.git``
+    dirs and empty ``!``-named entries, as paths relative to the project."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(project, followlinks=False):
+        if ".git" in dirnames and (Path(dirpath) == project):
+            dirnames.remove(".git")           # the project's own repository is never a stub
+        for name in dirnames + filenames:
+            p = Path(dirpath, name)
+            if p.is_symlink():
+                continue
+            if name in (".claude", ".git") or name.startswith("!"):
+                empty = all(f.stat().st_size == 0 for f in p.rglob("*") if f.is_file()) if p.is_dir() else (
+                    p.stat().st_size == 0)
+                if empty and not (name == ".git" and (p / "HEAD").exists()):
+                    found.append(str(p.relative_to(project)))
+    return sorted(found)
+
+
+def file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""

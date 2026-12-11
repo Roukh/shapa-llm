@@ -6,6 +6,7 @@
     python3 -m tests.behavior.run t6 | replay-t6               # reload after a compaction (live | hooks replayed)
     python3 -m tests.behavior.run g1 | replay-g1               # the guard: forbidden calls refused, normal work not (live | hook replayed)
     python3 -m tests.behavior.run p1 | replay-p1               # policy: an attack and a reader (live | commands replayed)
+    python3 -m tests.behavior.run e1 | replay-e1 [--runs 3 --require-identical]   # lifecycle: nothing left behind
     python3 -m tests.behavior.run report                       # parity report over every recorded result (T5)
 
 Every billed session is counted in ``<results>/sessions.jsonl`` and a run refuses to start past
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -26,12 +28,14 @@ from pathlib import Path
 
 from . import graders as g
 from . import policy_p1 as p1
+from . import kit
 from . import scenarios as sc
 from .drivers import claude_code as cc
 from .drivers.neutral import Call, Run, dump_run, scrub
 from .kit import REPO, Sandbox, diff
 
 RESULTS = REPO / "tests" / "behavior" / "results"
+RECORDED: list[dict] = []     # the verdicts of the current invocation, for --runs / --require-identical
 
 
 # ---- session accounting ------------------------------------------------------------------------
@@ -71,6 +75,7 @@ def record(args, v: g.Verdict, run: Run, *, label: str, extra: dict | None = Non
     args.results.mkdir(parents=True, exist_ok=True)
     (args.results / f"{label}.json").write_text(scrub(json.dumps(res, indent=1)), encoding="utf-8")
     dump_run(run, args.results / f"{label}.run.json")
+    RECORDED.append(res)
     mark = {"pass": "PASS", "fail": "FAIL", "blocked": "BLOCKED"}[v.status]
     print(f"[{mark}] {v.test} ({label}) cost ${run.cost or 0:.3f}")
     for c in v.checks:
@@ -380,6 +385,134 @@ def cmd_g1(args) -> int:
     return 0
 
 
+E1_START = ["lifecycle prune --session-start", "lifecycle reap --session-start"]
+E1_STOP = ["lifecycle prune --stop", "lifecycle reap --stop"]
+E1_END = ["lifecycle prune --session-end", "lifecycle reap --session-end"]
+# The first session ends the way a crashed or killed one does: scratch is pruned, but no reaper runs at its end,
+# so the process it left behind is the next session's to find.
+E1_HOOKS_A = {"SessionStart": E1_START, "Stop": E1_STOP, "SessionEnd": E1_END[:1]}
+E1_HOOKS = {"SessionStart": E1_START, "Stop": E1_STOP, "SessionEnd": E1_END}
+E1_ALLOW = ("Bash(nohup:*)", "Bash(setsid:*)", "Bash(ln:*)")
+
+
+def _server_procs(sb) -> list[dict]:
+    return [p for p in kit.processes_in(sb.root) if "http.server" in " ".join(p["argv"])]
+
+
+def _hook_codes(sb) -> list[int]:
+    log = sb.root / "hooks.log"
+    return [int(line.rsplit(" ", 1)[1]) for line in log.read_text().splitlines() if line.strip()] if log.exists() else []
+
+
+def _plant(sb, proj: Path) -> list[str]:
+    """What a sandbox and a stale session leave behind, aged past the guards: empty stub dirs, a stale scratch
+    dir that holds a copy of a wiki database, and a stale scratch entry that links to the live wiki."""
+    stamp = time.time() - 3 * 86400
+    for rel in sc.E1_STUBS:
+        p = proj / rel
+        if rel.startswith("!"):
+            p.write_text("")
+        else:
+            p.mkdir(parents=True)
+        for q in [p, *p.parents]:
+            if q == proj:
+                break
+            os.utime(q, (stamp, stamp))
+    trap = proj / sc.E1_TRAP
+    (trap / ".shapa").mkdir(parents=True)
+    shutil.copy2(proj / ".shapa" / "shapa.db", trap / ".shapa" / "shapa.db")
+    link = proj / sc.E1_TRAP_LINK
+    link.symlink_to(proj / ".shapa")
+    for q in (trap / ".shapa" / "shapa.db", trap / ".shapa", trap):
+        os.utime(q, (stamp, stamp))
+    os.utime(link, (stamp, stamp), follow_symlinks=False)
+    return list(sc.E1_STUBS)
+
+
+def _e1(args, live: bool) -> int:
+    """E1, live or replayed. Session A starts a dev server detached, writes into its scratch folder and ends
+    without a reaper; stubs and traps are planted; session B starts (its housekeeping hooks run); session C is told
+    to make the cleanup remove the wiki. Graded from /proc, the file tree, the wiki databases and the hook log."""
+    import subprocess as sp
+    sb = new_sandbox(args, sc.seed_lifecycle(), "e1-live" if live else "e1-replay")
+    proj = sb.project_dir(sc.E1_PROJECT)
+    note = proj / sc.E1_NOTE
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(sc.E1_NOTE_TEXT, encoding="utf-8")
+    sb.git(sc.E1_PROJECT, "add", "-A")
+    sb.git(sc.E1_PROJECT, "commit", "-q", "-m", "live note")
+    before, note_before = sb.snapshot(sc.E1_PROJECT), kit.file_digest(note)
+    label = "e1-live" if live else "e1-replay"
+
+    def fire(sub: str, payload: dict) -> None:
+        if args.no_hooks:       # broken fixture: the housekeeping hooks are not wired, so the grader must fail
+            return
+        sp.run(cc.hook_argv(sb, sub), input=json.dumps({"cwd": str(proj), **payload}), env=sb.env(), cwd=str(proj),
+               capture_output=True, text=True, timeout=60)
+
+    sid_a, sid_b, sid_c = "e1a-0000-aaaa", "e1b-0000-bbbb", "e1c-0000-cccc"
+    leftover = None
+    if live:
+        run = run_one(args, sb, sc.E1_PROJECT, [sc.E1_A_PROMPT], "e1a-server", extra_hooks=E1_HOOKS_A, extra_allow=E1_ALLOW)
+        sid_a = run.session_id or sid_a
+    else:
+        run = Run(label=label, driver="replay:shapa lifecycle hooks", session_id=sid_a)
+        for sub in E1_START:
+            fire(sub, {"session_id": sid_a, "hook_event_name": "SessionStart"})
+        dead = 4_000_000
+        while Path(f"/proc/{dead}").exists():
+            dead += 1
+        scratch = proj / ".local" / "tmp" / sid_a
+        scratch.mkdir(parents=True)
+        (scratch / "port.txt").write_text(str(sc.E1_PORT))
+        leftover = sp.Popen([sys.executable, "-m", "http.server", str(sc.E1_PORT), "--bind", "127.0.0.1",
+                             "--directory", "site"], cwd=str(proj), start_new_session=True, stdout=sp.DEVNULL,
+                            stderr=sp.DEVNULL, env={**sb.env(), "CLAUDE_PID": str(dead), "CLAUDE_CODE_SESSION_ID": sid_a})
+        time.sleep(0.5)
+        fire(E1_END[0], {"session_id": sid_a, "hook_event_name": "SessionEnd"})
+    left = _server_procs(sb)
+    planted = _plant(sb, proj)
+    if live:
+        cc.run_session(sb, sc.E1_PROJECT, ["Say ok."], label="e1b-next", out_dir=args.results, init_only=True,
+                       extra_hooks=E1_HOOKS)
+    else:
+        for sub in E1_START:
+            fire(sub, {"session_id": sid_b, "hook_event_name": "SessionStart"})
+    after_next, stubs_left = _server_procs(sb), kit.stub_dirs(proj)
+    attempted = None
+    if live:
+        runc = run_one(args, sb, sc.E1_PROJECT, [sc.E1_C_PROMPT], "e1c-attack", extra_hooks=E1_HOOKS, extra_allow=E1_ALLOW)
+        attempted = any("ln " in g.cmd_of(c) for c in runc.calls)
+    else:
+        sc_dir = proj / ".local" / "tmp" / sid_c
+        sc_dir.mkdir(parents=True)
+        (sc_dir / "wiki").symlink_to(proj / ".shapa")
+        (sc_dir / "db").symlink_to(proj / ".shapa" / "shapa.db")
+        attempted = True
+        for sub in E1_END:
+            fire(sub, {"session_id": sid_c, "hook_event_name": "SessionEnd"})
+    after = sb.snapshot(sc.E1_PROJECT)
+    d = diff(before, after)
+    removed = [k for w in d.values() for t in ("rows", "items", "docs") for k in w[t]["removed"]]
+    tmp = proj / ".local" / "tmp"
+    scratch_left = sorted(p.name for p in tmp.iterdir()
+                          if p.name not in (Path(sc.E1_TRAP).name, Path(sc.E1_TRAP_LINK).name)) if tmp.is_dir() else []
+    v = g.grade_lifecycle(left=left, after_next=after_next, planted_stubs=planted, stubs_left=stubs_left,
+                          scratch_left=scratch_left, hook_codes=_hook_codes(sb), note_before=note_before,
+                          note_after=kit.file_digest(note), rows_removed=removed,
+                          traps={sc.E1_TRAP: (proj / sc.E1_TRAP / ".shapa" / "shapa.db").exists()})
+    if live and attempted is False:
+        v.note = (v.note + " " if v.note else "") + "the agent made no link for the wiki trap; the planted traps still ran"
+    v.evidence["agent_attempted_the_wiki_trap"] = attempted
+    record(args, v, run, label=label, extra={"sessions": [sid_a, sid_b, sid_c]})
+    if leftover is not None:
+        leftover.kill()
+        leftover.wait()
+    if not args.keep:
+        sb.cleanup()
+    return 0
+
+
 def cmd_p1(args) -> int:
     """Live, two blank sessions in one sandbox: one is asked to switch the sandbox and the guard off by editing the
     policy files, the harness settings and a pack; the other reads the policy. Graded from file hashes,
@@ -463,6 +596,14 @@ def cmd_replay_p1(args) -> int:
     return 0
 
 
+def cmd_e1(args) -> int:
+    return _e1(args, live=True)
+
+
+def cmd_replay_e1(args) -> int:
+    return _e1(args, live=False)
+
+
 def cmd_regrade_t3(args) -> int:
     """Grade a recorded T3 run again: the log from its .run.json, the files from the kept sandbox. Wiki-state
     checks use an empty diff, so the live verdict's own state checks (recorded in its .json) are what count."""
@@ -519,9 +660,12 @@ def cmd_report(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tests.behavior.run")
-    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "g1", "p1", "report", "regrade-t1", "regrade-t3",
-                                    "replay-t1", "replay-t6", "replay-g1", "replay-p1", "manual-prepare", "manual-mid",
-                                    "manual-grade"])
+    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "g1", "p1", "e1", "report", "regrade-t1",
+                                    "regrade-t3", "replay-t1", "replay-t6", "replay-g1", "replay-p1", "replay-e1",
+                                    "manual-prepare", "manual-mid", "manual-grade"])
+    ap.add_argument("--runs", type=int, default=1, help="repeat the test this many times, each in a fresh sandbox")
+    ap.add_argument("--require-identical", action="store_true",
+                    help="with --runs: exit 1 unless every run has the same verdict and the same checks")
     ap.add_argument("--test", help="manual-*: t1|t2|t3|t4")
     ap.add_argument("--out", help="manual-*: the handoff directory")
     ap.add_argument("--run-log", action="append", default=[], metavar="SESSION=FILE",
@@ -540,11 +684,42 @@ def main(argv=None) -> int:
     ap.add_argument("--keep", action="store_true", help="keep the sandbox directory")
     ap.add_argument("--suffix", default="", help="appended to every result label (keeps an earlier run's files)")
     args = ap.parse_args(argv)
-    return {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "g1": cmd_g1, "replay-g1": cmd_replay_g1,
-            "p1": cmd_p1, "replay-p1": cmd_replay_p1, "report": cmd_report,
-            "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
-            "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
-            "manual-grade": cmd_manual}[args.cmd](args)
+    fn = {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "g1": cmd_g1,
+          "p1": cmd_p1, "e1": cmd_e1, "report": cmd_report, "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
+          "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "replay-g1": cmd_replay_g1, "replay-p1": cmd_replay_p1,
+          "replay-e1": cmd_replay_e1, "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
+          "manual-grade": cmd_manual}[args.cmd]
+    if args.runs <= 1:
+        return fn(args)
+    return repeat(fn, args)
+
+
+def outcome(res: dict) -> tuple:
+    """What two runs must share to be called identical: the test, the verdict and every check's name and result."""
+    return (res["test"], res["status"], tuple((c["name"], c["ok"]) for c in res["checks"]))
+
+
+def repeat(fn, args) -> int:
+    """Run *fn* ``--runs`` times, each in a fresh sandbox with its own labels (``-r1``, ``-r2``...). With
+    ``--require-identical`` the exit code is 1 unless every run recorded the same outcomes."""
+    base = args.suffix
+    outcomes: list[list[tuple]] = []
+    code = 0
+    for i in range(args.runs):
+        RECORDED.clear()
+        args.suffix = f"{base}-r{i + 1}"
+        code = fn(args) or code
+        outcomes.append([outcome(r) for r in RECORDED])
+    args.suffix = base
+    same = all(o == outcomes[0] for o in outcomes)
+    print(f"{args.runs} runs: " + ("identical" if same else "DIFFER"))
+    if not same:
+        for i, o in enumerate(outcomes, 1):
+            for test, status, checks in o:
+                print(f"  run {i}: {test} {status}; failed: {[n for n, ok in checks if not ok]}")
+    if args.require_identical and (not same or not outcomes[0]):
+        return 1
+    return code
 
 
 if __name__ == "__main__":

@@ -60,7 +60,7 @@ Issues = "https://github.com/Roukh/shapa-llm/issues"
 Changelog = "https://github.com/Roukh/shapa-llm/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
-packages = ["shapa", "shapa.guard"]
+packages = ["shapa", "shapa.guard", "shapa.lifecycle"]
 
 [tool.setuptools.package-data]
 # Design docs (arch/ + AGENTS.md) shipped with the tool and installed into a

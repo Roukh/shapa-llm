@@ -225,6 +225,13 @@ commands:
                  the guard: reads one pre-tool payload on stdin and answers
                  allow, deny or ask in that harness's format; fails closed;
                  posttool keeps the tab state and redacts an MCP result
+  lifecycle prune|reap|sweep|worktree-create
+                 hook-driven housekeeping (worktree-create is the
+                 WorktreeCreate hook: <repo>/.worktrees/<name>): prune moves session scratch and
+                 orphan dirs to a trash, reap stops this user's orphaned
+                 agent-started processes, sweep clears transcripts, caches
+                 and rebuildable output daily (first run only reports); none
+                 goes outside its root or touches a wiki (all take --dry-run)
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)
@@ -561,6 +568,11 @@ def main(argv: list[str] | None = None) -> None:
         from shapa import serial
 
         serial.main(rest)
+        return
+    if cmd == "lifecycle":
+        from shapa import lifecycle
+
+        lifecycle.main(rest)
         return
     if cmd == "reload":
         from shapa import reload
