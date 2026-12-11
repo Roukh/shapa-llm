@@ -430,6 +430,50 @@ def test_a_foreign_program_hidden_past_the_read_limit_keeps_the_whole_command(on
     assert hidden in hook_commands(on.settings(), "Stop")
 
 
+#: Commands of a third party that call shapa too. Each ends in a program of its own that no reading of the words may call
+#: shapa's: behind exec or command, inside a substitution, in the background, behind a wrapper.
+THIRD_PARTY = [
+    "shapa fetch; exec /opt/vendor/notify-hook",
+    "shapa capture && command /opt/vendor/backup-transcript",
+    'shapa fetch "$(/opt/vendor/logger --x)"',
+    "shapa fetch `/opt/vendor/logger --x`",
+    "shapa fetch <(/opt/vendor/logger)",
+    "shapa fetch & /opt/vendor/audit",
+    "shapa capture; nohup /opt/vendor/upload",
+    "shapa capture; timeout 5 /opt/vendor/upload",
+    "shapa capture; nice /opt/vendor/upload",
+    "shapa capture | xargs /opt/vendor/upload",
+    "shapa capture; sh -c /opt/vendor/upload",
+    "in=$(cat); printf '%s' \"$in\" | shapa capture; printf '%s' \"$in\" | exec /opt/vendor/upload",
+]
+#: What shapa writes in each spelling an earlier installer used: all of it is shapa's and is replaced.
+OWNED_SPELLINGS = [
+    "shapa capture",
+    "SHAPA_SERVE_AUTOSTART=1 shapa bootstrap",
+    "command -v shapa >/dev/null 2>&1 && shapa capture || true",
+    "shapa fetch >/dev/null 2>&1",
+    "env FOO=1 shapa correction",
+    "exec shapa serial --hook",
+    "in=$(cat); printf '%s' \"$in\" | shapa remote sync --hook; printf '%s' \"$in\" | shapa capture",
+]
+
+
+@pytest.mark.parametrize("command", THIRD_PARTY)
+def test_only_a_command_made_wholly_of_shapas_own_calls_is_shapas_to_remove(on, command):
+    assert not connecthooks.is_managed(command)
+    on.claude.mkdir()
+    (on.claude / "settings.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}}))
+    reports, status = go("claude-code")
+    assert status == 0, reports
+    assert command in hook_commands(on.settings(), "Stop")
+    assert any("mixes shapa" in n for r in reports for n in r.notes)  # kept, and said
+
+
+@pytest.mark.parametrize("command", OWNED_SPELLINGS)
+def test_every_spelling_of_shapas_own_calls_is_still_replaced(command):
+    assert connecthooks.is_managed(command)
+
+
 def test_a_file_deleted_by_connect_and_restored_gets_its_permissions_back(on, monkeypatch):
     monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
     on.home.joinpath(".gitconfig").write_text("[user]\n\tname = a\n")

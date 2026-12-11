@@ -22,10 +22,24 @@ from pathlib import PurePath
 
 from shapa import status
 
-SPLIT = re.compile(r"&&|\|\||[;|\n]")
+SPLIT = re.compile(r"&&|\|\||[;|&\n]")
+#: A redirection that holds an ``&`` (``2>&1``, ``&>file``): not a command separator.
+REDIRECT = re.compile(r"[0-9]*[<>]&[0-9-]*|&>>?")
+#: A command or process substitution. The one shapa itself writes, ``in=$(cat)``, reads the hook payload and is no program.
+SUBSTITUTION = re.compile(r"\$\(|`|<\(|>\(")
 #: Programs that only carry data or glue between the commands of a chain; they are neither shapa's nor foreign.
-GLUE = frozenset({"printf", "cat", "true", "false", ":", "exit", "echo", "test", "[", "command", "exec", "read", "set"})
+#: ``command`` is here only as the query ``command -v``: ``command X`` and ``exec X`` run X (see ``_program``).
+GLUE = frozenset({"printf", "cat", "true", "false", ":", "exit", "echo", "test", "[", "command", "read", "set"})
 MAX_COMMAND = 4096
+
+
+def _segments(command: str) -> list[str]:
+    return SPLIT.split(REDIRECT.sub(" ", command[:MAX_COMMAND]))
+
+
+def _substitutes(command: str) -> bool:
+    """Whether *command* runs something inside a substitution, which no reading of its words sees."""
+    return bool(SUBSTITUTION.search(command[:MAX_COMMAND].replace("$(cat)", "")))
 
 
 def _tokens(segment: str) -> list[str]:
@@ -36,11 +50,14 @@ def _tokens(segment: str) -> list[str]:
 
 
 def _program(tokens: list[str]) -> tuple[str, list[str]] | None:
-    """(the program, its arguments) of one simple command: leading ``VAR=value`` words and ``env`` are skipped."""
+    """(the program, its arguments) of one simple command: leading ``VAR=value`` words and the wrappers that run the next
+    word (``env``, ``exec``, ``command``, ``nohup``) are skipped. Any other wrapper (``nice``, ``timeout``, ``sh -c``)
+    is itself the program, so what it runs is never taken for shapa's."""
     i = 0
     while i < len(tokens) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", tokens[i]):
         i += 1
-    if i < len(tokens) and tokens[i] == "env":
+    while i < len(tokens) and tokens[i] in ("env", "exec", "command", "nohup") and not (
+            tokens[i] == "command" and tokens[i + 1:i + 2] in (["-v"], ["-V"])):
         i += 1
         while i < len(tokens) and (tokens[i].startswith("-") or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", tokens[i])):
             i += 1
@@ -108,9 +125,9 @@ class Parsed:
 
 def parse(command: str) -> Parsed:
     out = Parsed()
-    if len(command) > MAX_COMMAND:  # a foreign program past the cut would go with the rest: not read, not ours
+    if len(command) > MAX_COMMAND or _substitutes(command):  # a program past the cut or inside $(...) is not read, not ours
         out.foreign += 1
-    for segment in SPLIT.split(command[:MAX_COMMAND]):
+    for segment in _segments(command):
         tokens = _tokens(segment.strip())
         if not tokens:
             continue
@@ -138,7 +155,7 @@ def programs(command: str) -> list[str]:
     """The program of each shapa hook call in *command* (a path, ``shapa``, ``python3``), for a check that they resolve.
     Read with shlex, so a path with a space in it stays one word."""
     out = []
-    for segment in SPLIT.split(command[:MAX_COMMAND]):
+    for segment in _segments(command):
         got = _program(_tokens(segment.strip()))
         if got is None:
             continue
@@ -177,7 +194,7 @@ def provided(commands) -> frozenset[str]:
     """The shapa hook calls in *commands*, by the name :data:`LEGACY_SCRIPTS` uses (``capture``, ``hook stop``...)."""
     out = set()
     for command in commands:
-        for segment in SPLIT.split(command[:MAX_COMMAND]):
+        for segment in _segments(command):
             got = _program(_tokens(segment.strip()))
             mine, rest = _is_shapa(*got) if got else (False, [])
             if mine:
@@ -194,8 +211,10 @@ def legacy_needs(command: str) -> frozenset[str] | None:
     """What shapa must provide for *command* to be replaced, or ``None`` when it is not a legacy script command: it
     runs only legacy runtime scripts (``python3 /x/scripts/runtime/learn.py 5``) and shell glue. A script is read by
     its path (a folder ``scripts/runtime``), so an unrelated ``learn.py`` is not one."""
+    if len(command) > MAX_COMMAND or _substitutes(command):
+        return None
     needs: set[str] = set()
-    for segment in SPLIT.split(command[:MAX_COMMAND]):
+    for segment in _segments(command):
         tokens = _tokens(segment.strip())
         if not tokens:
             continue
