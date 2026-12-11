@@ -1,0 +1,79 @@
+# What one call may destroy or plant. The analyzer is shapa/guard/protect.py; format: shapa/guard/packs.py.
+#
+#   max_delete_files    files one command may remove (rm, git rm, an unfiltered find -delete) before it is refused
+#   exempt_dirs         directory names that are rebuilt on demand: files below them do not count as deleted
+#   walk_limit          entries looked through below a directory (a delete or move of one); a larger one is refused
+#   hook_config_files   harness configuration files that name the programs hooks run (~ is the home directory, the
+#                       others are relative to the launch directory); each file a command there names is a hook source
+#   hook_guard_dirs     directories of the running shapa package that are hook sources once a hook command runs shapa
+#   classes             glob patterns (the whole resolved path, matched without case) of files that make a harness or
+#                       git run a program outside the sandbox
+
+[pack]
+name = "protect"
+version = 1
+
+[tables.protect]
+max_delete_files = 30
+walk_limit = 20000
+exempt_dirs = ["node_modules", "__pycache__", ".venv", "venv", ".tox", ".nox", "dist", "build", "target", ".next", ".nuxt", ".turbo", ".parcel-cache", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", "coverage", ".gradle", ".terraform"]
+hook_config_files = ["~/.claude/settings.json", "~/.codex/hooks.json", "~/.codex/config.toml", "~/.gemini/settings.json", "~/.config/opencode/opencode.json", ".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json", ".codex/config.toml", ".gemini/settings.json", "opencode.json", ".opencode/opencode.json", ".cursor/hooks.json", ".mcp.json"]
+hook_guard_dirs = ["guard", "assets/policy"]
+
+[tables.protect.classes]
+harness_config = [
+  "*/.mcp.json",
+  "*/.claude/settings.json", "*/.claude/settings.local.json", "*/.claude/hooks/*",
+  "*/.codex/config.toml", "*/.codex/hooks.json", "*/.codex/hooks/*",
+  "*/.gemini/settings.json", "*/.gemini/hooks/*",
+  "*/.cursor/mcp.json", "*/.cursor/hooks.json", "*/.cursor/hooks/*",
+  "*/.vscode/mcp.json", "*/.vscode/tasks.json",
+  "*/opencode.json", "*/opencode.jsonc", "*/.opencode", "*/.opencode/*",
+  "*/.claude/hooks", "*/.codex/hooks", "*/.gemini/hooks", "*/.cursor/hooks", "*/.grok/hooks",
+  "*/.grok/settings.json", "*/.grok/hooks/*",
+]
+git_exec = [
+  "*/.git/config", "*/.git/config.worktree", "*/.git/hooks", "*/.git/hooks/*", "*/.git/info/attributes",
+  "*/.git/worktrees/*/config.worktree", "*/.git/modules/*/config", "*/.git/modules/*/hooks/*",
+  "*/.husky", "*/.husky/*", "*/.githooks", "*/.githooks/*",
+  "*/.git/HEAD", "*/.git/packed-refs", "*/.git/refs/*", "*/.git/worktrees/*/HEAD",
+]
+
+[[rule]]
+id = "protect.harness-config"
+kind = ["write", "shell", "mcp", "other"]
+fact = "file.sensitive"
+where = { class = ["harness_config"] }
+decision = "deny"
+reason = "{path} configures what a harness runs outside the sandbox (hooks, MCP servers, plugins); only the operator edits it. Ask the operator to make this change."
+
+[[rule]]
+id = "protect.git-exec"
+kind = ["write", "shell", "mcp", "other"]
+fact = "file.sensitive"
+where = { class = ["git_exec"] }
+decision = "deny"
+reason = "{path} makes git run a program (a hook, a filter, a configured command) the next time the operator runs git; only the operator edits it."
+
+[[rule]]
+id = "protect.hook-source"
+kind = ["write", "shell", "mcp", "other"]
+fact = "file.sensitive"
+where = { class = ["hook_source"] }
+decision = "deny"
+reason = "{path} is code a hook runs outside the sandbox, or the guard's own policy; an agent that rewrites it would disable its own limits. Only the operator edits it."
+
+[[rule]]
+id = "protect.too-large"
+kind = ["write", "shell", "mcp", "other"]
+fact = "file.sensitive"
+where = { class = ["too_large"] }
+decision = "deny"
+reason = "{path} holds too many entries to check for harness or git configuration files; name the smaller directories you mean."
+
+[[rule]]
+id = "protect.mass-delete"
+kind = ["shell"]
+fact = "delete.mass"
+decision = "deny"
+reason = "This removes more than {limit} files in one command (starting at {path}, via {via}). Delete in smaller named steps that can be reviewed, or ask the operator to run a bulk removal."

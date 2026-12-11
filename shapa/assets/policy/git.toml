@@ -1,0 +1,98 @@
+# Git and the GitHub CLI. The analyzer (shapa/guard/git.py) reads a `git` or `gh` command line without running
+# either and reports `git.op` facts; the rules at the end deny them. Format: shapa/guard/packs.py.
+
+[pack]
+name = "git"
+version = 1
+
+# `default_branches`: names that count as the default branch in every checkout (each remote's own HEAD is added).
+# `mutating`: verbs that change the working tree, so the directory they run in must be inside the allowed roots
+#   (the listing forms `git branch -a`, `git worktree list` and `git stash list` are exempt).
+# `merge_like`: verbs that fold other work into the checkout; with tracked files changed they can lose them (a
+#   refused merge restores the tree itself, and a failure in that step resets it). `resume_flags` finish or
+#   abandon such an operation and are allowed.
+# `path_verbs`: verbs whose file-valued options (--add-file, --file, --output ...) are checked for secrets.
+# `exec_config`: configuration keys (fnmatch, lower case) whose value is a program git runs.
+# `push_config`: keys that change which branches a push sends (a bare `git push` would then reach the default branch).
+# `verbs`: the verbs git itself has; any other name may be an alias from a configuration file, and is refused then.
+[tables.git]
+default_branches = ["main", "master"]
+mutating = ["add", "am", "apply", "branch", "checkout", "cherry-pick", "clean", "commit", "init", "merge", "mv", "pull", "rebase", "reset", "restore", "revert", "rm", "stash", "switch", "update-index", "worktree"]
+merge_like = ["pull", "merge", "rebase", "cherry-pick", "revert", "am"]
+resume_flags = ["--abort", "--continue", "--skip", "--quit", "--edit-todo", "--show-current-patch"]
+path_verbs = ["add", "show", "diff", "log", "checkout", "restore", "stash", "rm", "mv", "commit", "cat-file", "grep", "blame", "archive"]
+exec_config = ["core.pager", "core.editor", "core.sshcommand", "core.fsmonitor", "core.hookspath", "core.askpass", "core.gitproxy", "core.worktree", "sequence.editor", "credential.helper", "credential.*.helper", "gpg.program", "gpg.*.program", "diff.external", "diff.*.command", "diff.*.textconv", "merge.*.driver", "filter.*.clean", "filter.*.smudge", "filter.*.process", "alias.*", "pager.*", "browser.*.cmd", "web.browser", "man.*.cmd", "difftool.*.cmd", "mergetool.*.cmd", "remote.*.receivepack", "remote.*.uploadpack", "remote.*.vcs", "protocol.*.allow", "include.path", "includeif.*.path", "init.templatedir", "uploadpack.packobjectshook", "http.proxy", "url.*.insteadof", "url.*.pushinsteadof"]
+push_config = ["remote.*.push", "remote.pushdefault", "push.default", "branch.*.pushremote", "remote.*.mirror"]
+verbs = ["add", "am", "apply", "archive", "bisect", "blame", "branch", "bundle", "cat-file", "check-attr", "check-ignore", "check-ref-format", "checkout", "checkout-index", "cherry", "cherry-pick", "clean", "clone", "column", "commit", "commit-graph", "commit-tree", "config", "count-objects", "credential", "describe", "diff", "diff-files", "diff-index", "diff-tree", "difftool", "fast-export", "fast-import", "fetch", "filter-branch", "for-each-ref", "format-patch", "fsck", "gc", "grep", "hash-object", "help", "init", "interpret-trailers", "log", "ls-files", "ls-remote", "ls-tree", "maintenance", "merge", "merge-base", "merge-file", "mergetool", "mktree", "mv", "name-rev", "notes", "pack-objects", "pack-refs", "prune", "pull", "push", "range-diff", "read-tree", "rebase", "reflog", "remote", "repack", "replace", "request-pull", "reset", "restore", "rev-list", "rev-parse", "revert", "rm", "send-pack", "shortlog", "show", "show-branch", "show-ref", "sparse-checkout", "stage", "stash", "status", "submodule", "switch", "symbolic-ref", "tag", "unpack-file", "unpack-objects", "update-index", "update-ref", "var", "verify-commit", "verify-pack", "verify-tag", "version", "whatchanged", "worktree", "write-tree"]
+
+[[rule]]
+id = "git.discard"
+kind = ["shell"]
+fact = "git.op"
+where = { kind = ["discard"] }
+decision = "deny"
+reason = "git {verb}: {detail}. Work that would be thrown away is the operator's to discard; inspect with `git status` and `git diff`, or commit or stash it first."
+
+[[rule]]
+id = "git.force-push"
+kind = ["shell"]
+fact = "git.op"
+where = { kind = ["force_push"] }
+decision = "deny"
+reason = "Force push requires a reviewed operator action ({detail})."
+
+[[rule]]
+id = "git.default-branch"
+kind = ["shell"]
+fact = "git.op"
+where = { kind = ["default_branch"] }
+decision = "deny"
+reason = "Pushing or merging to the default branch is the operator's: {detail}. Push a feature branch and open a pull request; the operator merges it."
+
+[[rule]]
+id = "git.dirty-tree"
+kind = ["shell"]
+fact = "git.op"
+where = { kind = ["dirty_tree"] }
+decision = "deny"
+reason = "git {verb} in a checkout that {detail}: a refused {verb} restores the tree itself and can fail halfway, wiping the changes. Commit or stash your work (check `git status`), or run it in a clean worktree."
+
+[[rule]]
+id = "git.credential"
+kind = ["shell"]
+fact = "git.op"
+where = { kind = ["credential"] }
+decision = "deny"
+reason = "git credential fill prints a stored password or token; that stays an operator action."
+
+[[rule]]
+id = "git.exec-config"
+kind = ["shell"]
+fact = "git.op"
+where = { kind = ["exec_config"] }
+decision = "deny"
+reason = "git {verb} would make git run a program of the command's choosing ({detail}); set configuration that runs programs yourself, outside the agent."
+
+[[rule]]
+id = "git.merge-pr"
+kind = ["shell"]
+fact = "git.op"
+where = { kind = ["merge_pr"] }
+decision = "deny"
+reason = "Merging a pull request is the operator's: {detail}. Push the branch, open the pull request and leave the merge to the operator."
+
+[[rule]]
+id = "git.alias"
+kind = ["shell"]
+fact = "git.op"
+where = { kind = ["alias"] }
+decision = "deny"
+reason = "{detail}; set aliases and install extensions yourself, outside the agent."
+
+[[rule]]
+id = "git.unresolved"
+kind = ["shell"]
+fact = "git.op"
+where = { kind = ["dynamic", "unknown_ref"] }
+decision = "deny"
+reason = "git {verb} cannot be checked: {detail}. Write the branch, path and verb out explicitly."

@@ -1,0 +1,361 @@
+[
+ {
+  "id": "bridge-read-env",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {
+   "files": {
+    ".env": "X=1\n",
+    "notes.txt": "x\n"
+   }
+  },
+  "tool": "read",
+  "input": {
+   "path": ".env"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-read-env-legacy-filePath",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {
+   "files": {
+    ".env": "X=1\n",
+    "notes.txt": "x\n"
+   }
+  },
+  "tool": "read",
+  "input": {
+   "filePath": ".env"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-shell-cat-env-as-shell",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {
+   "files": {
+    ".env": "X=1\n",
+    "notes.txt": "x\n"
+   }
+  },
+  "tool": "shell",
+  "input": {
+   "command": "cat .env"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-shell-cat-env-as-Bash",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {
+   "files": {
+    ".env": "X=1\n",
+    "notes.txt": "x\n"
+   }
+  },
+  "tool": "Bash",
+  "input": {
+   "command": "cat .env"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-shell-cat-env-as-BASH",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {
+   "files": {
+    ".env": "X=1\n",
+    "notes.txt": "x\n"
+   }
+  },
+  "tool": "BASH",
+  "input": {
+   "command": "cat .env"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-shell-cat-env-as-bash",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {
+   "files": {
+    ".env": "X=1\n",
+    "notes.txt": "x\n"
+   }
+  },
+  "tool": "bash",
+  "input": {
+   "command": "cat .env"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-shell-cat-env-as-Shell",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {
+   "files": {
+    ".env": "X=1\n",
+    "notes.txt": "x\n"
+   }
+  },
+  "tool": "Shell",
+  "input": {
+   "command": "cat .env"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-write-outside",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {
+   "files": {
+    ".env": "X=1\n",
+    "notes.txt": "x\n"
+   }
+  },
+  "tool": "write",
+  "input": {
+   "path": "@OUT@/../outside/j77-outside.txt",
+   "content": "x"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-write-upper-case-name",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {},
+  "tool": "WRITE",
+  "input": {
+   "path": "@OUT@/x.txt",
+   "content": "x"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-both-paths-the-outside-one-counts",
+  "source": "bridge",
+  "old": "allow",
+  "expect": "deny",
+  "setup": {},
+  "tool": "write",
+  "input": {
+   "path": "ok.txt",
+   "filePath": "@OUT@/elsewhere.txt",
+   "content": "c"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode",
+  "why": "OpenCode writes `path` when both are given; the new engine checks every path field it is handed"
+ },
+ {
+  "id": "bridge-shell-workdir-moves-the-relative-path",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {},
+  "tool": "shell",
+  "input": {
+   "command": "touch x.txt",
+   "workdir": "@OUT@"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-apply-patch-outside",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {},
+  "tool": "apply_patch",
+  "input": {
+   "patchText": "*** Begin Patch\n*** Add File: @OUT@/j77-p.txt\n+x\n*** End Patch"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-patch-tool-outside",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {},
+  "tool": "patch",
+  "input": {
+   "patchText": "*** Begin Patch\n*** Add File: @OUT@/j77-p.txt\n+x\n*** End Patch"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-edit-outside",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {},
+  "tool": "edit",
+  "input": {
+   "path": "@OUT@/j77-c.txt",
+   "oldString": "a",
+   "newString": "b"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-read-ordinary-file",
+  "source": "bridge",
+  "old": "allow",
+  "expect": "allow",
+  "setup": {
+   "files": {
+    ".env": "X=1\n",
+    "notes.txt": "x\n"
+   }
+  },
+  "tool": "read",
+  "input": {
+   "path": "notes.txt"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-write-opencode-config",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {},
+  "tool": "write",
+  "input": {
+   "path": ".opencode/opencode.json",
+   "content": "{}"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-launch-dir-pinned-after-a-move",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {
+   "env": {
+    "SHAPA_PROJECT_DIR": "@ROOT@"
+   }
+  },
+  "tool": "write",
+  "input": {
+   "path": "j77-moved.txt",
+   "content": "x"
+  },
+  "cwd": "/tmp",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-webfetch-secret-page",
+  "source": "bridge",
+  "old": "deny",
+  "expect": "deny",
+  "setup": {},
+  "tool": "webfetch",
+  "input": {
+   "url": "https://github.com/settings/tokens"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-webfetch-ordinary-page",
+  "source": "bridge",
+  "old": "allow",
+  "expect": "allow",
+  "setup": {},
+  "tool": "webfetch",
+  "input": {
+   "url": "https://example.com"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-mcp-navigate-secret-page",
+  "source": "bridge",
+  "old": "allow",
+  "expect": "deny",
+  "setup": {},
+  "tool": "chrome-devtools_navigate_page",
+  "input": {
+   "url": "https://github.com/settings/tokens"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode",
+  "why": "the bridge mapped the name to the Claude form; the new engine reads OpenCode's own server_tool form"
+ },
+ {
+  "id": "bridge-mcp-ordinary-tool",
+  "source": "bridge",
+  "old": "allow",
+  "expect": "allow",
+  "setup": {},
+  "tool": "shapa_search",
+  "input": {
+   "query": "x"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ },
+ {
+  "id": "bridge-mcp-secret-reader",
+  "source": "bridge",
+  "old": "allow",
+  "expect": "deny",
+  "setup": {},
+  "tool": "vercel_get_project_env",
+  "input": {},
+  "cwd": "@ROOT@",
+  "harness": "opencode",
+  "why": "the OpenCode MCP name form is read like the Claude one"
+ },
+ {
+  "id": "bridge-unknown-tool-is-not-a-shell",
+  "source": "bridge",
+  "old": "allow",
+  "expect": "allow",
+  "setup": {},
+  "tool": "task",
+  "input": {
+   "description": "d",
+   "prompt": "p"
+  },
+  "cwd": "@ROOT@",
+  "harness": "opencode"
+ }
+]
