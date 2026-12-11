@@ -240,7 +240,7 @@ def test_a_full_clone_under_the_worktrees_folder_is_seen(env):
     subprocess.run(["git", "clone", "-q", str(env.repo), str(clone)], check=True, capture_output=True)
     start(env)
     (clone / "app.py").write_text("print('in a clone')\n", encoding="utf-8")
-    git(clone, "-c", "user.email=a@b.c", "-c", "user.name=n", "commit", "-qam", "J1: the build")
+    git(clone, "commit", "-qam", "J1: the build")
     env.write_transcript("a1", bash_call("echo", "b1"))
     assert blocked(stop(env))
 
