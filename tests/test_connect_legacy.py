@@ -119,6 +119,9 @@ def test_the_scripts_stay_while_this_shapa_has_no_gate_to_replace_them(on):
 
 def test_a_compiled_gate_does_not_remove_scripts_when_the_installed_shapa_lacks_it(on, monkeypatch):
     gates_compiled(monkeypatch, on)  # the settings would call `shapa hook stop`; the shapa on the PATH has none
+    # An older install: this checkout has the gates now, so the shapa on the PATH is a stub that answers them as usage errors.
+    (on.bin / "shapa").write_text("#!/bin/sh\ncase \"$1 $2\" in\n  \"hook stop\"|\"hook subagent-stop\"|\"hook subagent-start\") exit 2;;\nesac\n"
+                                  f"exec {sys.executable} -m shapa \"$@\"\n")
     write(on, settings_with(legacy_commands()))
     run_claude()
     settings = on.settings()
