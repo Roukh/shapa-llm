@@ -212,6 +212,24 @@ class TestSerialHook(InstallShTestCase):
         self.assertFalse([c for c in self.commands() if c.endswith("serial --hook")])
 
 
+class TestReloadHook(InstallShTestCase):
+    def commands(self, event):
+        return [h["command"] for e in (self.settings_hooks() or {}).get(event, []) for h in e["hooks"]]
+
+    def test_the_reload_hook_is_wired_on_prompts_and_subagent_starts_once_and_removed_on_uninstall(self):
+        self.add_stub_harness("claude")
+        for _ in range(2):                                    # idempotent
+            self.assertEqual(self.run_install(["--no-embeddings"]).returncode, 0)
+        for event in ("UserPromptSubmit", "SubagentStart"):
+            self.assertEqual(len([c for c in self.commands(event) if c.endswith("reload --hook")]), 1, event)
+        # a compaction is a SessionStart: the bootstrap hook answers it, so no second SessionStart command is added
+        self.assertFalse([c for c in self.commands("SessionStart") if "reload" in c])
+        self.assertTrue([c for c in self.commands("SessionStart") if c.endswith("bootstrap")])
+        self.assertEqual(self.run_install(["--uninstall", "--no-embeddings"]).returncode, 0)
+        for event in ("UserPromptSubmit", "SubagentStart"):
+            self.assertFalse([c for c in self.commands(event) if c.endswith("reload --hook")], event)
+
+
 class TestMcpRegistrationAndIdempotency(InstallShTestCase):
     def test_mcp_registers_all_three_harnesses_and_is_idempotent(self):
         self.add_stub_harness("claude", "codex", "opencode")

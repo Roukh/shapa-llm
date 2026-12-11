@@ -154,6 +154,21 @@ def test_the_skill_gate_sentence_is_the_same():
     assert len(worker) < 300 and "`skill_match`" in worker and worker.startswith("SKILL GATE: ")
 
 
+def test_the_reload_sentences_and_budget_are_the_same():
+    from shapa import reload
+
+    consts = _consts()
+    assert consts["RELOAD_HEAD"] == bootstrap.RELOAD_HEAD
+    assert consts["RELOAD_SKILLS"] == bootstrap.RELOAD_SKILLS
+    budget = re.search(r"export const RELOAD_BUDGET = (\d+);", _ts_files())
+    assert budget and int(budget.group(1)) == reload.BUDGET
+    assert "{trigger}" in bootstrap.RELOAD_HEAD and "{names}" in bootstrap.RELOAD_SKILLS
+    # the Worker tells its agents when to ask for it, and the triggers a Worker agent may name are the engine's own
+    line = _consts()["RELOAD_LINE"]
+    assert "session_start" in line and "reload: true" in line and "compaction" in line
+    assert set(re.findall(r'"(task|compact)"', re.search(r"RELOAD_TRIGGERS = \[([^\]]*)\]", _ts_files()).group(1))) <= set(reload.TRIGGERS)
+
+
 def test_the_mempm_block_has_the_same_heading_keys_order_and_limits():
     consts = _consts()
     assert consts["MEMPM_HEAD"] == bootstrap.MEMPM_HEAD

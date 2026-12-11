@@ -9,12 +9,14 @@ import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { store } from "./auth.js";
 import { ApiError, unwrap } from "./errors.js";
+import { RELOAD_TRIGGERS } from "./instructions.js";
 import { LIMITS, PATCH_FIELDS, PATCH_FIELD_NAMES, type PatchIn, type RecordWire } from "./records.js";
 import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
 import type { Cred } from "./store.js";
 
 export const SERVER_INSTRUCTIONS =
   "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, every live rule and principle, mistakes and memories as compact JSON, and how to write back), " +
+  "then call it again with `reload: true` at the start of every new task and after any compaction or summary of your context, " +
   "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `tasks` for what the operator must do (overall work; a repo's code work is in its ledger, `ledger_list`), `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -62,18 +64,22 @@ export function buildServer(env: Env, cred: Cred): McpServer {
     {
       title: "Start a session",
       description:
-        "Call this first. Returns the operator's precedence statement, the northstar and the three ranked fires (one line each), the mempm block (a compact JSON object: P principles, X mistakes, M memories, each [id, date, text]; `get` opens one in full), which tool fetches tasks, notes, projects and skills, the operator's style, the SKILL GATE and the one-line write-back pointer. `stage` loads more of the rules and memories; `full: true` also returns the other rules and the live features. Takes no side effects.",
+        "Call this first. Returns the operator's precedence statement, the northstar and the three ranked fires (one line each), the mempm block (a compact JSON object: P principles, X mistakes, M memories, each [id, date, text]; `get` opens one in full), which tool fetches tasks, notes, projects and skills, the operator's style, the SKILL GATE and the one-line write-back pointer. `stage` loads more of the rules and memories; `full: true` also returns the other rules and the live features. " +
+        "Call it again with `reload: true` at the start of every new task and after any compaction or summary of your context: it returns only the lean standing set (the focus, stage-0 rules, principles, the named wiki's rules and its project's own) and the names of the skills `text` matches, and the owner's audit log records it with the revision of every rule loaded. Writes nothing but that log line.",
       inputSchema: z.object({
         wiki: wikiKey.optional().describe("Focus on one repo wiki."),
         full: z.boolean().default(false).describe("Also the rules and the other live features. Default: the northstar, the three fires and the mempm."),
         stage: z.number().int().min(0).max(9).default(0).describe("Load rules and memories up to this stage (default 0, the baseline)."),
         budget: z.number().int().min(LIMITS.instructionsBudget.min).max(LIMITS.instructionsBudget.max).default(LIMITS.instructionsBudget.default).describe("Most characters the text may take."),
+        reload: z.boolean().default(false).describe("The lean reload of the standing rules (see above): at each new task and after a compaction."),
+        trigger: z.enum(RELOAD_TRIGGERS).default("task").describe("With reload: why: a new `task`, or a `compact`ion of your context."),
+        text: z.string().max(2000).optional().describe("With reload: the task, in a sentence or two, so the skills it needs are named."),
       }),
       annotations: READ,
     },
-    ({ wiki, full, stage, budget }) =>
+    ({ wiki, full, stage, budget, reload, trigger, text: task }) =>
       guarded(async () => {
-        const r = await unwrap(s.instructions(cred, { ...(wiki ? { wiki } : {}), budget, full, stage }));
+        const r = await unwrap(s.instructions(cred, { ...(wiki ? { wiki } : {}), budget, full, stage, ...(reload ? { reload: trigger, ...(task ? { text: task } : {}) } : {}) }));
         return text(r.text);
       }),
   );

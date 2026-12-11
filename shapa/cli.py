@@ -203,6 +203,10 @@ commands:
                  `set T<n>` gives a global agent_task its serial; the hook (or
                  the MCP tool `serial`) prints the task, its repo, rules,
                  skills, northstar and fires for that session only
+  reload [--hook|show|log|hooks cursor]
+                 the standing rules come back at a task start and after a
+                 context compaction (hooks of Claude Code and Cursor, MCP
+                 tool `reload`); `log` lists each reload with its rule revs
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)
@@ -531,6 +535,11 @@ def main(argv: list[str] | None = None) -> None:
         from shapa import serial
 
         serial.main(rest)
+        return
+    if cmd == "reload":
+        from shapa import reload
+
+        reload.main(rest)
         return
     if cmd in ("hierarchy", "repo"):
         from shapa import hierarchy

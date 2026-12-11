@@ -513,6 +513,14 @@ def tool_serial(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     return {"serial": text, "text": out}
 
 
+def tool_reload(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
+    """The lean reload of the standing rules (stage 0, principles, this repo's and project's rules, the skills the
+    task text matches), for a harness with no hook that fires after a compaction. Logged; changes nothing else."""
+    from shapa import reload
+
+    return reload.tool(args.get("root") or cwd, str(args.get("text") or ""), session=str(args.get("session") or ""))
+
+
 def tool_skill(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     from shapa import db, skills
 
@@ -821,6 +829,7 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], str | None], dict[str, Any]]] = {
     "skill": tool_skill,
     "skill_match": tool_skill_match,
     "serial": tool_serial,
+    "reload": tool_reload,
     "partition": tool_partition,
     "link": tool_link,
     "hierarchy": tool_hierarchy,
@@ -1108,6 +1117,21 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"serial": {"type": "string", "description": "S followed by a number, for example S17"},
                            "root": {"type": "string"}},
             "required": ["serial"],
+        },
+    },
+    {
+        "name": "reload",
+        "description": (
+            "Load the operator's standing rules again: call this at the start of every new task and after any "
+            "compaction or summarising of your context. Returns the northstar and fires, the stage-0 rules, the "
+            "principles, this repo's rules and its project's rules, and the names of the skills the `text` "
+            "matches (invoke each). Lean, and every call is logged with the rule revisions it returned."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "description": "the task, in a sentence or two (for the skills)"},
+                           "session": {"type": "string", "description": "your session or conversation id, if you know it"},
+                           "root": {"type": "string"}},
         },
     },
     {

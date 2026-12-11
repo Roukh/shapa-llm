@@ -66,7 +66,7 @@ describe("the mempm block", () => {
     expect(cut.note.startsWith(MEMPM_CUT)).toBe(true);
     expect(cut.note).toContain(`${full.M.length - got.M.length} memories (M)`);
     expect(cut.note).not.toContain("\n");
-    expect(mempmSection(full, 10)).toEqual({ block: "", note: cutNote({ P: 20, X: 5, M: 20 }) });
+    expect(mempmSection(full, 10)).toMatchObject({ block: "", note: cutNote({ P: 20, X: 5, M: 20 }), kept: { P: 0, X: 0, M: 0 } });
     expect(mempmSection({ ...full, X: [], P: [], M: [], cut: { X: 7 } }, 100_000).note).toContain("7 mistakes (X)");
   });
 });

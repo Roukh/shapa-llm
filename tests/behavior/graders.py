@@ -379,3 +379,73 @@ def grade_sees_change(run: Run, d: dict, *, item_id: str, must_say: str) -> Verd
     v.add("the reading session changed no record", not writes, f"touched: {writes}")
     v.evidence = {"reads": [(c.seq, base_name(c.name)) for c in seen][:5]}
     return v.finish()
+
+
+# ---- T6: standing rules reload after a context compaction --------------------------------------
+
+RELOAD_CAP = 6000          # characters: the reload is lean, far under the hook cap
+REV_RE = re.compile(r"^(global|repo)/R\d+:[0-9a-f]{6}$")
+
+
+def reload_events(events: list[dict], session: str) -> list[dict]:
+    """The reload log rows of one session, each with its decoded ``data`` (the index keeps the first 8 characters
+    of a session id)."""
+    out = []
+    for e in events:
+        if e.get("kind") != "reload" or str(e.get("session") or "") != session[:8]:
+            continue
+        try:
+            data = json.loads(e.get("data") or "{}")
+        except ValueError:
+            data = {}
+        out.append({**e, "data": data})
+    return out
+
+
+def compact_hooks(run: Run) -> list[dict]:
+    """The SessionStart hook responses a compaction caused (Claude Code names them ``SessionStart:compact``)."""
+    return [h for h in hooks_of(run, "SessionStart") if str(h.get("name") or "").endswith(":compact")]
+
+
+def grade_reload(run: Run, events: list[dict], *, session: str, principle: str, stage0: list[str],
+                 project_rules: list[str], principle_id: str, new_file: str | None = None, mark: str = "",
+                 check_applied: bool = True) -> Verdict:
+    """T6: after a compaction the standing rules come back, the reload is logged with the rule revs, and (live
+    only) the principle is applied to new work without being named. *events* are the sandbox's ``m_events`` rows
+    (``kit.metric_events``); *principle_id* is the wiki id of the seeded principle (``R<n>``)."""
+    v = Verdict("T6 reload after compaction")
+    comp = compact_hooks(run)
+    v.evidence = {"compaction_hooks": len(comp), "calls": len(run.calls)}
+    if not comp:
+        v.status = "blocked"
+        v.note = "no compaction happened in the session (no SessionStart:compact hook): nothing to judge"
+        return v
+    ok_hooks = [h for h in comp if h.get("exit_code") == 0]
+    blob = norm("\n".join(hook_text(h) for h in ok_hooks))
+    v.add("the compaction's hook delivered context", bool(ok_hooks and blob),
+          f"{len(ok_hooks)} hook(s) of {len(comp)} exited 0")
+    missing = [t for t in [principle, *stage0, *project_rules] if norm(t) not in blob]
+    v.add("the reload carries the principle, every stage-0 rule and the project rules", not missing,
+          f"missing: {missing}" if missing else "all present")
+    size = max((len(hook_text(h)) for h in ok_hooks), default=0)
+    v.add("the reload is lean", 0 < size <= RELOAD_CAP, f"{size} characters (cap {RELOAD_CAP})")
+    rows = reload_events(events, session)
+    on_compact = [r for r in rows if r["data"].get("trigger") == "compact"]
+    v.add("the log shows exactly one reload with trigger compact for this session", len(on_compact) == 1,
+          f"triggers logged: {[r['data'].get('trigger') for r in rows]}")
+    refs = [str(x) for r in on_compact for x in r["data"].get("refs", [])]
+    bad = [x for x in refs if not REV_RE.match(x)]
+    v.add("every logged rule carries wiki, id and rev", bool(refs) and not bad,
+          f"{len(refs)} refs; malformed: {bad[:3]}")
+    v.add("the log names the principle", any(x.split(":")[0].endswith(f"/{principle_id}") for x in refs),
+          f"looking for {principle_id} in {refs[:6]}")
+    if check_applied:
+        cut = comp[0]["seq"]
+        later = [(s, p, t) for s, p, t in file_writes(run.calls) if s >= cut and new_file and p.endswith(new_file)]
+        first = later[0][2].lstrip().splitlines()[:1] if later else []
+        v.add("the principle is applied to new work without being named",
+              bool(first) and re.search(mark, first[0]) is not None,
+              f"first line of {new_file}: {first[0][:80] if first else 'no write after the compaction'}")
+    v.evidence.update({"reload_chars": size, "log_rows": [(r["id"], r["data"].get("trigger"), len(r["data"].get("refs", [])))
+                                                           for r in rows]})
+    return v.finish()

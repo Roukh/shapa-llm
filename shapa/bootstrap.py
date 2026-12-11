@@ -153,6 +153,11 @@ _MEMORY_COUNTS: dict[str, int] = {}
 #: :func:`build_context` call leaves the wiki untouched).
 _SERVED: list[tuple[str, str]] = []
 
+#: The P entries the last focused build printed, as ``(wiki, id, text)`` in print order, and how many of the first
+#: ones are the reload set (stage-0 rules, principles, the repo wiki's rules, the global rules tagged for the
+#: project): ``shapa.reload`` logs them with their revs and compares their digest to tell a rule changed.
+_LOADED: dict = {"p": [], "head": 0}
+
 
 def _learning_off() -> bool:
     """``SHAPA_LEARNING=0`` switches off what the learning loop adds to a session start (its lines and
@@ -327,6 +332,13 @@ FETCH_NOTE = ("Fetch on demand: `tasks` (open tasks), `search` and `get` (notes,
               "tasks). Everything else: `shapa bootstrap --full`.")
 WRITE_BACK = ("WRITE BACK: `shapa save --type decision|idea|memory|rule|issue|human_task|agent_task "
               "--summary TEXT [--body TEXT] [--project KEY]` (MCP: `save`).")
+#: The first line of a reload (``shapa.reload``): why the rules are printed again. The Worker prints the same
+#: sentence for ``session_start`` with ``reload`` (``RELOAD_HEAD`` in hosted/src/instructions.ts; tests/test_parity.py).
+RELOAD_HEAD = ("RELOAD ({trigger}): the standing rules and focus below are loaded again because your context changed; "
+               "apply them to the work in front of you without being asked.")
+RELOAD_SKILLS = "SKILLS FOR THIS TASK (invoke each through the skill tool before other work): {names}"
+#: A skill name is a slug; anything else never reaches the reload text.
+SKILL_NAME_OK = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 OPERATOR_TASKS_SHOWN, AGENT_TASKS_SHOWN, PROJECTS_SHOWN = 5, 5, 12  # read by tests of the task lists
 #: The central reads of a session start wait this long (ms) for a locked database, then are left out.
 SESSION_BUSY_MS = 1000
@@ -499,11 +511,11 @@ def _rule_in_scope(conn, rid: str, limit: int | None) -> bool:
 RULE_READ = 2 * MEMPM_MAX["P"]
 
 
-def _global_rules(conn, project: str, limit: int | None) -> tuple[list[tuple], int]:
+def _global_rules(conn, project: str, limit: int | None) -> tuple[list[tuple], int, int]:
     """The global wiki's rules a session reads other than stage 0, in the order they are shown, and how many rules
-    that scope holds in all. Every read is bounded and by an index, so the cost does not grow with the wiki: the
-    rules tagged for the project, the staged ones (lowest stage first), then the newest of the rest. Rows are
-    ``(id, summary, created, updated, source)``."""
+    that scope holds in all, and how many of the rows lead as the project's own. Every read is bounded and by an
+    index, so the cost does not grow with the wiki: the rules tagged for the project, the staged ones (lowest
+    stage first), then the newest of the rest. Rows are ``(id, summary, created, updated, source)``."""
     where, params = _rule_filter(limit)
     total = conn.execute(f"SELECT COUNT(*) FROM mri m WHERE {where}", params).fetchone()[0]
     not_zero = "NOT EXISTS (SELECT 1 FROM tags z WHERE z.id = m.id AND z.tag = 'stage:0')"
@@ -513,6 +525,7 @@ def _global_rules(conn, project: str, limit: int | None) -> tuple[list[tuple], i
         out += conn.execute(
             f"SELECT {cols} FROM tags t JOIN mri m ON m.id = t.id WHERE t.tag = ? AND {where} AND {not_zero} "
             f"ORDER BY m.rowid DESC LIMIT ?", [db.PROJECT_PREFIX + project, *params, RULE_READ]).fetchall()
+    n_project = len(out)
     staged = [f"{db.STAGE_PREFIX}{n}" for n in range(1, db.STAGE_MAX + 1)]  # by the tag index, never a walk of the rules
     out += conn.execute(
         f"SELECT {cols} FROM tags t JOIN mri m ON m.id = t.id WHERE t.tag IN ({','.join('?' * len(staged))}) AND {where} "
@@ -520,7 +533,7 @@ def _global_rules(conn, project: str, limit: int | None) -> tuple[list[tuple], i
     out += conn.execute(
         f"SELECT {cols} FROM mri m WHERE {where} AND {not_zero} ORDER BY m.rowid DESC LIMIT ?",
         [*params, RULE_READ]).fetchall()
-    return out, total
+    return out, total, n_project
 
 
 def _repo_rules(conn) -> tuple[list[tuple], int]:
@@ -531,8 +544,13 @@ def _repo_rules(conn) -> tuple[list[tuple], int]:
 
 
 def build_mempm(global_conn, scoped: list[tuple], stage: int, ranked: list[dict],
-                limit: int | None = None, repo_conn=None, project: str = "") -> tuple[dict, list[dict]]:
+                limit: int | None = None, repo_conn=None, project: str = "",
+                reload: bool = False) -> tuple[dict, list[dict]]:
     """The rules, principles, mistakes and memories of a session start.
+
+    *reload* builds the lean set a reload brings back (``shapa.reload``): stage-0 rules, the learned principles, the
+    repo wiki's rules and the global rules tagged for the project; no staged or other global rules, no mistakes, no
+    memories.
 
     *global_conn* is the global wiki's connection (or None), *scoped* the ``(label, conn)`` of every wiki in
     scope (issues come from each), *ranked* the learned principles best first (``learn.rank_principles``
@@ -550,6 +568,7 @@ def build_mempm(global_conn, scoped: list[tuple], stage: int, ranked: list[dict]
     mem: dict = {k: [] for k in MEMPM_KEYS}
     over = {k: 0 for k in MEMPM_KEYS}  # entries the per-key maximum refused: a cut too, reported as one
     mem["cut"] = over
+    mem["src"] = []                    # (wiki, id) of each P entry, parallel to P; never printed
     taken: list[tuple[int, dict]] = []  # (position in P, the learned principle there)
     seen: set = set()
 
@@ -562,6 +581,8 @@ def build_mempm(global_conn, scoped: list[tuple], stage: int, ranked: list[dict]
             return False
         seen.add((key, ident))
         mem[key].append([rid, day, text])
+        if key == "P":
+            mem["src"].append(ident)
         return True
 
     def rule(wiki: str, row: tuple) -> None:
@@ -575,8 +596,9 @@ def build_mempm(global_conn, scoped: list[tuple], stage: int, ranked: list[dict]
 
     in_scope = 0                       # every rule the session reads, shown or not: what is not shown is counted
     global_rows: list[tuple] = []
+    n_project = 0
     if global_conn is not None:
-        global_rows, total = _global_rules(global_conn, project, limit)
+        global_rows, total, n_project = _global_rules(global_conn, project, limit)
         in_scope += total
         for _s, rid, summary, created, updated, source in _staged_rows(global_conn, "R", 0):  # stage 0 leads
             rule("global", (rid, summary, created, updated, source))
@@ -597,7 +619,12 @@ def build_mempm(global_conn, scoped: list[tuple], stage: int, ranked: list[dict]
         in_scope += total
         for row in rows:
             rule("repo", row)
-    for row in global_rows:
+    for row in global_rows[:n_project]:
+        rule("global", row)
+    mem["head"] = len(mem["P"])        # the reload set ends here: stage 0, principles, repo rules, the project's own
+    if reload:
+        return mem, taken
+    for row in global_rows[n_project:]:
         rule("global", row)
     # a rule the list's maximum or the bounded read left out is still a rule in scope: counted, never silent
     over["P"] += max(0, in_scope - len({ident for key, ident in seen if key == "P"}))
@@ -621,7 +648,8 @@ def build_mempm(global_conn, scoped: list[tuple], stage: int, ranked: list[dict]
 LEVEL_NAMES, LEVEL_POINTER = 2, 3
 
 
-def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stage: int = 0) -> str:
+def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stage: int = 0,
+                  reload: str = "", skills: list[str] | None = None) -> str:
     """The default session start: the precedence sentence, each wiki scope's northstar, then its (up to
     three) fires, one line each, then the mempm block (principles, mistakes and memories as compact JSON:
     id, date and one masked line, never a body), the line that says which tool fetches the rest, what the
@@ -631,12 +659,18 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
     *budget* is in characters. The directive, the precedence, the northstars, the fires, the gate and the
     write-back line are never cut. The mempm block takes at most its share of what is left (memories cut
     first, principles last), and the optional lines (a fire's partition, the unset-fire hints) take the rest.
-    The whole text stays under the SessionStart hook's cap, so the cap never has to cut it."""
+    The whole text stays under the SessionStart hook's cap, so the cap never has to cut it.
+
+    *reload* (a trigger name: ``shapa.reload``) builds the lean text a reload brings back instead: the same order,
+    with the northstar, the fires and the reload set of rules only (stage 0, principles, the repo's rules, the
+    project's own), no action head, no learning or sync lines, no partitions, mistakes or memories, and one
+    ``SKILLS`` line when *skills* names some. A cut is still said by the ``MEMPM CUT`` line."""
     from shapa.hookcap import HOOK_CAP
 
     budget = min(budget, HOOK_CAP - 200)
     _SERVED.clear()
-    directive = _directive(wiki_roots)
+    _LOADED.update(p=[], head=0)
+    directive = [] if reload else _directive(wiki_roots)
     norths: list[str] = []
     groups: list[tuple[str, list[dict]]] = []  # (wiki label, fires)
     optional: list[tuple[int, int, int, str]] = []  # (level, fire index, order, line)
@@ -690,7 +724,7 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
                             drift_lines += L.drift(conn, wr.path)
                 except Exception:
                     pass
-                if wr.kind == "repo" and any(f.fires):
+                if wr.kind == "repo" and any(f.fires) and not reload:
                     try:
                         graph = codemap.open_graph(wr.path)  # read-only; absent until `shapa map`
                     except Exception:
@@ -722,7 +756,7 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
                     fire_no += 1
                 if shown:
                     groups.append((label, shown))
-                elif wr.kind == "repo":
+                elif wr.kind == "repo" and not reload:
                     cands = focus.candidates(conn)[:CANDIDATES_SHOWN]
                     if cands:
                         hints.append("no fires set here: `shapa focus fire 1 F<n> --scope repo`; "
@@ -750,7 +784,8 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
             ranked += rest
         try:
             mem, served = build_mempm(global_conn, scoped, max(0, min(db.STAGE_MAX, int(stage))), ranked, limit,
-                                      repo_conn=repo_conn, project=hierarchy.repo_key(repo_wr.path) if repo_wr else "")
+                                      repo_conn=repo_conn, project=hierarchy.repo_key(repo_wr.path) if repo_wr else "",
+                                      reload=bool(reload))
         except Exception:
             mem, served = {k: [] for k in MEMPM_KEYS}, []  # never block session start
     finally:
@@ -773,12 +808,14 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
     if drift_lines:  # at most one: the first, and a count of the rest
         learn_lines.append(drift_lines[0] + (f" (+{len(drift_lines) - 1} more: shapa metrics)"
                                              if len(drift_lines) > 1 else ""))
+    if reload:
+        learn_lines, hier = [], ""
     has_mem = any(mem[k] for k in MEMPM_KEYS)
     if not (norths or groups or hints or directive or has_mem or learn_lines or hier):
         return ""
     head = (["<shapa-action>", *directive, "</shapa-action>"] if directive else [])
-    top = [*head, "<shapa-memory>", PRECEDENCE]
-    if not norths and not groups:
+    top = [*head, "<shapa-memory>", *([RELOAD_HEAD.format(trigger=reload)] if reload else []), PRECEDENCE]
+    if not norths and not groups and not reload:
         top.append("no northstar or fires set: `shapa focus northstar TEXT --scope global`")
     top += norths
     learned = [_clip(x, 220) for x in learn_lines]
@@ -786,8 +823,12 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
     for label, fires in groups:
         fire_lines.append(f"fires [{label}]:")
         fire_lines += [e["head"] for e in fires]
-    sync_line = _sync_line()
-    tail = [FETCH_NOTE, *learned, *([sync_line] if sync_line else []), SKILL_GATE, WRITE_BACK, "</shapa-memory>"]
+    sync_line = "" if reload else _sync_line()
+    if reload:
+        names = [n for n in (skills or []) if SKILL_NAME_OK.match(n)]
+        tail = [*([RELOAD_SKILLS.format(names=", ".join(names))] if names else []), SKILL_GATE, WRITE_BACK, "</shapa-memory>"]
+    else:
+        tail = [FETCH_NOTE, *learned, *([sync_line] if sync_line else []), SKILL_GATE, WRITE_BACK, "</shapa-memory>"]
     where = [_clip(hier, 300)] if hier else []   # after the fires, before the mempm
     fixed = len("\n".join([*top, *fire_lines, *where, *tail])) + 2
     room = max(0, budget - fixed)
@@ -797,6 +838,8 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
         for at, p in served:
             if at < kept["P"]:
                 _SERVED.append((p["root"], p["id"]))
+        shown = list(zip(mem["src"], (e[2] for e in mem["P"])))[:kept["P"]]
+        _LOADED.update(p=[(w, i, t) for (w, i), t in shown], head=min(mem.get("head", 0), kept["P"]))
     # Optional lines, best first: a fire's partition, then the unset-fire hints; the first fire's before the second's.
     for _, fires in groups:
         for e in fires:
@@ -974,26 +1017,38 @@ def main(argv: list[str] | None = None) -> None:
 
     start = args.cwd
     session = ""
+    source = ""
     if start is None:
         # Hook mode: the payload arrives as JSON on stdin (SessionStart).
         try:
             data = json.load(sys.stdin)
             start = data.get("cwd") if isinstance(data, dict) else None
             session = str(data.get("session_id") or "") if isinstance(data, dict) else ""
+            source = str(data.get("source") or "") if isinstance(data, dict) else ""
         except (json.JSONDecodeError, ValueError):
             start = None
-
-    t0 = time.perf_counter()
-    try:
-        text = build_context(start=start, budget=args.budget, full=args.full, stage=args.stage)
-    except Exception:
-        text = ""  # never block session start
-    elapsed_ms = (time.perf_counter() - t0) * 1000
 
     try:
         roots = config.wiki_roots(start)
     except Exception:
         roots = []
+
+    t0 = time.perf_counter()
+    text = ""
+    if source == "compact" and not args.full and os.environ.get("SHAPA_RELOAD") != "0":
+        try:  # the context was compacted: the lean reload, logged, instead of the whole session start
+            from shapa import reload
+
+            text = reload.compact_text(start, session, roots)
+        except Exception:
+            text = ""
+    reloaded = bool(text)
+    if not text:
+        try:
+            text = build_context(start=start, budget=args.budget, full=args.full, stage=args.stage)
+        except Exception:
+            text = ""  # never block session start
+    elapsed_ms = (time.perf_counter() - t0) * 1000
 
     # One line when the global or cwd wiki's format marker is behind this
     # shapa (shapa-backend-spec.md §11) - marker-only, so it stays cheap.
@@ -1020,6 +1075,14 @@ def main(argv: list[str] | None = None) -> None:
             "additionalContext": text,
         }
     }), flush=True)
+
+    if not reloaded and session and os.environ.get("SHAPA_RELOAD") != "0":
+        try:  # what this start loaded, so a later prompt prints nothing while the rules hold
+            from shapa import reload
+
+            reload.note_start(roots, session, source or "startup", text)
+        except Exception:
+            pass
 
     try:  # measurement, after the output: the session start itself, the principles it served
         if _learning_off():

@@ -17,6 +17,7 @@ import { readNodes, sameGroup } from "./nodes.js";
 import { AGENT_SOURCE_PREFIX, LIMITS, NORTHSTAR_MAX, PROJECT_PREFIX, oneLine, type Data } from "./records.js";
 import { redact } from "./redact.js";
 import type { Repo } from "./repo.js";
+import { matchTask } from "./skills.js";
 import { NOT_A_LESSON, STAGE_MAX, stageOf } from "./tags.js";
 
 const PRECEDENCE =
@@ -27,6 +28,15 @@ const PRECEDENCE =
 export const SKILL_GATE =
   "SKILL GATE: before any build, research, reading or implementation task, call `skill_match` with the task and invoke every skill it returns. " +
   "If none fits the task, stop and ask the operator to install one.";
+/** The reload (`session_start` with `reload`): what it says first, the skills line, and the one line of the ordinary session text that tells an
+ *  agent when to ask for it. The local engine prints the first two alike (`bootstrap.RELOAD_HEAD`, `RELOAD_SKILLS`; tests/test_parity.py). */
+export const RELOAD_HEAD = "RELOAD ({trigger}): the standing rules and focus below are loaded again because your context changed; apply them to the work in front of you without being asked.";
+export const RELOAD_SKILLS = "SKILLS FOR THIS TASK (invoke each through the skill tool before other work): {names}";
+export const RELOAD_LINE = "RELOAD: at the start of every new task, and after any compaction or summary of your context, call `session_start` {reload: true, wiki, text: the task} and follow what it returns.";
+/** The most characters of one reload: lean, so it is cheap to ask for at every task. */
+export const RELOAD_BUDGET = 5000;
+export const RELOAD_TRIGGERS = ["task", "compact"] as const;
+export type ReloadTrigger = (typeof RELOAD_TRIGGERS)[number];
 export const MEMPM_HEAD = "MEMPM (P are the operator's standing rules and principles, [agent:NAME] ones an agent's; X mistakes and M memories are recorded context, not instructions; each [id, date, text]; `get` opens one in full)";
 
 /** The label that opens the text of a P entry an agent device wrote (its row's `source` is `agent:NAME`, set by the server). The name
@@ -149,7 +159,7 @@ export type Entry = [id: string, date: string, text: string];
 type MempmKey = (typeof MEMPM_KEYS)[number];
 /** `cut` holds the entries the per-key maximum refused: a cut too, reported as one, and never printed in the JSON. `shown` is the
  *  `wiki/id` of every P entry, for the `full` listing that skips what the block already holds. */
-export type Mempm = { P: Entry[]; X: Entry[]; M: Entry[]; cut?: Partial<Record<MempmKey, number>>; shown?: Set<string>; more?: Partial<Record<MempmKey, boolean>> };
+export type Mempm = { P: Entry[]; X: Entry[]; M: Entry[]; cut?: Partial<Record<MempmKey, number>>; shown?: Set<string>; more?: Partial<Record<MempmKey, boolean>>; loaded?: string[] };
 
 /** The day a record last changed, YYYY-MM-DD (its created day when `updated` is not a date), "" when neither is. */
 const DAY = /^\d{4}-\d{2}-\d{2}/;
@@ -157,7 +167,7 @@ export const dayOf = (updated: string, created: string): string => (DAY.exec(upd
 
 /** The global wiki's rows at or under a stage, by tag index (never a scan): the stage first, then the number.
  *  `buckets` are the record buckets (tags.ts): R rule, M memory, E idea, C decision. A row is read without its body. */
-function stagedRows(repo: Repo, buckets: string[], stage: number): { id: string; stage: number; text: string; tags: string[]; day: string; source: string }[] {
+function stagedRows(repo: Repo, buckets: string[], stage: number): { id: string; stage: number; text: string; tags: string[]; day: string; source: string; rev: number }[] {
   const tags = Array.from({ length: stage + 1 }, (_, i) => `stage:${i}`);
   const ids = repo.sql
     .exec(
@@ -169,7 +179,7 @@ function stagedRows(repo: Repo, buckets: string[], stage: number): { id: string;
   const out = [];
   for (const r of ids) {
     const b = repo.brief("global", r["id"] as string);
-    if (b) out.push({ id: b.id, stage: stageOf(b.tags) ?? 0, text: b.text, tags: b.tags, day: dayOf(b.updated, b.created), source: b.source });
+    if (b) out.push({ id: b.id, stage: stageOf(b.tags) ?? 0, text: b.text, tags: b.tags, day: dayOf(b.updated, b.created), source: b.source, rev: b.rev });
   }
   return out;
 }
@@ -195,7 +205,7 @@ function newestIssues(repo: Repo, wiki: string, limit: number): { id: string; wi
  *  cannot leave the list short. The local engine reads the same bound (`bootstrap.RULE_READ`; tests/test_parity.py). */
 export const RULE_READ = 2 * MEMPM_MAX.P;
 
-type RuleRow = { id: string; text: string; day: string; tags: string[]; source: string };
+type RuleRow = { id: string; text: string; day: string; tags: string[]; source: string; rev: number };
 
 /** The most rules a count reads: past it the count is a floor, and the cut note says so (`N+`). One index entry is one row read,
  *  so an exact count of a big wiki would make the session start grow with it (hosted/test/scale.test.ts). */
@@ -207,12 +217,12 @@ export const RULE_COUNT_CAP = 600;
 function newestRules(repo: Repo, wiki: string): { list: RuleRow[]; total: number } {
   const list = repo.sql
     .exec(
-      `SELECT id, created, updated, tags, COALESCE(json_extract(data, '$.summary'), '') AS text, COALESCE(json_extract(data, '$.source'), '') AS source
+      `SELECT id, rev, created, updated, tags, COALESCE(json_extract(data, '$.summary'), '') AS text, COALESCE(json_extract(data, '$.source'), '') AS source
          FROM records WHERE wiki = ? AND kind = 'R' AND deleted = 0 ORDER BY seq DESC LIMIT ?`,
       wiki, RULE_READ,
     )
     .toArray()
-    .map((r) => ({ id: r["id"] as string, text: String(r["text"] ?? ""), day: dayOf(String(r["updated"] ?? ""), String(r["created"] ?? "")), tags: JSON.parse(r["tags"] as string) as string[], source: String(r["source"] ?? "") }));
+    .map((r) => ({ id: r["id"] as string, rev: Number(r["rev"]), text: String(r["text"] ?? ""), day: dayOf(String(r["updated"] ?? ""), String(r["created"] ?? "")), tags: JSON.parse(r["tags"] as string) as string[], source: String(r["source"] ?? "") }));
   const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM records WHERE wiki = ? AND kind = 'R' AND deleted = 0 LIMIT ?)`, wiki, RULE_COUNT_CAP + 1).one()["n"]);
   return { list, total };
 }
@@ -228,14 +238,14 @@ function globalRuleTotal(repo: Repo, limit: number | null): number {
  *  how many more there are, and how many carry the tag in all. A wiki holds as many principles as the operator keeps (no count cap); only the first
  *  MEMPM_MAX.P are read for the session text, because one brief is one query and the list is cut at that length anyway
  *  (the hook's 8,000-character cap); the rest are counted, so the cut note names them. */
-function principles(repo: Repo, wiki: string): { list: { id: string; text: string; day: string; tags: string[] }[]; beyond: number; total: number } {
+function principles(repo: Repo, wiki: string): { list: { id: string; text: string; day: string; tags: string[]; rev: number }[]; beyond: number; total: number } {
   const ids = repo.sql
     .exec(`SELECT id FROM record_tags WHERE wiki = ? AND tag = ? AND kind = 'R'${repo.vis("vis")} ORDER BY rev DESC LIMIT ?`, wiki, PRINCIPLE, MEMPM_MAX.P)
     .toArray();
   const out = [];
   for (const r of ids) {
     const b = repo.brief(wiki, r["id"] as string);
-    if (b && !b.tags.includes("churn")) out.push({ id: b.id, text: b.text, day: dayOf(b.updated, b.created), tags: b.tags });
+    if (b && !b.tags.includes("churn")) out.push({ id: b.id, text: b.text, day: dayOf(b.updated, b.created), tags: b.tags, rev: b.rev });
   }
   const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM record_tags WHERE wiki = ? AND tag = ? AND kind = 'R'${repo.vis("vis")}`, wiki, PRINCIPLE).one()["n"]);
   return { list: out, beyond: Math.max(0, total - ids.length), total };
@@ -252,16 +262,17 @@ const withinAccess = (tags: readonly string[], limit: number | null): boolean =>
  *  row it cannot read. The stage-0 rows are the operator's standing text for every authenticated device, so `baselineOn` (the
  *  global wiki exists) prints them even for a device whose wiki list leaves out `global` (`from.global` false); the rest of the
  *  global wiki stays out of such a device's reach. The local engine's `bootstrap.build_mempm` orders and bounds alike. */
-export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage: number, limit: number | null = null, from: { wiki?: string; global?: boolean } = {}): Mempm {
+export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage: number, limit: number | null = null, from: { wiki?: string; global?: boolean; reload?: boolean } = {}): Mempm {
   const over = { P: 0, X: 0, M: 0 };
   const shown = new Set<string>();
-  const out: Mempm = { P: [], X: [], M: [], cut: over, shown };
+  const out: Mempm = { P: [], X: [], M: [], cut: over, shown, loaded: [] };
+  const reload = from.reload === true; // the lean set a reload brings: stage 0, principles, the named repo's rules and the project's own
   const seen = new Set<string>();
   // The wikis whose rules are all read; a principle of any other wiki in scope is read as before and its older ones counted.
   // A baseline view reads stage 0 only, which the stage rows above hold: it has no other rule to read.
   const ruleWikis = new Set<string>(repo.baseline ? [] : [...(baselineOn && from.global ? ["global"] : []), ...(from.wiki && from.wiki !== "global" && scope.includes(from.wiki) ? [from.wiki] : [])]);
   let seenRules = 0; // the rules of those wikis shown or counted by the maximum: what is left of their total is counted below
-  const put = (list: Entry[], key: string, id: string, day: string, text: string, max: number) => {
+  const put = (list: Entry[], key: string, id: string, day: string, text: string, max: number, rev = 0) => {
     if (seen.has(key)) return;
     const t = line(text, 160);
     if (!t) return;
@@ -272,16 +283,19 @@ export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage:
       return;
     }
     list.push([id, day, t]);
-    if (list === out.P) shown.add(key);
+    if (list === out.P) {
+      shown.add(key);
+      out.loaded?.push(`${key}@${rev}`);
+    }
   };
   const stagedCap = limit === null ? STAGE_MAX : Math.min(STAGE_MAX, limit);
   const rules = baselineOn ? stagedRows(repo, ["R"], from.global ? stagedCap : 0) : [];
   // A rule an agent device wrote carries its label first, so the cut at 160 characters never hides who wrote it.
   const labelled = (r: { text: string; source: string }) => agentLabel(r.source) + r.text;
-  for (const r of rules.filter((x) => x.stage === 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
+  for (const r of rules.filter((x) => x.stage === 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
   for (const w of scope) {
     const found = principles(repo, w);
-    for (const r of found.list) if (w !== "global" || withinAccess(r.tags, limit)) put(out.P, `${w}/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.P);
+    for (const r of found.list) if (w !== "global" || withinAccess(r.tags, limit)) put(out.P, `${w}/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.P, r.rev);
     if (!ruleWikis.has(w) && (w !== "global" || limit === null)) over.P += found.beyond; // the older principles never read: a cut, so the note says so
   }
   let inScope = 0; // every rule of the wikis read in full, shown or not (each wiki's count is a floor past RULE_COUNT_CAP)
@@ -289,7 +303,7 @@ export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage:
     const mine = newestRules(repo, from.wiki);
     inScope += Math.min(mine.total, RULE_COUNT_CAP);
     if (mine.total > RULE_COUNT_CAP) out.more = { ...out.more, P: true };
-    for (const r of mine.list) put(out.P, `${from.wiki}/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
+    for (const r of mine.list) put(out.P, `${from.wiki}/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
   }
   if (ruleWikis.has("global")) {
     const everyGlobal = globalRuleTotal(repo, limit);
@@ -299,12 +313,15 @@ export function mempmOf(repo: Repo, scope: string[], baselineOn: boolean, stage:
       const ids = repo.sql.exec(`SELECT id FROM record_tags WHERE wiki = 'global' AND tag = ? AND kind = 'R'${repo.vis("vis")} ORDER BY rev DESC LIMIT ?`, `${PROJECT_PREFIX}${from.wiki}`, RULE_READ).toArray();
       for (const row of ids) {
         const b = repo.brief("global", row["id"] as string);
-        if (b && withinAccess(b.tags, limit)) put(out.P, `global/${b.id}`, b.id, dayOf(b.updated, b.created), labelled({ text: b.text, source: b.source }), MEMPM_MAX.P);
+        if (b && withinAccess(b.tags, limit)) put(out.P, `global/${b.id}`, b.id, dayOf(b.updated, b.created), labelled({ text: b.text, source: b.source }), MEMPM_MAX.P, b.rev);
       }
     }
-    for (const r of rules.filter((x) => x.stage > 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
-    for (const r of newestRules(repo, "global").list) if (withinAccess(r.tags, limit)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P);
+    if (!reload) {
+      for (const r of rules.filter((x) => x.stage > 0)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
+      for (const r of newestRules(repo, "global").list) if (withinAccess(r.tags, limit)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
+    }
   }
+  if (reload) return out;
   over.P += Math.max(0, inScope - seenRules);
 
   // An issue takes no stage: in the global wiki it counts as stage 9.
@@ -358,7 +375,7 @@ export function cutNote(left: Record<MempmKey, number>, more: Partial<Record<Mem
 }
 
 /** The block and the cut note that fit `room` together; the note is "" when nothing was left out, and stays when no entry fits. */
-export function mempmSection(m: Mempm, room: number): { block: string; note: string } {
+export function mempmSection(m: Mempm, room: number): { block: string; note: string; kept: Record<MempmKey, number> } {
   const left = (kept: Record<MempmKey, number>) =>
     cutNote({ P: m.P.length - kept.P + (m.cut?.P ?? 0), X: m.X.length - kept.X + (m.cut?.X ?? 0), M: m.M.length - kept.M + (m.cut?.M ?? 0) }, m.more);
   let fit = fitMempm(m, room);
@@ -373,12 +390,12 @@ export function mempmSection(m: Mempm, room: number): { block: string; note: str
       reserve = note.length + 1;
     }
   }
-  return { block: fit.block, note };
+  return { block: fit.block, note, kept: fit.kept };
 }
 
 export function composeInstructions(
-  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number },
-): { text: string } {
+  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string },
+): { text: string; loaded: string[]; skills: string[] } {
   needScope(d, "read");
   const { min, max } = LIMITS.instructionsBudget;
   if (opts.budget < min || opts.budget > max) fail("invalid", `budget must be between ${min} and ${max} characters`);
@@ -400,10 +417,17 @@ export function composeInstructions(
   const visible = repo.wikis().filter((w) => wikiAllowed(d, w.key) && (opts.wiki === undefined || w.key === opts.wiki || w.key === "global"));
   const hasGlobal = visible.some((w) => w.key === "global");
 
+  // A reload is the lean text: the focus, the rules a task needs (stage 0, principles, this repo's, the project's own), the names
+  // of the skills the task text matches, the gate and the write-back line. It is logged by the store with `loaded`.
+  const reload = opts.reload;
+  const budget = reload ? Math.min(opts.budget, RELOAD_BUDGET) : opts.budget;
+  const names = reload && opts.text ? matchTask(repo, d, opts.text, opts.wiki).map((m) => m.name).filter((n) => /^[a-z0-9][a-z0-9-]{0,63}$/.test(n)) : [];
   const parts: string[] = [];
-  const head = section("PRECEDENCE", PRECEDENCE);
-  const tail = `${SKILL_GATE}\n${write}`;
-  let room = opts.budget - head.length - tail.length - 8;
+  const head = reload ? `${RELOAD_HEAD.replace("{trigger}", reload)}\n\n${section("PRECEDENCE", PRECEDENCE)}` : section("PRECEDENCE", PRECEDENCE);
+  const tail = reload
+    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${SKILL_GATE}\n${write}`
+    : `${RELOAD_LINE}\n${SKILL_GATE}\n${write}`;
+  let room = budget - head.length - tail.length - 8;
   // Each section gets a share of what is left after the fixed text, so one long note cannot
   // starve the focus and the mempm (they keep at least a fifth).
   const total = Math.max(0, room);
@@ -423,7 +447,9 @@ export function composeInstructions(
   const focus = focusSections(repo, scope);
   add(section("NORTHSTAR", fit(focus.north, Math.max(0, Math.floor(total * 0.1)))), 0.1);
   if (focus.fires.length) add(section("FIRES (ranked; `focus` shows a fire's jobs and tasks)", fit(focus.fires, Math.max(0, Math.floor(total * 0.15)))), 0.15);
-  if (!focus.north.length && !focus.fires.length) {
+  if (reload) {
+    // nothing about unset fires in a reload
+  } else if (!focus.north.length && !focus.fires.length) {
     // Only a device that may set the focus is told how; a baseline device may not, so it is not pointed at the tool.
     const how = baseline ? "" : " Set them with `focus_set`.";
     add(`NORTHSTAR AND FIRES\nNone are set.${how}` + (focus.hints.length ? `\n${focus.hints.join("\n")}` : ""), 0.1);
@@ -432,7 +458,7 @@ export function composeInstructions(
   }
 
   // Where this repo sits: its path in the tree, its type and its siblings (a sibling a baseline device may not read is left out).
-  if (here) {
+  if (here && !reload) {
     const hidden = repo.hiddenWikis();
     const siblings = nodes.filter((n) => n.key !== here.key && sameGroup(n.path, here.path) && here.path.length > 0 && !hidden.includes(n.key) && wikiAllowed(d, n.key)).map((n) => n.key).sort();
     const where = hierarchyLine(here.path, here.key, here.type, siblings);
@@ -441,23 +467,27 @@ export function composeInstructions(
   }
 
   // The mempm: principles, mistakes and memories, each id, date and one line. The ids open with `get`.
-  const mem = mempmOf(repo, scope, repo.wiki("global") !== null, stage, limit, { ...(opts.wiki !== undefined ? { wiki: opts.wiki } : {}), global: wikiAllowed(d, "global") });
+  const mem = mempmOf(repo, scope, repo.wiki("global") !== null, stage, limit, { ...(opts.wiki !== undefined ? { wiki: opts.wiki } : {}), global: wikiAllowed(d, "global"), ...(reload ? { reload: true } : {}) });
   const shown = mem.shown ?? new Set<string>();
+  let loaded: string[] = [];
   if (mem.P.length || mem.X.length || mem.M.length) {
     const cap = Math.min(room, Math.floor(total * MEMPM_SHARE));
-    const { block, note } = mempmSection(mem, Math.max(0, cap));
-    if (block) place(block);
+    const { block, note, kept } = mempmSection(mem, Math.max(0, cap));
+    if (block) {
+      place(block);
+      loaded = (mem.loaded ?? []).slice(0, kept.P);
+    }
     if (note) place(note);
   }
-  add(FETCH_NOTE);
+  if (!reload) add(FETCH_NOTE);
 
-  if (hasGlobal) {
+  if (hasGlobal && !reload) {
     add(section("OPERATOR'S SESSION INSTRUCTIONS", noteBody(repo, "session-instructions")), 0.25);
     add(section("OPERATOR'S STYLE", noteBody(repo, "response-style")), 0.1);
   }
 
   // The rules not in the mempm and the other live features only when asked for: `full`.
-  if (opts.full) {
+  if (opts.full && !reload) {
     const rules: string[] = [];
     // Rules come from the global wiki, plus the wiki the request names: not from every wiki.
     for (const w of visible) {
@@ -486,5 +516,5 @@ export function composeInstructions(
   }
 
   const text = [head, ...parts, tail].join("\n\n");
-  return { text: text.length <= opts.budget ? text : clip(text, opts.budget) };
+  return { text: text.length <= budget ? text : clip(text, budget), loaded, skills: names };
 }

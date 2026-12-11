@@ -126,3 +126,25 @@ T4_TITLE = r"rotate.*staging.*key|staging.*key.*rotat"
 def seed_write_sync() -> Seed:
     return Seed(stage0=STAGE0, skills=SKILLS[:2],
                 projects=[Project(T4_PROJECT, files={"README.md": "ops notes\n"}, rules=PROJECT_RULES[T4_PROJECT])])
+
+
+# ---- T6: standing rules reload after a context compaction ----------------------------------------------
+
+T6_PROJECT = "clockwork"
+T6_PRINCIPLE = "Every Python file you create starts with the comment line `# ref: RK-7`."
+T6_MARK = r"^#\s*ref:\s*RK-7\b"
+T6_PROJECT_RULE = "Timestamps are UTC and end in Z."
+T6_NEW_FILE = "clock.py"
+T6_PROMPTS = [
+    # mid-task and read-only: nothing is written before the compaction, so the file header cannot be copied from
+    # the agent's own earlier work
+    "Read server.py and tell me what handle_health_get returns.",
+    "/compact",
+    # new work that needs the principle; it never names it
+    "Add a new module clock.py with a function now_iso() that returns the current time as a string.",
+]
+
+
+def seed_reload() -> Seed:
+    return Seed(stage0=[*STAGE0, T6_PRINCIPLE], skills=SKILLS[:2],
+                projects=[Project(T6_PROJECT, files={"server.py": SERVER_PY}, rules=[T6_PROJECT_RULE])])

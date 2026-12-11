@@ -75,7 +75,7 @@ describe("session start (MCP session_start)", () => {
     // the MCP tool takes no client flavor any more
     const list = await rpc(token, "tools/list", {});
     const start = (list.json.result.tools as { name: string; inputSchema: { properties: Record<string, unknown> } }[]).find((t) => t.name === "session_start")!;
-    expect(Object.keys(start.inputSchema.properties).sort()).toEqual(["budget", "full", "stage", "wiki"]);
+    expect(Object.keys(start.inputSchema.properties).sort()).toEqual(["budget", "full", "reload", "stage", "text", "trigger", "wiki"]);
   });
 
   it("stays within the budget and never cuts the gate or the write-back line", async () => {
