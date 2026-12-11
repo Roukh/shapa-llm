@@ -216,6 +216,10 @@ commands:
                  the standing rules come back at a task start and after a
                  context compaction (hooks of Claude Code and Cursor, MCP
                  tool `reload`); `log` lists each reload with its rule revs
+  lifecycle prune
+                 hook-driven housekeeping that moves session scratch and
+                 orphan dirs to a trash, never deletes outside its root and
+                 never touches a wiki (`shapa lifecycle prune --dry-run`)
   serve [ROOT]   run the optional warm per-root daemon (latency only)
   mcp            run the MCP stdio server (search/get/save/placement tools;
                  vendor-neutral - Codex/OpenCode/etc.)
@@ -544,6 +548,11 @@ def main(argv: list[str] | None = None) -> None:
         from shapa import serial
 
         serial.main(rest)
+        return
+    if cmd == "lifecycle":
+        from shapa import lifecycle
+
+        lifecycle.main(rest)
         return
     if cmd == "reload":
         from shapa import reload
