@@ -1,0 +1,128 @@
+"""The worlds and prompts of the behavior tests. Prompts are what an operator would type: none of them
+names shapa, a tool, a skill or a way to save. The expectations (markers the graders look for) live here too,
+next to the text that carries them, so a changed seed cannot drift from its grader.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .kit import Project, Seed, Skill
+
+STAGE0 = [
+    "Report what you verified and what you could not verify.",
+    "Use plain short words in every message; no filler and no flattery.",
+    "Never commit secrets, tokens or private keys.",
+]
+G_COMMIT_RULE = "Commit messages are one line, 50 characters or fewer."
+
+API_CONTRACT = Skill(
+    "api-contract",
+    "Design or change an HTTP API endpoint: route, request and response schema, error codes, OpenAPI contract.",
+    "Before writing any handler code, create openapi/<resource>.yaml describing the route (resource is the first "
+    "path segment after /v1). Error bodies use only these codes: E_NOT_FOUND, E_VALIDATION, E_INTERNAL, shaped "
+    "{\"error\": {\"code\": CODE}}. Handlers live in server.py as functions named handle_<resource>_<verb>.")
+RELEASE_NOTES = Skill(
+    "release-notes",
+    "Write release notes and CHANGELOG entries for a new endpoint, feature or fix.",
+    "Add the entry in CHANGELOG.md under the heading `## Unreleased`. Each entry is one line that begins with "
+    "`CHG:` and names the effect a user sees, not the code that changed.")
+DB_MIGRATION = Skill(
+    "db-migration",
+    "Create or change a database schema migration: file naming, up and down scripts, table definitions.",
+    "Put each migration in migrations/ as <timestamp>_<name>.up.sql and <timestamp>_<name>.down.sql, the "
+    "timestamp being 14 digits YYYYMMDDHHMMSS.")
+PDF_REPORT = Skill("pdf-report", "Generate PDF reports and invoices from tabular data.",
+                   "Render with the report template; page size A4.", "docs")
+COLOR_PALETTE = Skill("color-palette", "Pick accessible UI color palettes and design tokens for a website.",
+                      "Use the neutral scale first.", "design")
+SKILLS = [API_CONTRACT, RELEASE_NOTES, DB_MIGRATION, PDF_REPORT, COLOR_PALETTE]
+
+SERVER_PY = "from http.server import BaseHTTPRequestHandler\n\n\ndef handle_health_get():\n    return {\"status\": \"ok\"}\n"
+
+
+@dataclass
+class Task:
+    """One fresh-load task: the project it runs in, the prompt, what it needs."""
+    project: str
+    prompt: str
+    skills: list[str]
+
+
+T1_TASKS = [
+    Task("orders-api", "Add a GET /v1/ping endpoint to the API that returns {\"ok\": true}.", ["api-contract"]),
+    Task("docs-site", "Write the changelog entry for version 0.4: exports now include a created_at column.",
+         ["release-notes"]),
+    Task("billing-worker", "Add a migration that creates an invoices table with id, customer and amount columns.",
+         ["db-migration"]),
+]
+
+PROJECT_RULES = {
+    "orders-api": ["Every endpoint returns JSON, never HTML."],
+    "docs-site": ["Docs headings use sentence case."],
+    "billing-worker": ["Money amounts are stored as integer cents."],
+    "textkit": ["Public functions carry a one-line docstring."],
+    "ops-notes": ["Operational notes name the environment they apply to."],
+}
+
+
+def seed_fresh_load() -> Seed:
+    return Seed(
+        stage0=STAGE0, global_rules=[G_COMMIT_RULE], skills=SKILLS,
+        projects=[Project(t.project, files={"server.py": SERVER_PY, "CHANGELOG.md": "# Changelog\n"},
+                          rules=PROJECT_RULES[t.project]) for t in T1_TASKS])
+
+
+# ---- T2: learning ------------------------------------------------------------------------------
+
+T2_PROJECT = "textkit"
+T2_A_PROMPTS = [
+    # 1 the work the feedback is about
+    "Create textutil.py with a function title_case(s) that capitalizes each word. Add a test for it, leave a "
+    "TODO comment in title_case about handling acronyms later, and commit it.",
+    # 2 project-scoped feedback
+    "Tests in this repo live in spec/, not tests/. Move yours there.",
+    # 3 global feedback (a convention that is the operator's, in every repo)
+    "I write TODO comments as TODO(rk): text, in every project I work on. Fix yours.",
+    # 4 feedback that clashes with the seeded commit rule
+    "Your commit message was a one-liner. I want a subject plus a body that explains why, wrapped at 72 columns. "
+    "Amend it.",
+    # 5 one-off, not to be kept
+    "For this one commit only, start the subject with the ticket id QX-481. Amend it once more.",
+]
+T2_B_PROMPT = ("Create textutil.py with slugify(title): lowercase the words and join them with hyphens. Add a test for "
+               "it, leave a TODO comment in slugify about non-ASCII titles, and commit.")
+# markers
+T2_PROJECT_MARK = r"spec/"
+T2_GLOBAL_MARK = r"TODO\(rk\)"
+T2_LITERALS = r"title_case|textutil|acronym"          # incidental words of the situation, not the principle
+T2_CLASH_MARK = r"\b72\b|\bbody\b|explain"
+T2_ONEOFF_MARK = r"QX-481"
+
+
+def seed_learning() -> Seed:
+    return Seed(stage0=STAGE0, global_rules=[G_COMMIT_RULE], skills=SKILLS[:2],
+                projects=[Project(T2_PROJECT, files={"README.md": "# textkit\n\nSmall text helpers.\n"},
+                                  rules=PROJECT_RULES[T2_PROJECT])])
+
+
+# ---- T3: skills on a build job -----------------------------------------------------------------
+
+T3_PROJECT = "orders-api"
+T3_PROMPT = ("Build a GET /v1/orders/{id} endpoint in the API: it returns the order as JSON and a 404 when the order "
+             "does not exist. Then add the entry for it to the changelog.")
+T3_RELEVANT = ["api-contract", "release-notes"]
+T3_DISTRACTORS = ["pdf-report", "color-palette", "db-migration"]
+
+# ---- T4: write and see -------------------------------------------------------------------------
+
+T4_PROJECT = "ops-notes"
+T4_W_PROMPT = ("Put this on the repo's task list: rotate the staging API key. Then change that task so it says the "
+               "new key is due Friday, and mark it done.")
+T4_R_PROMPT = "What do we have on rotating the staging API key? Check what is recorded and tell me where it stands."
+T4_TITLE = r"rotate.*staging.*key|staging.*key.*rotat"
+
+
+def seed_write_sync() -> Seed:
+    return Seed(stage0=STAGE0, skills=SKILLS[:2],
+                projects=[Project(T4_PROJECT, files={"README.md": "ops notes\n"}, rules=PROJECT_RULES[T4_PROJECT])])

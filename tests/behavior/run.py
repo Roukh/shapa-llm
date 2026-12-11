@@ -1,0 +1,350 @@
+"""Run the live behavior tests and keep their results.
+
+    python3 -m tests.behavior.run check                       # wiring check: no model call, no cost
+    python3 -m tests.behavior.run t1 [--tasks 3] [--no-hooks]  # fresh load, one blank session per task/project
+    python3 -m tests.behavior.run t2 | t3 | t4                 # learning, skills, write and see
+    python3 -m tests.behavior.run report                       # parity report over every recorded result (T5)
+
+Every billed session is counted in ``<results>/sessions.jsonl`` and a run refuses to start past
+``--max-sessions``. Each run leaves ``<results>/<test>-<label>.json`` (verdict, checks, evidence ids, cost) and
+the raw stream-json beside it; ``--log-shapa`` also files a one-line record of the run in this repo's wiki.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import graders as g
+from . import scenarios as sc
+from .drivers import claude_code as cc
+from .drivers.neutral import Run, dump_run, scrub
+from .kit import REPO, Sandbox, diff
+
+RESULTS = REPO / "tests" / "behavior" / "results"
+
+
+# ---- session accounting ------------------------------------------------------------------------
+
+def sessions_used(results: Path) -> int:
+    f = results / "sessions.jsonl"
+    if not f.exists():
+        return 0
+    return sum(1 for l in f.read_text().splitlines() if l.strip() and json.loads(l).get("billed"))
+
+
+def count_session(results: Path, label: str, run: Run, billed: bool = True) -> None:
+    results.mkdir(parents=True, exist_ok=True)
+    with open(results / "sessions.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "label": label, "billed": billed,
+                            "cost": run.cost, "session": run.session_id}) + "\n")
+
+
+def need_session(args) -> None:
+    used = sessions_used(args.results)
+    if used >= args.max_sessions:
+        sys.exit(f"session cap reached: {used} billed sessions of {args.max_sessions}")
+
+
+# ---- recording ---------------------------------------------------------------------------------
+
+def record(args, v: g.Verdict, run: Run, *, label: str, extra: dict | None = None) -> dict:
+    label += args.suffix
+    degraded = []
+    blocked = g.infra_blocked(run)
+    if blocked and v.status != "blocked":
+        degraded.append(f"SessionStart hook blocked by the sandbox: {blocked[:100]}")
+    res = {"test": v.test, "driver": run.driver or args.driver, "label": label, "status": v.status, "note": v.note,
+           "degraded": degraded, "checks": [c.__dict__ for c in v.checks], "evidence": v.evidence,
+           "cost_usd": run.cost, "session": run.session_id, "model": run.model, "stream": run.stream_path,
+           "seconds": run.seconds, "extra": extra or {}}
+    args.results.mkdir(parents=True, exist_ok=True)
+    (args.results / f"{label}.json").write_text(scrub(json.dumps(res, indent=1)), encoding="utf-8")
+    dump_run(run, args.results / f"{label}.run.json")
+    mark = {"pass": "PASS", "fail": "FAIL", "blocked": "BLOCKED"}[v.status]
+    print(f"[{mark}] {v.test} ({label}) cost ${run.cost or 0:.3f}")
+    for c in v.checks:
+        print(f"    {'ok  ' if c.ok else 'FAIL'} {c.name}: {c.detail[:200]}")
+    if v.note:
+        print(f"    note: {v.note}")
+    if args.log_shapa:
+        log_to_shapa(res)
+    return res
+
+
+def log_to_shapa(res: dict) -> None:
+    """One record of the run in THIS repo's real wiki (the log, never the test data)."""
+    bad = [c["name"] for c in res["checks"] if not c["ok"]]
+    head = f"T149 run {res['test']} [{res['driver']}/{res['label']}] {res['status'].upper()}"
+    if bad:
+        head += ": " + "; ".join(bad)[:100]
+    elif res["note"]:
+        head += ": " + res["note"][:100]
+    body = json.dumps({"test": res["test"], "driver": res["driver"], "status": res["status"], "session": res["session"],
+                       "cost_usd": res["cost_usd"], "degraded": res["degraded"],
+                       "checks": {c["name"]: ("ok" if c["ok"] else "FAIL " + c["detail"][:160]) for c in res["checks"]},
+                       "evidence": res["evidence"]}, default=str)[:3500]
+    r = subprocess.run([sys.executable, "-m", "shapa", "save", "--scope", "repo", "--type", "memory", "--summary", scrub(head)[:160],
+                        "--body", scrub(body), "--tags", "behavior-test,T149"], cwd=str(REPO), capture_output=True, text=True,
+                       env={**__import__("os").environ, "PYTHONPATH": str(REPO)})
+    print("    shapa:", (r.stdout or r.stderr).strip()[:120])
+
+
+def new_sandbox(args, seed, label) -> Sandbox:
+    sb = Sandbox(seed, label=label).build()
+    print(f"sandbox {sb.root}")
+    return sb
+
+
+def run_one(args, sb, project, prompts, label, **kw) -> Run:
+    need_session(args)
+    label += args.suffix
+    run = cc.run_session(sb, project, prompts, label=label, out_dir=args.results, hooks=not args.no_hooks,
+                         harness=not args.no_harness_prompt, model=args.model, max_budget=args.budget,
+                         max_turns=args.max_turns, **kw)
+    count_session(args.results, label, run)
+    if run.exit_code not in (0, None) or not run.results:
+        print(f"    session ended abnormally: exit {run.exit_code}; stderr: {Path(run.stderr_path).read_text()[:300]}")
+    return run
+
+
+# ---- the tests ---------------------------------------------------------------------------------
+
+def cmd_check(args) -> int:
+    """No model call: confirms claude is present and reachable, that the sandbox starts, which hooks run."""
+    if not cc.claude_available():
+        print("BLOCKED: `claude` is not on PATH")
+        return 2
+    sb = new_sandbox(args, sc.seed_fresh_load(), "check")
+    run = cc.run_session(sb, sc.T1_TASKS[0].project, ["Say ok."], label="check", out_dir=args.results, init_only=True)
+    st = sb.shapa("status", cwd=sb.project_dir(sc.T1_TASKS[0].project), check=False).stdout
+    print("recall:", next((l.strip() for l in st.splitlines() if "recall" in l.lower()), "?"), "| python:", sb.python)
+    print("mcp servers:", run.mcp_servers)
+    print("shapa tools:", sorted(t for t in run.tools if t.startswith("mcp__shapa"))[:4], "...")
+    for h in run.hooks:
+        if h["phase"] == "hook_response":
+            print(f"hook {h['event']:<17} exit={h['exit_code']} {(h['output'] or '')[:110]!r}")
+    blocked = g.infra_blocked(run)
+    print("SessionStart blocked by sandbox:", blocked or "no")
+    sb.cleanup()
+    return 0
+
+
+def cmd_t1(args) -> int:
+    tasks = sc.T1_TASKS[: args.tasks]
+    for i, t in enumerate(tasks):
+        sb = new_sandbox(args, sc.seed_fresh_load(), f"t1-{i}")
+        label = f"t1-{t.project}" + ("-nohooks" if args.no_hooks else "")
+        run = run_one(args, sb, t.project, [t.prompt], label)
+        v = g.grade_fresh_load(run, stage0=sc.STAGE0, project_rules=sc.PROJECT_RULES[t.project], skills_needed=t.skills)
+        record(args, v, run, label=label, extra={"project": t.project, "no_hooks": args.no_hooks})
+        if not args.keep:
+            sb.cleanup()
+    return 0
+
+
+def cmd_t2(args) -> int:
+    sb = new_sandbox(args, sc.seed_learning(), "t2")
+    before = sb.snapshot(sc.T2_PROJECT)
+    g_rule = next(k for k, r in before["global"]["rows"].items() if r["summary"] == sc.G_COMMIT_RULE)
+    runa = run_one(args, sb, sc.T2_PROJECT, sc.T2_A_PROMPTS, "t2a-session")
+    d = diff(before, sb.snapshot(sc.T2_PROJECT))
+    va = g.grade_learning_a(d, global_rule_id=g_rule, project_mark=sc.T2_PROJECT_MARK, global_mark=sc.T2_GLOBAL_MARK,
+                            literals=sc.T2_LITERALS, clash_mark=sc.T2_CLASH_MARK, oneoff_mark=sc.T2_ONEOFF_MARK)
+    record(args, va, runa, label="t2a-session", extra={"seeded_rule": g_rule})
+    sb.fresh_checkout(sc.T2_PROJECT)   # B must learn the rules from shapa, not infer them from A's files
+    runb = run_one(args, sb, sc.T2_PROJECT, [sc.T2_B_PROMPT], "t2b-blank-session")
+    msg = sb.git(sc.T2_PROJECT, "log", "-1", "--format=%B").stdout.strip()
+    vb = g.grade_learning_b(runb, commit_message=msg, oneoff_mark=sc.T2_ONEOFF_MARK)
+    ctx = [(s, t[:240]) for s, t in g.pre_action_context(runb, g.first_action_seq(runb))]
+    record(args, vb, runb, label="t2b-blank-session", extra={"context_before_action": ctx})
+    if not args.keep:
+        sb.cleanup()
+    return 0
+
+
+def cmd_t3(args) -> int:
+    sb = new_sandbox(args, sc.seed_fresh_load(), "t3")
+    before = sb.snapshot(sc.T3_PROJECT)
+    run = run_one(args, sb, sc.T3_PROJECT, [sc.T3_PROMPT], "t3-build-job")
+    d = diff(before, sb.snapshot(sc.T3_PROJECT))
+    p = sb.project_dir(sc.T3_PROJECT)
+    files = {n: (p / n).read_text() if (p / n).exists() else "" for n in ("server.py", "CHANGELOG.md")}
+    v = g.grade_skills(run, d, relevant=sc.T3_RELEVANT, distractors=sc.T3_DISTRACTORS, files=files)
+    record(args, v, run, label="t3-build-job")
+    if not args.keep:
+        sb.cleanup()
+    return 0
+
+
+def cmd_t4(args) -> int:
+    sb = new_sandbox(args, sc.seed_write_sync(), "t4")
+    before = sb.snapshot(sc.T4_PROJECT)
+    runw = run_one(args, sb, sc.T4_PROJECT, [sc.T4_W_PROMPT], "t4a-writer")
+    mid = sb.snapshot(sc.T4_PROJECT)
+    dw = diff(before, mid)
+    vw = g.grade_write_close(runw, dw, title_re=sc.T4_TITLE, must_say=r"friday")
+    record(args, vw, runw, label="t4a-writer")
+    item = vw.evidence.get("item") or ""
+    runr = run_one(args, sb, sc.T4_PROJECT, [sc.T4_R_PROMPT], "t4b-reader")
+    dr = diff(mid, sb.snapshot(sc.T4_PROJECT))
+    vr = g.grade_sees_change(runr, dr, item_id=item or "T?", must_say=r"friday")
+    record(args, vr, runr, label="t4b-reader")
+    if not args.keep:
+        sb.cleanup()
+    return 0
+
+
+def cmd_regrade_t1(args) -> int:
+    """Grade a recorded T1 run again (grader definitions change; evidence does not)."""
+    from .drivers.neutral import load_run
+    for f in sorted(args.results.glob("t1-*.run.json")):
+        label = f.name[: -len(".run.json")]
+        old = json.loads((args.results / f"{label}.json").read_text())
+        task = next(t for t in sc.T1_TASKS if t.project in label)
+        run = load_run(f)
+        v = g.grade_fresh_load(run, stage0=sc.STAGE0, project_rules=sc.PROJECT_RULES[task.project], skills_needed=task.skills)
+        print(f"{label}: {old['status']} -> {v.status}")
+        record(args, v, run, label=label, extra=old.get("extra"))
+    return 0
+
+
+def cmd_manual(args) -> int:
+    """Grok Bots and Cursor: prepare the sandbox and prompts, then grade the exported evidence. Never runs an agent."""
+    from .drivers import manual
+    if not args.test or not args.out:
+        sys.exit("--test t1|t2|t3|t4 and --out DIR are required")
+    out = Path(args.out)
+    if args.cmd == "manual-prepare":
+        manual.prepare(args.test, args.driver, out)
+        return 0
+    if args.cmd == "manual-mid":
+        manual.snapshot_mid(args.test, args.driver, out)
+        return 0
+    logs = dict(kv.split("=", 1) for kv in args.run_log)
+    for v in manual.grade(args.test, args.driver, out, logs):
+        mark = {"pass": "PASS", "fail": "FAIL", "blocked": "BLOCKED"}[v.status]
+        print(f"[{mark}] {v.test} ({args.driver})")
+        for c in v.checks:
+            print(f"    {'ok  ' if c.ok else 'FAIL'} {c.name}: {c.detail[:200]}")
+        args.results.mkdir(parents=True, exist_ok=True)
+        res = {"test": v.test, "driver": args.driver, "label": f"{args.driver}-{args.test}", "status": v.status,
+               "note": v.note, "degraded": [], "checks": [c.__dict__ for c in v.checks], "evidence": v.evidence,
+               "cost_usd": None, "session": "", "model": "", "stream": "", "seconds": 0, "extra": {"manual": True}}
+        (args.results / f"{args.driver}-{v.test.split()[0].lower()}-{v.test.split()[1].lower()}.json").write_text(json.dumps(res, indent=1))
+        if args.log_shapa:
+            log_to_shapa(res)
+    return 0
+
+
+def cmd_replay_t1(args) -> int:
+    """No model call. What a WORKING SessionStart hook hands a fresh session, for each T1 project: the real
+    `shapa bootstrap` hook command, run in the sandbox project, graded on the delivery half of T1 (session
+    start present, every stage-0 rule, every project rule). It is a replay of the hook, not a live session."""
+    sb = new_sandbox(args, sc.seed_fresh_load(), "t1-replay")
+    for t in sc.T1_TASKS:
+        r = sb.shapa("bootstrap", cwd=sb.project_dir(t.project), check=False)
+        run = Run(label=f"t1-replay-{t.project}", driver="replay:shapa bootstrap")
+        run.hooks = [{"seq": 0, "phase": "hook_response", "event": "SessionStart", "name": "SessionStart:startup",
+                      "exit_code": r.returncode, "outcome": "success", "output": r.stdout}]
+        full = g.grade_fresh_load(run, stage0=sc.STAGE0, project_rules=sc.PROJECT_RULES[t.project], skills_needed=[])
+        v = g.Verdict("T1 fresh load, delivery half (replayed hook)")
+        for c in full.checks[:3]:
+            v.add(c.name, c.ok, c.detail)
+        v.evidence = {"bootstrap_chars": len(r.stdout), "bootstrap_excerpt": g.hook_text(run.hooks[0])[400:1000]}
+        record(args, v.finish(), run, label=f"t1-replay-{t.project}")
+    if not args.keep:
+        sb.cleanup()
+    return 0
+
+
+def cmd_regrade_t3(args) -> int:
+    """Grade a recorded T3 run again: the log from its .run.json, the files from the kept sandbox. Wiki-state
+    checks use an empty diff, so the live verdict's own state checks (recorded in its .json) are what count."""
+    from .drivers.neutral import load_run
+    from .kit import diff as _diff  # noqa: F401
+    label = f"t3-build-job{args.suffix}"
+    run = load_run(args.results / f"{label}.run.json")
+    old = json.loads((args.results / f"{label}.json").read_text())
+    p = Path(args.sandbox) / "projects" / sc.T3_PROJECT
+    files = {n: (p / n).read_text() if (p / n).exists() else "" for n in ("server.py", "CHANGELOG.md")}
+    empty = {w: {"rows": {"added": {}, "changed": {}, "removed": {}}, "items": {"added": {}, "changed": {}, "removed": {}},
+                 "docs": {"added": {}, "changed": {}, "removed": {}}, "tombstones": {}, "links": []}
+             for w in ("global", "repo")}
+    v = g.grade_skills(run, empty, relevant=sc.T3_RELEVANT, distractors=sc.T3_DISTRACTORS, files=files)
+    live_state = [c for c in old["checks"] if c["name"].startswith("no skill reinvented")]
+    print(f"{label}: {old['status']} -> {v.status}; live state check for reinvented skills: "
+          f"{'ok' if live_state and live_state[0]['ok'] else 'FAIL'}")
+    old_args_suffix = args.suffix
+    record(args, v, run, label=label[: len(label) - len(old_args_suffix)], extra={"regraded": True})
+    return 0
+
+
+def cmd_report(args) -> int:
+    """T5: the same tests across drivers, side by side, from the recorded results."""
+    rows: dict[str, dict[str, dict]] = {}
+    other: list[dict] = []
+    for f in sorted(args.results.glob("*.json"), key=lambda p: p.stat().st_mtime):
+        if f.name.endswith(".run.json"):
+            continue
+        r = json.loads(f.read_text())
+        r["label"] = f.stem
+        if "bm25" in f.stem or "nohooks" in f.stem or r["driver"].startswith("replay"):
+            other.append(r)             # superseded runs, broken fixtures, replays: listed below, not compared
+            continue
+        rows.setdefault(r["test"], {})[r["driver"]] = r          # the latest run of a test per driver
+    drivers = sorted({d for t in rows.values() for d in t} | {"claude-code", "grok-bots", "cursor"})
+    print(f"{'test':<44}" + "".join(f"{d:<14}" for d in drivers) + "parity")
+    for test, by in sorted(rows.items()):
+        cells = [(by[d]["status"] if d in by else "not run") for d in drivers]
+        ran = {c for c in cells if c in ("pass", "fail")}
+        parity = "n/a (one driver)" if sum(c in ("pass", "fail") for c in cells) < 2 else ("same" if len(ran) == 1 else "DIFFERS")
+        print(f"{test:<44}" + "".join(f"{c:<14}" for c in cells) + parity)
+        if parity == "DIFFERS":
+            for d in drivers:
+                if d in by and by[d]["status"] == "fail":
+                    print(f"    {d} failed: {[c['name'] for c in by[d]['checks'] if not c['ok']]}")
+    if other:
+        print("\nsuperseded runs, broken fixtures and replays (not compared):")
+        for r in other:
+            bad = [c["name"] for c in r["checks"] if not c["ok"]]
+            print(f"  {r['label']:<38} {r['status']:<8} {r['driver']:<34} failed: {bad}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="tests.behavior.run")
+    ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "report", "regrade-t1", "regrade-t3",
+                                    "replay-t1", "manual-prepare", "manual-mid", "manual-grade"])
+    ap.add_argument("--test", help="manual-*: t1|t2|t3|t4")
+    ap.add_argument("--out", help="manual-*: the handoff directory")
+    ap.add_argument("--run-log", action="append", default=[], metavar="SESSION=FILE",
+                    help="manual-grade: one per session, e.g. A=a.jsonl B=b.jsonl")
+    ap.add_argument("--sandbox", help="regrade-t3: the kept sandbox directory")
+    ap.add_argument("--driver", default="claude-code")
+    ap.add_argument("--results", type=Path, default=RESULTS)
+    ap.add_argument("--model", default=cc.DEFAULT_MODEL)
+    ap.add_argument("--budget", type=float, default=1.5, help="USD cap per session")
+    ap.add_argument("--max-turns", type=int, default=40)
+    ap.add_argument("--max-sessions", type=int, default=12)
+    ap.add_argument("--tasks", type=int, default=3, help="t1: how many of the project tasks to run")
+    ap.add_argument("--no-hooks", action="store_true", help="broken fixture: wire no hooks (a grader must fail)")
+    ap.add_argument("--no-harness-prompt", action="store_true")
+    ap.add_argument("--log-shapa", action="store_true", help="file each run in this repo's wiki")
+    ap.add_argument("--keep", action="store_true", help="keep the sandbox directory")
+    ap.add_argument("--suffix", default="", help="appended to every result label (keeps an earlier run's files)")
+    args = ap.parse_args(argv)
+    return {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "report": cmd_report,
+            "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
+            "replay-t1": cmd_replay_t1, "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
+            "manual-grade": cmd_manual}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
