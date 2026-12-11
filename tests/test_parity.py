@@ -354,7 +354,7 @@ def test_no_request_field_can_set_a_device_verification():
     """`verified_at` is written only by the consent page, the admin mint and the re-verification route: never from a request body or a token."""
     writers = [m.group(0) for p in sorted(SRC.glob("*.ts")) for m in re.finditer(r"[^\n]*verified_at[^\n]*", p.read_text(encoding="utf-8"))
                if re.search(r"UPDATE devices SET[^\n]*verified_at|INSERT INTO devices[^\n]*verified_at", m.group(0))]
-    assert len(writers) == 4  # create, verified(), lapse(), and the one-time grading of a store that predates it
+    assert len(writers) == 3  # create, verified(), and the one-time grading of a store that predates it (a new-place lapse sets its own flag)
     for p in sorted(SRC.glob("*.ts")):
         text = p.read_text(encoding="utf-8")
         assert "props.verified" not in text and "props?.verified" not in text and "body.verified" not in text

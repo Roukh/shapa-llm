@@ -19,8 +19,37 @@ export { ShapaStore } from "./store.js";
 const app = createApp();
 const PRM_ROOT_PATH = "/.well-known/oauth-protected-resource";
 const PRM_PATH = `${PRM_ROOT_PATH}/mcp`;
-/** A token request is a short form; a longer body is the library's to refuse, not worth reading here. */
+/** A token request is a short form. A longer body is refused here, before the library reads it: the library parses the whole
+ *  form, so a refresh token padded past a limit that only this check applied would skip the replay detection below. */
 const TOKEN_BODY_MAX = 8192;
+
+/** The body as text, or null when it is longer than the cap (read as a stream, so an unbounded body is never buffered). */
+async function cappedText(request: Request): Promise<string | null> {
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > TOKEN_BODY_MAX) return null;
+  const body = request.clone().body;
+  if (!body) return "";
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > TOKEN_BODY_MAX) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
 
 /** A refresh token is single-use: the provider accepts the previous one once more (a lost response), which would let a stolen
  *  token and the real one race. Here a token it already accepted, presented again, ends the grant (OAuth 2.1, s4.3.1: replay of
@@ -28,9 +57,15 @@ const TOKEN_BODY_MAX = 8192;
  *  accepted it, so a made-up token can never name someone else's device. */
 async function token(request: Request, env: Env, ctx: ExecutionContext, kit: OAuthKit): Promise<Response> {
   if (request.method !== "POST") return kit.server.fetch(request, env, ctx);
-  const text = new TextDecoder().decode(await request.clone().arrayBuffer());
-  const form = text.length <= TOKEN_BODY_MAX ? new URLSearchParams(text) : null;
-  const refresh = form?.get("grant_type") === "refresh_token" ? form.get("refresh_token") : null;
+  const text = await cappedText(request);
+  if (text === null) {
+    return Response.json(
+      { error: "invalid_request", error_description: `the request body is longer than ${TOKEN_BODY_MAX} bytes` },
+      { status: 400, headers: { "Cache-Control": "no-store", Pragma: "no-cache" } },
+    );
+  }
+  const form = new URLSearchParams(text);
+  const refresh = form.get("grant_type") === "refresh_token" ? form.get("refresh_token") : null;
   if (!refresh) return kit.server.fetch(request, env, ctx);
 
   const s = store(env);

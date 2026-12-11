@@ -64,8 +64,10 @@ export async function submitConsent(
   over: { cookies?: string; ip?: string } = {},
 ): Promise<Response> {
   const form = new URLSearchParams();
+  // The owner confirms a redirect host nobody approved before by typing it: by default the tests type the right one.
+  const redirect = new URL(page.url, BASE).searchParams.get("redirect_uri") ?? REDIRECT;
   const all: Record<string, string | string[]> = {
-    handle: page.handle, csrf: page.csrf, owner_key: OWNER, totp: fields["totp"] ?? await freshTotp(), device_name: "Test app", scope: ["read", "write"], decision: "approve", ...fields,
+    handle: page.handle, csrf: page.csrf, owner_key: OWNER, confirm_host: new URL(redirect).hostname, totp: fields["totp"] ?? await freshTotp(), device_name: "Test app", scope: ["read", "write"], decision: "approve", ...fields,
   };
   for (const [k, v] of Object.entries(all)) for (const x of Array.isArray(v) ? v : [v]) form.append(k, x);
   const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded", cookie: over.cookies ?? page.cookies };

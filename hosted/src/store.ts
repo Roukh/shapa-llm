@@ -13,7 +13,7 @@ import { type AuditEvent, Events } from "./audit.js";
 import { type Device, Devices, type Reach, needWiki, scopesCoherent, validDeviceName, validScopes, validWikis, wikiAllowed } from "./devices.js";
 import { ApiError, type ErrorCode, fail, run, type Out } from "./errors.js";
 import type { ReqMeta } from "./meta.js";
-import { TOTP_SEED_FAIL_LIMIT, base32, cleanCode, matchStep, newSeed, openSeed, sealSeed, totpKeyConfigured } from "./totp.js";
+import { TOTP_DAILY_FAIL_CAP, TOTP_LOCK_STEPS_MS, TOTP_SEED_FAIL_LIMIT, TOTP_STRIKE_DECAY_MS, base32, cleanCode, matchStep, newSeed, openSeed, sealSeed, totpKeyConfigured } from "./totp.js";
 import { DAY_MS, LAPSED_MESSAGE, PLACE_MESSAGE, PURGE_AFTER_DAYS, REFRESH_MAX_AGE_S, reverifyDays } from "./verify.js";
 import * as focus from "./focus.js";
 import { composeInstructions } from "./instructions.js";
@@ -44,7 +44,19 @@ export const STORE_NAME = "main";
 const NO_META: ReqMeta = { ip: "unknown", country: "", asn: "", ua: "" };
 /** The key the second factor's failure run is counted under, across every address (an address is never this). */
 const SEED_KEY = "totp:seed";
+/** What a refused enrolment says: the window is the Worker owner's to open, not the owner key's. */
+export const ENROLL_CLOSED_MESSAGE = "enrolment is closed: the Worker owner opens it with the variable SHAPA_TOTP_ENROLL=open (wrangler.jsonc vars, then deploy), enrols, and removes it again";
 const placeOf = (m: ReqMeta): string => (m.country || m.asn ? `${m.country}|${m.asn}` : "");
+
+/** What the first transaction of a code check counted, so the check can take it back. */
+interface Counted {
+  sealed: string;
+  ipRow: number;
+  seedRow: number;
+  /** The lock this attempt set when it was the one to reach the limit (0: none), and what the lock fields were before. */
+  mine: number;
+  prev: { strikes: number; strikeTs: number; lockedUntil: number };
+}
 
 type Gate = { ok: true; d: Device } | { ok: false; code: ErrorCode; message: string; headers?: Record<string, string> };
 
@@ -97,6 +109,12 @@ export class ShapaStore extends DurableObject<Env> {
       return { ok: false, code: "unauthorized", message: LAPSED_MESSAGE };
     }
     const place = placeOf(meta);
+    if (d.lapsed) {
+      // The place that withdrew the trust stays the one waiting for approval: a later request from elsewhere cannot swap it
+      // under the owner who is looking at it. It is logged (once an hour).
+      if (place && place !== d.pending_place && !this.events.recent(d.id, "lapse", 3_600_000)) this.events.add("lapse", d.id, meta, `another place ${place} while ${d.pending_place || "a check"} waits`);
+      return { ok: false, code: "unauthorized", message: PLACE_MESSAGE };
+    }
     if (place && (this.env as { SHAPA_PLACE_CHECK?: string }).SHAPA_PLACE_CHECK !== "0") {
       const known = this.devices.places(d.id);
       if (known.length === 0) this.devices.learnPlace(d.id, place); // the first place a credential is used from is where it is known from
@@ -155,7 +173,7 @@ export class ShapaStore extends DurableObject<Env> {
 
   private listing(d: Device): DeviceListing {
     const at = Date.parse(d.verified_at);
-    return { ...d, verify_expires: Number.isFinite(at) && !d.revoked ? new Date(at + this.reverifyMs).toISOString().replace(/\.\d{3}Z$/, "Z") : null };
+    return { ...d, verify_expires: Number.isFinite(at) && !d.revoked && !d.lapsed ? new Date(at + this.reverifyMs).toISOString().replace(/\.\d{3}Z$/, "Z") : null };
   }
 
   /** Revoke one device (idempotent). The refusal of its tokens is immediate: every request re-reads this row. */
@@ -195,15 +213,40 @@ export class ShapaStore extends DurableObject<Env> {
   }
 
   /** The owner proved themselves again for this device (owner key + a one-time code, already checked): it is trusted for
-   *  another interval. A place that forced the check is accepted here, since this is the owner saying it was them. */
-  reverifyDevice(id: string, meta: ReqMeta = NO_META): Out<DeviceListing> {
+   *  another interval. A place that forced the check is accepted only when the owner names it (`place`, as the device list
+   *  shows it): another place may have turned up since the owner looked, and it must not ride along. */
+  reverifyDevice(id: string, meta: ReqMeta = NO_META, place = ""): Out<DeviceListing> {
     return this.tx(() => {
       const d = this.devices.get(id);
       if (!d) fail("not_found", `no device ${id}`);
       if (d.revoked) fail("conflict", `device ${id} is revoked: sign in or mint again`);
+      if (d.pending_place !== "" && place !== d.pending_place) {
+        fail("conflict", place === ""
+          ? `device ${id} waits for a new place to be approved: list the devices, check the place, and name it`
+          : "the place waiting for approval is not the one you confirmed: list the devices and check it again");
+      }
       this.devices.verified(id);
-      this.events.add("verify", id, meta, d.name);
+      this.events.add("verify", id, meta, d.pending_place ? `${d.name}; accepted place ${d.pending_place}` : d.name);
       return this.listing(this.devices.get(id)!);
+    });
+  }
+
+  // --- redirect hosts the owner approved (the consent page) ----------------------------------
+
+  hostApproved(host: string): Out<boolean> {
+    return this.tx(() => this.ctx.storage.sql.exec(`SELECT 1 FROM approved_hosts WHERE host = ?`, host).toArray().length > 0);
+  }
+
+  /** Remember a redirect host the owner confirmed (at most 100 are kept; the oldest is forgotten). */
+  approveHost(host: string, meta: ReqMeta = NO_META): Out<true> {
+    return this.tx(() => {
+      const sql = this.ctx.storage.sql;
+      const fresh = sql.exec(`INSERT OR IGNORE INTO approved_hosts (host, ts) VALUES (?, ?)`, host, nowIso()).rowsWritten > 0;
+      if (fresh) {
+        sql.exec(`DELETE FROM approved_hosts WHERE host NOT IN (SELECT host FROM approved_hosts ORDER BY ts DESC, host LIMIT 100)`);
+        this.events.add("host", "", meta, `redirect host ${host.slice(0, 100)} approved`);
+      }
+      return true as const;
     });
   }
 
@@ -266,42 +309,89 @@ export class ShapaStore extends DurableObject<Env> {
     });
   }
 
-  /** Check a one-time code against the active seed or the pending one. Failures are counted per address and across every
-   *  address; a step that was ever accepted is never accepted again (the compare-and-set is in one synchronous block, so two
-   *  requests with one code cannot both pass). The refusal is the same whether the code was wrong, old or used. */
+  /** Check a one-time code against the active seed or the pending one. The attempt is COUNTED in the first transaction,
+   *  before the first await (the HMAC), and taken back only when the code turns out right: counted afterwards, a burst of
+   *  parallel requests would all read the counters before any of them recorded a failure, and all pass. Three limits apply:
+   *  per address (5 per 15 minutes), a lock for the seed across every address that grows each time it is reached (15
+   *  minutes, 1 hour, 4 hours, then 24 hours), and a daily cap of failures for the whole Worker. A step that was ever accepted
+   *  is never accepted again (the compare-and-set is in one synchronous block, so two requests with one code cannot both
+   *  pass). The refusal is the same whether the code was wrong, old or used. */
   private async checkCode(which: "seed" | "pending", rawCode: unknown, meta: ReqMeta): Promise<Out<number>> {
     const key = (this.env as { SHAPA_TOTP_KEY?: string }).SHAPA_TOTP_KEY;
     if (!totpKeyConfigured(this.env as { SHAPA_TOTP_KEY?: string }) || key === undefined) {
       return { ok: false, code: "unavailable", message: "the second factor is not configured on this server (set the secret SHAPA_TOTP_KEY, 32 or more characters)" };
     }
-    const pre = this.tx(() => {
-      const wait = Math.max(this.devices.blockedFor(meta.ip), this.devices.blockedFor(SEED_KEY, TOTP_SEED_FAIL_LIMIT));
+    const pre = this.tx((): Counted => {
+      const sql = this.ctx.storage.sql;
+      const now = Date.now();
+      const r = sql.exec(`SELECT ${which} AS sealed, strikes, strike_ts, locked_until, day_start, day_fails FROM totp WHERE id = 1`).toArray()[0];
+      const lockedUntil = Number(r?.["locked_until"] ?? 0);
+      const dayStart = Number(r?.["day_start"] ?? 0);
+      const dayLive = now - dayStart < DAY_MS;
+      const dayFails = dayLive ? Number(r?.["day_fails"] ?? 0) : 0;
+      const wait = Math.max(
+        this.devices.blockedFor(meta.ip),
+        Math.ceil((lockedUntil - now) / 1000),
+        dayFails >= TOTP_DAILY_FAIL_CAP ? Math.ceil((dayStart + DAY_MS - now) / 1000) : 0,
+      );
       if (wait > 0) throw new ApiError("rate_limited", "too many failed attempts; try again later", undefined, { "Retry-After": String(wait) });
-      const r = this.ctx.storage.sql.exec(`SELECT ${which} AS sealed FROM totp WHERE id = 1`).toArray()[0];
-      return String(r?.["sealed"] ?? "");
+      const sealed = String(r?.["sealed"] ?? "");
+      if (!sealed) return { sealed, ipRow: 0, seedRow: 0, mine: 0, prev: { strikes: 0, strikeTs: 0, lockedUntil: 0 } };
+      const ipRow = this.devices.recordAttempt(meta.ip);
+      const seedRow = this.devices.recordAttempt(SEED_KEY);
+      const prev = { strikes: Number(r?.["strikes"] ?? 0), strikeTs: Number(r?.["strike_ts"] ?? 0), lockedUntil };
+      let { strikes, strikeTs } = prev;
+      let mine = 0;
+      if (this.devices.attemptsIn(SEED_KEY) >= TOTP_SEED_FAIL_LIMIT) {
+        if (now - strikeTs > TOTP_STRIKE_DECAY_MS) strikes = 0;
+        mine = now + TOTP_LOCK_STEPS_MS[Math.min(strikes, TOTP_LOCK_STEPS_MS.length - 1)]!;
+        strikes += 1;
+        strikeTs = now;
+        sql.exec(`DELETE FROM attempts WHERE ip = ?`, SEED_KEY);
+      }
+      sql.exec(
+        `UPDATE totp SET strikes = ?, strike_ts = ?, locked_until = ?, day_start = ?, day_fails = ? WHERE id = 1`,
+        strikes, strikeTs, mine || lockedUntil, dayLive ? dayStart : now, dayFails + 1,
+      );
+      return { sealed, ipRow, seedRow, mine, prev };
     });
     if (!pre.ok) return pre;
-    if (!pre.value) {
+    const counted = pre.value;
+    if (!counted.sealed) {
       return { ok: false, code: "unavailable", message: which === "seed" ? "no second factor is enrolled: run `shapa remote totp enroll`" : "no enrolment is waiting for a code: run `shapa remote totp enroll`" };
     }
-    const seed = await openSeed(key, pre.value);
-    if (!seed) return { ok: false, code: "unavailable", message: "the stored second factor cannot be read with this SHAPA_TOTP_KEY: restore the key, or reset the enrolment with wrangler" };
+    const seed = await openSeed(key, counted.sealed);
+    if (!seed) {
+      this.ctx.storage.transactionSync(() => this.undo(counted));
+      return { ok: false, code: "unavailable", message: "the stored second factor cannot be read with this SHAPA_TOTP_KEY: restore the key, or reset the enrolment with wrangler" };
+    }
     const code = cleanCode(rawCode);
     const step = code === null ? null : await matchStep(seed, code, Date.now());
     const post = this.ctx.storage.transactionSync((): { ok: true; step: number } | { ok: false } => {
       const last = Number(this.ctx.storage.sql.exec(`SELECT last_step FROM totp WHERE id = 1`).one()["last_step"]);
       if (step !== null && step > last) {
         this.ctx.storage.sql.exec(`UPDATE totp SET last_step = ? WHERE id = 1`, step);
-        this.devices.clearFailures(SEED_KEY);
+        this.undo(counted);
+        // A success ends the run of failures before it (not the attempts still in flight behind it) and the lock steps.
+        this.ctx.storage.sql.exec(`DELETE FROM attempts WHERE ip = ? AND rowid <= ?`, SEED_KEY, counted.seedRow);
+        this.ctx.storage.sql.exec(`UPDATE totp SET strikes = 0 WHERE id = 1 AND locked_until <= ?`, Date.now());
         return { ok: true, step };
       }
-      this.devices.recordFailure(meta.ip);
-      this.devices.recordFailure(SEED_KEY);
       this.events.add("verify_failed", "", meta, which === "seed" ? "wrong or used one-time code" : "wrong code at enrolment");
       return { ok: false };
     });
     if (post.ok) return { ok: true, value: post.step };
     return { ok: false, code: "unauthorized", message: "wrong or already used code" };
+  }
+
+  /** Take an attempt back: it was right, or the server could not judge it. A lock that this very attempt set is lifted too,
+   *  so the owner's fifth try, if it is the right one, never locks the owner out. */
+  private undo(c: Counted): void {
+    const sql = this.ctx.storage.sql;
+    this.devices.forgetAttempt(c.ipRow);
+    this.devices.forgetAttempt(c.seedRow);
+    sql.exec(`UPDATE totp SET day_fails = MAX(day_fails - 1, 0) WHERE id = 1`);
+    if (c.mine) sql.exec(`UPDATE totp SET strikes = ?, strike_ts = ?, locked_until = ? WHERE id = 1 AND locked_until = ?`, c.prev.strikes, c.prev.strikeTs, c.prev.lockedUntil, c.mine);
   }
 
   /** The owner's one-time code, as a step-up for an action (mint, reverify, revoke-all, a new enrolment). */
@@ -318,16 +408,24 @@ export class ShapaStore extends DurableObject<Env> {
     if (!totpKeyConfigured(this.env as { SHAPA_TOTP_KEY?: string }) || key === undefined) {
       return { ok: false, code: "unavailable", message: "the second factor is not configured on this server (set the secret SHAPA_TOTP_KEY, 32 or more characters)" };
     }
-    // An enrolled seed is replaced only by someone holding a current code. The one way round is the recovery path: the owner
-    // holds the Worker account, so a rotated SHAPA_TOTP_KEY leaves the stored seal unreadable, and then the owner key alone may enrol.
-    const held = this.ctx.storage.sql.exec(`SELECT seed FROM totp WHERE id = 1`).toArray()[0]?.["seed"];
-    if (typeof held === "string" && held !== "" && (await openSeed(key, held)) !== null) {
+    // An enrolled seed that this Worker can read is replaced only by someone holding a current code. With none (the first
+    // enrolment, a seed sealed under a key since rotated, or a pending seed left waiting) the owner key alone would do, and
+    // so would anyone who learned it: so then the Worker's owner opens a window with a variable and closes it again.
+    const row = this.ctx.storage.sql.exec(`SELECT seed, pending FROM totp WHERE id = 1`).toArray()[0];
+    const held = String(row?.["seed"] ?? "");
+    const waiting = String(row?.["pending"] ?? "");
+    if (held !== "" && (await openSeed(key, held)) !== null) {
       const chk = await this.checkCode("seed", code, meta);
       if (!chk.ok) return chk;
+    } else if ((this.env as { SHAPA_TOTP_ENROLL?: string }).SHAPA_TOTP_ENROLL !== "open") {
+      return { ok: false, code: "forbidden", message: ENROLL_CLOSED_MESSAGE };
     }
     const seed = newSeed();
     const sealed = await sealSeed(key, seed);
     return this.tx(() => {
+      // The checks above straddled awaits: what they judged must still be what is stored.
+      const now = this.ctx.storage.sql.exec(`SELECT seed, pending FROM totp WHERE id = 1`).toArray()[0];
+      if (String(now?.["seed"] ?? "") !== held || String(now?.["pending"] ?? "") !== waiting) fail("conflict", "the enrolment changed while this one was starting: try again");
       this.ctx.storage.sql.exec(
         `INSERT INTO totp (id, seed, pending, last_step, updated) VALUES (1, '', ?, 0, ?) ON CONFLICT (id) DO UPDATE SET pending = excluded.pending, updated = excluded.updated`,
         sealed, nowIso(),
@@ -357,7 +455,7 @@ export class ShapaStore extends DurableObject<Env> {
 
   ownerFailed(ip: string): Out<number> {
     return this.tx(() => {
-      this.devices.recordFailure(ip);
+      this.devices.recordAttempt(ip);
       return this.devices.blockedFor(ip);
     });
   }

@@ -623,6 +623,8 @@ export const DeviceOut = z.object({
   verified_at: z.string().describe("When the owner last proved themselves for this device (empty: never, or withdrawn)."),
   verify_expires: z.string().nullable().describe("When that check runs out and the device must be verified again."),
   client_id: z.string().describe("The OAuth client a grant came from (empty for a token)."),
+  lapsed: z.boolean().describe("A request from a new place withdrew the trust: refused until the owner verifies the device again."),
+  pending_place: z.string().describe("That new place as `country|network` (empty when none waits): the next verification must name it to accept it."),
 }).openapi("Device");
 export const EventOut = z.object({
   id: z.number().int(), ts: z.string(), device: z.string(), event: z.string(), ip: z.string(), country: z.string(), asn: z.string(), ua: z.string(), detail: z.string(),

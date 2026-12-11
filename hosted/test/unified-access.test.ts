@@ -17,7 +17,16 @@ const sql = <T>(fn: (s: SqlStorage) => T) => runInDurableObject(stub(), (_i, sta
 const DAY = 86_400_000;
 const isoAgo = (ms: number) => new Date(Date.now() - ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 const ageDevice = (id: string, ms: number) => sql((s) => s.exec(`UPDATE devices SET verified_at = ? WHERE id = ?`, isoAgo(ms), id));
-const clearAttempts = () => sql((s) => s.exec(`DELETE FROM attempts`));
+const clearAttempts = () => sql((s) => {
+  s.exec(`DELETE FROM attempts`);
+  s.exec(`UPDATE totp SET strikes = 0, strike_ts = 0, locked_until = 0, day_start = 0, day_fails = 0`);
+});
+/** Open or close the enrolment window (the Worker variable SHAPA_TOTP_ENROLL) on the running store. */
+const setEnrol = (value: string | undefined) => runInDurableObject(stub(), (instance) => {
+  const e = (instance as unknown as { env: Record<string, string | undefined> }).env;
+  if (value === undefined) delete e["SHAPA_TOTP_ENROLL"];
+  else e["SHAPA_TOTP_ENROLL"] = value;
+});
 let ipN = 0;
 const ip = () => `198.51.100.${(++ipN % 250) + 1}`;
 const events = async (device?: string) => (await send("GET", `/admin/events?limit=500${device ? `&device=${device}` : ""}`, { token: OWNER })).body.events as { event: string; device: string; ip: string; country: string; asn: string; detail: string; ua: string; ts: string }[];
@@ -107,6 +116,7 @@ describe("TOTP: enrolment (the seed is shown once and kept only sealed)", () => 
     expect((await send("POST", "/admin/totp/enroll", { token: "wrong-key" })).status).toBe(401);
 
     const logs = [vi.spyOn(console, "log"), vi.spyOn(console, "warn"), vi.spyOn(console, "error"), vi.spyOn(console, "info")];
+    await setEnrol("open"); // the first enrolment needs the window the Worker's owner opens (SHAPA_TOTP_ENROLL=open)
     const r = await send("POST", "/admin/totp/enroll", { token: OWNER });
     expect(r.status).toBe(200);
     expect(r.headers.get("cache-control")).toBe("no-store");
@@ -150,6 +160,7 @@ describe("TOTP: enrolment (the seed is shown once and kept only sealed)", () => 
     const seen = JSON.stringify([...logs.flatMap((l) => l.mock.calls), (await send("GET", "/admin/devices", { token: OWNER })).text, JSON.stringify(await events()), (await send("GET", "/admin/totp", { token: OWNER })).text]);
     for (const secret of [r.body.secret, again.body.secret, TOTP_KEY]) expect(seen).not.toContain(secret);
     logs.forEach((l) => l.mockRestore());
+    await setEnrol(undefined);
     await enrolTotp(); // the other tests use the RFC seed
   });
 });
@@ -166,8 +177,11 @@ describe("TOTP: recovery from a lost authenticator", () => {
     expect(lost.body.error.message).toMatch(/cannot be read with this SHAPA_TOTP_KEY/);
     const consent = await send("GET", "/admin/totp", { token: OWNER });
     expect(consent.body.enrolled).toBe(true);
-    // the owner key alone enrols again, and the first code of the new seed finishes it
+    // the owner key alone does not: the Worker's owner opens the window (SHAPA_TOTP_ENROLL=open) for this, and closes it after
+    expect((await send("POST", "/admin/totp/enroll", { token: OWNER })).status).toBe(403);
+    await setEnrol("open");
     const again = await send("POST", "/admin/totp/enroll", { token: OWNER });
+    await setEnrol(undefined);
     expect(again.status).toBe(200);
     const seed = b32decode(again.body.secret);
     expect((await send("POST", "/admin/totp/confirm", { token: OWNER, body: { code: await totpCode(seed, stepOf(Date.now())) } })).status).toBe(200);
@@ -642,7 +656,7 @@ describe("a credential from a new place must prove itself again", () => {
     expect((await from(d.token, "DE", 64500)).status).toBe(401);
     expect((await events(d.id)).find((e) => e.event === "anomaly")!.detail).toContain("BR|64500");
     // the owner says it was them: the new place becomes known
-    expect((await send("POST", `/admin/devices/${d.id}/reverify`, { token: OWNER })).status).toBe(200);
+    expect((await send("POST", `/admin/devices/${d.id}/reverify`, { token: OWNER, body: { place: "BR|64500" } })).status).toBe(200);
     expect((await from(d.token, "BR", 64500)).status).toBe(200);
     expect((await from(d.token, "DE", 64500)).status).toBe(200); // the old place is still known
     // a new network in a known country is a new place too

@@ -21,7 +21,10 @@ authenticator app, asked with the owner key for every action that grants or
 widens access (login, mint, re-verify, revoke-all, a new enrolment): from
 ``$SHAPA_TOTP_CODE`` or a hidden prompt, never from argv. Its seed is made and
 kept by the server; ``totp enroll`` shows it once, on a terminal, and nowhere
-else. Nothing here is needed unless a remote is configured; the engine works
+else, and the server accepts a first enrolment only while the Worker's owner has
+the variable ``SHAPA_TOTP_ENROLL=open`` set (``hosted/README.md``). ``reverify``
+of a device refused from a new place prints that place and asks to confirm it
+before the code is sent; the server accepts exactly that place. Nothing here is needed unless a remote is configured; the engine works
 unchanged without one.
 """
 
@@ -414,10 +417,48 @@ def cmd_devices(args) -> int:
     return 0
 
 
+#: A place as the Worker lists it: ``country|network number`` (``hosted/src/app.ts``, ``ReverifyIn``).
+_PLACE_RE = re.compile(r"[A-Za-z0-9]{0,8}\|[0-9]{0,12}")
+
+
+def _confirm(prompt: str) -> bool:
+    try:
+        answer = input(prompt)
+    except EOFError:
+        raise UsageError("this device waits for a new place to be approved: run this in a terminal to confirm it") from None
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _pending_place(admin: Client, device_id: str) -> str:
+    """The new place that is waiting for the owner's approval on this device, or ``""``."""
+    listing = admin.request("GET", "/admin/devices", timeout=15).get("devices")
+    for d in listing if isinstance(listing, list) else []:
+        if isinstance(d, dict) and d.get("id") == device_id:
+            place = d.get("pending_place")
+            if isinstance(place, str) and place:
+                if not _PLACE_RE.fullmatch(place):
+                    raise RemoteError("the server sent a place that is not a country and a network")
+                return place
+    return ""
+
+
 def _reverify(admin: Client, device_id: str) -> int:
     if not _ID_RE.match(device_id):
         raise UsageError("not a device id")
-    out = admin.request("POST", f"/admin/devices/{device_id}/reverify", {}, timeout=15, headers=_step_up())
+    # A device refused for coming from a new place is verified again only for that place, which the owner sees and confirms
+    # before any code is sent: the server accepts exactly the place named here, never whatever is waiting by then.
+    place = _pending_place(admin, device_id)
+    body: dict = {}
+    if place:
+        country, _, network = place.partition("|")
+        print(f"{clean_text(device_id, 64)} was refused from a new place: country {country or 'unknown'}, "
+              f"network {'AS' + network if network else 'unknown'}.")
+        print("Verify it only if that is where you, or your app, just connected from.")
+        if not _confirm("Accept this place? [y/N] "):
+            print("not verified")
+            return 1
+        body = {"place": place}
+    out = admin.request("POST", f"/admin/devices/{device_id}/reverify", body, timeout=15, headers=_step_up())
     device = out.get("device") if isinstance(out.get("device"), dict) else {}
     until = f" until {clean_text(device['verify_expires'], 25)}" if device.get("verify_expires") else ""
     print(f"verified {clean_text(device_id, 64)}{until}")

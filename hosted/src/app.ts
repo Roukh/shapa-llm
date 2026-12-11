@@ -46,6 +46,10 @@ const DeviceCreate = z.object({
   reach: z.enum(["full", "baseline"]).default("full").describe("full: everything the device's scopes allow. baseline: an explicit limit to the stage-0 baseline, for an agent that should read little: it reads stage 0 and writes rules (stage 0 included), notes, tasks, ideas, decisions and files, edits issues and skills, deletes with a survivor."),
 }).openapi("DeviceCreate");
 
+/** The place the owner confirmed, as the device list shows it (`country|network`): a device that waits for a new place to be
+ *  approved is verified again only when the request names exactly that place. */
+const ReverifyIn = z.object({ place: z.string().regex(/^[A-Za-z0-9]{0,8}\|[0-9]{0,12}$/).default("") }).strict();
+
 /** The owner's one-time code, the second factor, for an action that grants or widens access (mint, re-verify, revoke all, a
  *  new enrolment). It travels in a header so it is never in a URL, a log line or a body schema. A missing code is a 401 that
  *  uses no attempt; a wrong or used one is counted and the same refusal. */
@@ -93,13 +97,17 @@ function registerAdmin(app: App): void {
   app.openapi(
     createRoute({
       method: "post", path: "/admin/devices/{id}/reverify", tags, security, summary: "Verify a device again (the owner key and a one-time code): trusted for another interval",
-      request: { params: z.object({ id: z.string().regex(/^[0-9a-f]{16}$/).openapi({ param: { name: "id", in: "path" } }) }) },
-      responses: { 200: j(z.object({ device: DeviceOut }), "The device, verified now"), 404: j(ErrorBody, "Unknown device"), 409: j(ErrorBody, "The device is revoked"), ...errs },
+      request: {
+        params: z.object({ id: z.string().regex(/^[0-9a-f]{16}$/).openapi({ param: { name: "id", in: "path" } }) }),
+        body: { content: { "application/json": { schema: ReverifyIn } }, required: false },
+      },
+      responses: { 200: j(z.object({ device: DeviceOut }), "The device, verified now"), 404: j(ErrorBody, "Unknown device"), 409: j(ErrorBody, "The device is revoked, or waits for a new place that the request did not name"), ...errs },
     }),
     async (c) => {
       const { id } = c.req.valid("param");
+      const place = (c.req.valid("json") as { place?: string } | undefined)?.place ?? "";
       await stepUp(c);
-      return c.json({ device: await unwrap(store(c.env).reverifyDevice(id, currentMeta())) }, 200);
+      return c.json({ device: await unwrap(store(c.env).reverifyDevice(id, currentMeta(), place)) }, 200);
     },
   );
 

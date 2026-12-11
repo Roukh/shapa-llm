@@ -145,3 +145,78 @@ def test_the_401_hint_names_the_reverify_command():
     with pytest.raises(remote.RemoteError) as e:
         client.request("GET", "/v1/whoami")
     assert "shapa remote reverify" in str(e.value) and "verification lapsed" in str(e.value)
+
+
+# --- a device refused from a new place: the owner sees the place and confirms it before a code is sent --------------------
+
+def _waiting(double, place="BR|64500"):
+    double.devices["d1"]["pending_place"] = place
+
+
+def test_reverify_shows_the_waiting_place_and_sends_exactly_that_one(double, logged_in, capsys, monkeypatch):
+    _waiting(double)
+    monkeypatch.setattr(remote, "_confirm", lambda prompt: True)
+    code, out, err = run(capsys, ["reverify"])
+    assert code == 0, err
+    assert "country BR" in out and "network AS64500" in out
+    assert double.reverify_bodies == ["BR|64500"]
+    assert double.codes_seen == [TOTP_CODE]
+    assert double.devices["d1"]["pending_place"] == ""
+
+
+def test_declining_the_place_sends_neither_the_code_nor_a_request(double, logged_in, capsys, monkeypatch):
+    _waiting(double)
+    monkeypatch.setattr(remote, "_confirm", lambda prompt: False)
+    code, out, _ = run(capsys, ["devices", "--reverify", "d1"])
+    assert code == 1 and "not verified" in out
+    assert double.codes_seen == []
+    assert not any(path.endswith("/reverify") for _m, path in double.calls)
+
+
+def test_no_terminal_means_no_confirmation_and_nothing_is_sent(double, logged_in, capsys, monkeypatch):
+    _waiting(double)
+
+    def eof(_prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", eof)
+    code, _out, err = run(capsys, ["reverify"])
+    assert code == 1 and "terminal" in err
+    assert double.codes_seen == [] and double.reverify_bodies == []
+
+
+def test_a_place_that_changed_after_it_was_shown_is_refused_by_the_server(double, logged_in, capsys, monkeypatch):
+    _waiting(double)
+
+    def confirm_then_it_changes(_prompt):
+        double.devices["d1"]["pending_place"] = "CN|1234"  # another place turns up while the owner reads the prompt
+        return True
+
+    monkeypatch.setattr(remote, "_confirm", confirm_then_it_changes)
+    code, _out, err = run(capsys, ["reverify"])
+    assert code == 1 and "not the one you confirmed" in err
+    assert double.reverify_bodies == ["BR|64500"]
+    assert double.devices["d1"]["pending_place"] == "CN|1234" and not double.devices["d1"].get("verified")
+
+
+def test_a_device_with_no_waiting_place_asks_nothing(double, logged_in, capsys, monkeypatch):
+    monkeypatch.setattr(remote, "_confirm", lambda prompt: pytest.fail("no place waits: nothing to confirm"))
+    code, out, err = run(capsys, ["reverify"])
+    assert code == 0, err
+    assert double.reverify_bodies == [""]
+
+
+def test_a_malformed_place_from_the_server_is_refused_before_any_prompt(double, logged_in, capsys, monkeypatch):
+    _waiting(double, "BR 64500\x1b[31m")
+    monkeypatch.setattr(remote, "_confirm", lambda prompt: pytest.fail("never shown"))
+    code, out, err = run(capsys, ["reverify"])
+    assert code == 1 and "\x1b" not in out + err
+    assert double.reverify_bodies == []
+
+
+def test_a_first_enrolment_on_a_closed_window_says_how_to_open_it(double, logged_in, capsys, tty):
+    double.enroll_open = False
+    code, out, err = run(capsys, ["totp", "enroll"])
+    assert code == 1
+    assert "SHAPA_TOTP_ENROLL=open" in err
+    assert TOTP_SEED not in out + err

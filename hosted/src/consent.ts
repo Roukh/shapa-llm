@@ -4,7 +4,9 @@
 // the stage-0 baseline). Defences: a CSRF token (double-submit cookie) on top of the provider's browser-bound consent
 // handle, `frame-ancestors 'none'`, a nonce-only style policy, every client-supplied string escaped, the owner-key and
 // one-time-code failure limits (per address, and for the code across every address), and no redirect except the
-// provider's own to a validated, registered redirect URI.
+// provider's own to a validated, registered redirect URI. Registration is open, so anyone can make an app with any name and
+// send the owner a link to this page: it shows the app's name and the address access goes to in large type, and a redirect host
+// the owner has not approved before is approved only by typing it (a host that was is remembered, a loopback one never is).
 
 import { AuthorizationError, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { ownerKeyConfigured, requireOwnerKey, store } from "./auth.js";
@@ -69,9 +71,16 @@ interface View {
   clientDomain?: string;
   redirectHost: string;
   redirectIsLoopback: boolean;
+  /** The owner approved this redirect host before: no confirmation is asked for it. */
+  hostKnown: boolean;
   requested: string[];
   days: number;
 }
+
+/** The redirect host as compared and remembered: lower case. A loopback host is never remembered (any local process can
+ *  listen there, whatever app it claims to be), and neither is one too long to be a host. */
+const hostOf = (details: { redirectHost: string }): string => details.redirectHost.toLowerCase();
+const rememberable = (details: { redirectHost: string; redirectIsLoopback: boolean }): boolean => !details.redirectIsLoopback && details.redirectHost.length <= 200;
 
 function page(view: View, handle: string, csrf: string, nonce: string, error: string): string {
   const requested = view.requested.filter((s): s is Scope => (SCOPES as readonly string[]).includes(s));
@@ -90,16 +99,22 @@ body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:2rem auto;padding
 @media (prefers-color-scheme:dark){body{color:#eee;background:#111}input,button{color:inherit;background:#222}}
 label{display:block;margin:.75rem 0 .25rem;font-weight:600}.check{display:inline-block;margin-right:1rem;font-weight:400}
 input[type=text],input[type=password]{width:100%;padding:.5rem;box-sizing:border-box;font:inherit}
+.who{border:2px solid #b36b00;padding:.5rem .75rem;margin:1rem 0}.who p{margin:.1rem 0}.k{font-size:.85rem;text-transform:uppercase;letter-spacing:.04em}.big{font-size:1.4rem;font-weight:700;overflow-wrap:anywhere}
 button{padding:.5rem 1rem;font:inherit;margin-right:.5rem}.err{color:#b00020;font-weight:600}.warn{border-left:4px solid #b36b00;padding-left:.75rem}
 </style></head><body>
 <h1>Allow ${escapeHtml(view.clientName)} to use your shapa?</h1>
-<p>${origin} Access will be sent to <strong>${escapeHtml(view.redirectHost)}</strong>.</p>
+<div class="who"><p class="k">App</p><p class="big">${escapeHtml(view.clientName)}</p><p class="k">Access will be sent to</p><p class="big">${escapeHtml(view.redirectHost)}</p></div>
+<p>${origin}</p>
 ${view.redirectIsLoopback ? '<p class="warn"><strong>This sends access to an app on your computer.</strong> Continue only if you just started signing in from it.</p>' : ""}
 ${error ? `<p class="err" role="alert">${escapeHtml(error)}</p>` : ""}
 <p>This gives the app full access to your shapa, like your own machine: it reads and writes your rules, memories, tasks, notes and files and the work ledger, and deletes with a record kept. It cannot sync, change the engine's own records, or write the printed notes. Prove it is you with the owner key and a one-time code. The app asks again every ${view.days} days, or sooner when it connects from a new place, and you can revoke it at any time.</p>
 <form method="post">
 <input type="hidden" name="handle" value="${escapeHtml(handle)}">
 <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+${view.hostKnown
+    ? `<p>You approved <strong>${escapeHtml(view.redirectHost)}</strong> before.</p>`
+    : `<label for="confirm_host">Type the address above, ${escapeHtml(view.redirectHost)}, to confirm access should go there</label>
+<input id="confirm_host" name="confirm_host" type="text" autocomplete="off" required>`}
 <label for="owner_key">Owner key</label>
 <input id="owner_key" name="owner_key" type="password" autocomplete="off" required>
 <label for="totp">One-time code (from your authenticator app)</label>
@@ -132,6 +147,7 @@ async function render(oauth: OAuthHelpers, request: Request, env: Env, error: st
   const authReq = await oauth.parseAuthRequest(request);
   const details = await oauth.describeConsent(authReq);
   const consent = await oauth.beginConsent(authReq);
+  const hostKnown = rememberable(details) && (await unwrap(store(env).hostApproved(hostOf(details))));
   const nonce = randomHex(16);
   const csrf = randomHex(16);
   const headers = securityHeaders(consent.headers, nonce, details.redirectUri);
@@ -140,6 +156,7 @@ async function render(oauth: OAuthHelpers, request: Request, env: Env, error: st
     clientName: details.clientName,
     redirectHost: details.redirectHost,
     redirectIsLoopback: details.redirectIsLoopback,
+    hostKnown,
     requested: details.scope,
     days: reverifyDays(env as { SHAPA_REVERIFY_DAYS?: unknown }),
     ...(details.clientDomain ? { clientDomain: details.clientDomain } : {}),
@@ -189,9 +206,17 @@ async function decide(oauth: OAuthHelpers, request: Request, env: Env): Promise<
   const wikis = wikiText ? [...new Set(wikiText.split(/[\s,]+/).filter(Boolean))] : null;
   if (wikis && !wikis.every((w) => WIKI_KEY_RE.test(w))) return again("Wiki keys are lowercase letters, digits, dots, dashes and underscores.", 400);
 
-  // The one-time code is checked last, once everything the page can get wrong has been, so a typo in the name does not use it up.
+  // A redirect host not approved before is approved by typing it; a wrong or missing confirmation uses up no code.
   const s = store(env);
   const meta = currentMeta();
+  const details = await oauth.describeConsent(await oauth.parseAuthRequest(request));
+  const host = hostOf(details);
+  const known = rememberable(details) && (await unwrap(s.hostApproved(host)));
+  if (!known && field(form, "confirm_host").trim().toLowerCase() !== host) {
+    return again(`Type ${host} exactly, as shown, to confirm that access should be sent there.`, 400);
+  }
+
+  // The one-time code is checked last, once everything the page can get wrong has been, so a typo in the name does not use it up.
   const code = await s.totpCheck(field(form, "totp"), meta);
   if (!code.ok) {
     if (code.code === "unauthorized") return again("That code is wrong or was already used. Wait for the next one.", 401);
@@ -202,18 +227,20 @@ async function decide(oauth: OAuthHelpers, request: Request, env: Env): Promise<
   const approved = await oauth.approveConsent(request, handle, { scope: scopes });
   const reach = field(form, "reach") === "baseline" ? "baseline" : "full";
   const device = await unwrap(s.createDevice({ name, scopes, wikis, source: "oauth", tokenHash: "", reach, clientId: approved.request.clientId }, meta));
+  let redirectTo: string;
   try {
-    const { redirectTo } = await oauth.completeAuthorization({
+    ({ redirectTo } = await oauth.completeAuthorization({
       request: approved.request,
       userId: device.id,
       metadata: { device: device.name },
       scope: scopes,
       props: { deviceId: device.id },
-    });
-    approved.headers.set("Location", redirectTo);
-    return new Response(null, { status: 302, headers: approved.headers });
+    }));
   } catch (e) {
     await s.revokeDevice(device.id, meta);
     throw e;
   }
+  if (rememberable(details)) await unwrap(s.approveHost(host, meta));
+  approved.headers.set("Location", redirectTo);
+  return new Response(null, { status: 302, headers: approved.headers });
 }

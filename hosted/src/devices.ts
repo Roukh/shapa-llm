@@ -25,6 +25,10 @@ export interface Device {
   /** The last owner key + TOTP check for this device (empty: never). Server-side only: no request field sets it. */
   verified_at: string;
   client_id: string;
+  /** A request came from a new place and withdrew the trust: refused until the owner verifies it again. verified_at is untouched. */
+  lapsed: boolean;
+  /** That new place (`country|asn`), which the owner's next verification must name to accept it. Empty when none waits. */
+  pending_place: string;
 }
 
 export const FAIL_LIMIT = 5;
@@ -80,6 +84,8 @@ function fromRow(r: Row): Device {
     revoked: (r["revoked"] as string | null) ?? null,
     verified_at: r["verified_at"] as string,
     client_id: r["client_id"] as string,
+    lapsed: Number(r["lapsed"]) === 1,
+    pending_place: String(r["pending_place"] ?? ""),
   };
 }
 
@@ -105,7 +111,7 @@ export class Devices {
   verified(id: string): void {
     const pending = String(this.sql.exec(`SELECT pending_place FROM devices WHERE id = ?`, id).toArray()[0]?.["pending_place"] ?? "");
     if (pending) this.learnPlace(id, pending);
-    this.sql.exec(`UPDATE devices SET verified_at = ?, pending_place = '' WHERE id = ? AND revoked IS NULL`, nowIso(), id);
+    this.sql.exec(`UPDATE devices SET verified_at = ?, pending_place = '', lapsed = 0 WHERE id = ? AND revoked IS NULL`, nowIso(), id);
   }
 
   learnPlace(id: string, place: string): void {
@@ -125,9 +131,10 @@ export class Devices {
     }
   }
 
-  /** Withdraw the trust (not the device): the next request must be verified again. Used when a request came from a new place. */
+  /** Withdraw the trust (not the device): the next request must be verified again. Used when a request came from a new place.
+   *  The time of the last check stays as it was: it is what the 90-day purge and the listing read. */
   lapse(id: string, place: string): void {
-    this.sql.exec(`UPDATE devices SET verified_at = '', pending_place = ? WHERE id = ?`, place, id);
+    this.sql.exec(`UPDATE devices SET lapsed = 1, pending_place = ? WHERE id = ?`, place, id);
   }
 
   /** Every live device, or the live ones of one OAuth client. */
@@ -178,22 +185,29 @@ export class Devices {
   // --- failed owner-key attempts --------------------------------------------------------------
 
   /** Seconds to wait when this IP has used up its failures, else 0. */
-  blockedFor(ip: string, limit = FAIL_LIMIT): number {
+  blockedFor(ip: string): number {
     const now = Date.now();
     this.sql.exec(`DELETE FROM attempts WHERE ts < ?`, now - FAIL_WINDOW_MS);
     const rows = this.sql.exec(`SELECT ts FROM attempts WHERE ip = ? ORDER BY ts`, ip).toArray();
-    if (rows.length < limit) return 0;
-    const oldest = rows[rows.length - limit]!["ts"] as number;
+    if (rows.length < FAIL_LIMIT) return 0;
+    const oldest = rows[rows.length - FAIL_LIMIT]!["ts"] as number;
     return Math.max(1, Math.ceil((oldest + FAIL_WINDOW_MS - now) / 1000));
   }
 
-  recordFailure(ip: string): void {
-    this.sql.exec(`INSERT INTO attempts (ip, ts) VALUES (?, ?)`, ip, Date.now());
+  /** Count an attempt now and return its row, so a success can take that one back. */
+  recordAttempt(key: string): number {
+    return Number(this.sql.exec(`INSERT INTO attempts (ip, ts) VALUES (?, ?) RETURNING rowid AS n`, key, Date.now()).one()["n"]);
   }
 
-  /** A success clears the second factor's failure run (the counter is of consecutive failures). */
-  clearFailures(key: string): void {
-    this.sql.exec(`DELETE FROM attempts WHERE ip = ?`, key);
+  /** Take one counted attempt back (it was a success, or the server's fault). */
+  forgetAttempt(row: number): void {
+    this.sql.exec(`DELETE FROM attempts WHERE rowid = ?`, row);
+  }
+
+  /** How many attempts under this key are inside the window. */
+  attemptsIn(key: string): number {
+    this.sql.exec(`DELETE FROM attempts WHERE ts < ?`, Date.now() - FAIL_WINDOW_MS);
+    return Number(this.sql.exec(`SELECT COUNT(*) AS n FROM attempts WHERE ip = ?`, key).one()["n"]);
   }
 }
 

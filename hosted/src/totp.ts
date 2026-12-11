@@ -17,6 +17,13 @@ export const TOTP_SEED_BYTES = 20;
 export const TOTP_DRIFT_STEPS = 1;
 /** Wrong codes per 15 minutes across every address before the second factor locks (a counter that spans sessions). */
 export const TOTP_SEED_FAIL_LIMIT = 5;
+/** Each time that limit is reached the lock lasts longer: 15 minutes, 1 hour, 4 hours, then 24 hours for every one after. */
+export const TOTP_LOCK_STEPS_MS = [15 * 60_000, 3_600_000, 4 * 3_600_000, 24 * 3_600_000];
+/** The lock steps are forgotten (the next lock is the first) after this long without one. */
+export const TOTP_STRIKE_DECAY_MS = 7 * 86_400_000;
+/** The most failed or unanswered attempts per rolling 24 hours for the whole Worker, whatever the address and the lock steps:
+ *  about 20 guesses a day at most, where the plain 5-per-15-minutes limit alone would allow about 480. */
+export const TOTP_DAILY_FAIL_CAP = 20;
 
 const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const enc = new TextEncoder();

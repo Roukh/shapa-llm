@@ -74,8 +74,11 @@ curl -s -X POST localhost:8787/admin/devices -H "authorization: Bearer <that val
    has no QR encoder: paste the URI into an authenticator app that takes one, or type the printed key by
    hand; SHA-1, 6 digits, 30 s), then asks for the first code. The seed is shown once, never in `--json`,
    a log or a file; the command refuses a pipe or a redirect. Until the first code is confirmed nothing
-   changes, so a failed scan costs nothing. Whoever holds the owner key before this step can enrol their
-   own seed: do it right after deploying.
+   changes, so a failed scan costs nothing. A first enrolment is refused (403) unless you open the
+   enrolment window: add `"SHAPA_TOTP_ENROLL": "open"` to `vars` in `wrangler.jsonc` (or deploy with
+   `--var SHAPA_TOTP_ENROLL:open`), deploy, run the enrolment, then remove the variable and deploy again.
+   Without the window nobody who learned the owner key can enrol a seed of their own, or replace a
+   pending one; confirming the first code needs no window.
 6. Optional but recommended: put a Cloudflare rate-limiting rule on `/register`, `/token` and
    `/authorize`, and attach a custom domain. The Worker derives its OAuth issuer from the hostname
    a request arrives on.
@@ -101,16 +104,27 @@ curl -s -X POST localhost:8787/admin/devices -H "authorization: Bearer <that val
 - The audit log: `shapa remote events [--limit N] [--device ID] [--json]` (90 days: grants, mints,
   verifications, failed codes, revocations, deletions, lapses, new places, replayed refresh tokens, each
   with address, country and network).
-- The owner key allows 5 wrong attempts per IP per 15 minutes, then 429, and so does the one-time code
-  (5 wrong per IP, and 5 across all IPs, per 15 minutes). The IP is `CF-Connecting-IP`, which
-  Cloudflare sets; behind `wrangler dev` a client can choose it.
+- The owner key allows 5 wrong attempts per IP per 15 minutes, then 429. The one-time code allows 5 per
+  IP per 15 minutes, and across all IPs a lock that grows each time it is reached (15 minutes, 1 hour,
+  4 hours, then 24 hours; forgotten after 7 days without one), and 20 wrong codes per 24 hours for the
+  whole Worker, so a guesser gets about 20 tries a day. An attempt counts when it arrives, before the
+  code is checked, so parallel requests do not get extra tries; a right code is never locked out by its
+  own attempt. A wrong run locks the owner out too: wait for the lock to end (`Retry-After` says when). The IP is
+  `CF-Connecting-IP`, which Cloudflare sets; behind `wrangler dev` a client can choose it.
+- The consent page shows the app's name and the address access goes to in large type. An address you
+  have not approved before is approved by typing it; once approved it is remembered (a loopback address
+  never is). Anyone can register an app with any name, so check the address, not the name.
+- A device refused from a new place keeps its last verification time and waits for you. `shapa remote
+  reverify` (or `devices --reverify ID`) prints the country and network and asks you to confirm it before
+  it asks for a code; the server verifies only that place, so a place that turned up since is refused.
 
 ### Lost authenticator
 
 There are no recovery codes. The owner holds the Worker account, so the recovery is a Worker secret:
 `npx wrangler secret put SHAPA_TOTP_KEY` with a NEW random value. The stored seed no longer opens, so
-nothing is granted and `shapa remote totp enroll` is accepted with the owner key alone; scan the new seed
-and confirm its first code. Existing grants and tokens are untouched, but each asks for a code at its
+nothing is granted; open the enrolment window (step 5: `SHAPA_TOTP_ENROLL=open`, deploy), run
+`shapa remote totp enroll` with the owner key, scan the new seed and confirm its first code, then remove
+the variable and deploy again. Existing grants and tokens are untouched, but each asks for a code at its
 next re-verification. If the owner key itself is lost or leaked: `npx wrangler secret put SHAPA_OWNER_KEY`
 with a new value, then `shapa remote devices --revoke-all` (a code is needed) and sign every app in
 again. Local run without the secrets: `npx wrangler dev --var SHAPA_OWNER_KEY:<long value> --var SHAPA_TOTP_KEY:<another long value>`.

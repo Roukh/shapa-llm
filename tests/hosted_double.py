@@ -73,7 +73,9 @@ class HostedDouble:
         self.redirect_to = None
         self.on_sync = None    # fn(key, request) called before a sync request is processed
         self.totp = {"enrolled": False, "pending": False}
+        self.enroll_open = True  # the Worker variable SHAPA_TOTP_ENROLL=open (a first enrolment needs it)
         self.events = []       # the audit log: dicts as the Worker lists them
+        self.reverify_bodies = []  # the places the re-verification requests named ("" when none)
         self.codes_seen = []   # the one-time codes the step-up routes were sent
 
     # -- transport ---------------------------------------------------------------------
@@ -149,6 +151,8 @@ class HostedDouble:
                 refused = self.step_up(headers)
                 if refused:
                     return refused
+            elif not self.enroll_open:
+                return 403, self.err("forbidden", "enrolment is closed: the Worker owner opens it with the variable SHAPA_TOTP_ENROLL=open")
             self.totp["pending"] = True
             return 200, {"secret": TOTP_SEED, "uri": f"otpauth://totp/shapa%3Ahosted.example?secret={TOTP_SEED}&issuer=shapa&algorithm=SHA1&digits=6&period=30"}
         if path == "/admin/totp/confirm" and method == "POST":
@@ -166,7 +170,12 @@ class HostedDouble:
             d = self.devices.get(m.group(1))
             if d is None:
                 return 404, self.err("not_found", "no such device")
+            sent = json.loads(body or b"{}").get("place", "") if body else ""
+            self.reverify_bodies.append(sent)
+            if d.get("pending_place") and sent != d["pending_place"]:
+                return 409, self.err("conflict", "the place waiting for approval is not the one you confirmed")
             d["verified"] = True
+            d["pending_place"] = ""
             return 200, {"device": {"id": d["id"], "verify_expires": "2099-01-15T00:00:00Z"}}
         m = re.fullmatch(r"/admin/clients/(.+)", path)
         if m and method == "DELETE":

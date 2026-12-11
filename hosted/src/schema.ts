@@ -54,6 +54,8 @@ const DDL: string[] = [
   `CREATE TABLE IF NOT EXISTS totp (
      id INTEGER PRIMARY KEY CHECK (id = 1), seed TEXT NOT NULL DEFAULT '', pending TEXT NOT NULL DEFAULT '',
      last_step INTEGER NOT NULL DEFAULT 0, updated TEXT NOT NULL)`,
+  // The redirect hosts the owner approved on the consent page (consent.ts): one is asked for once, then remembered.
+  `CREATE TABLE IF NOT EXISTS approved_hosts (host TEXT PRIMARY KEY, ts TEXT NOT NULL) WITHOUT ROWID`,
   // The audit log (audit.ts), 90 days.
   `CREATE TABLE IF NOT EXISTS device_events (
      id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, device TEXT NOT NULL, event TEXT NOT NULL,
@@ -96,6 +98,15 @@ const COLUMNS: string[] = [
   `ALTER TABLE devices ADD COLUMN places TEXT NOT NULL DEFAULT '[]'`,
   // The new place that withdrew the trust; the owner's next verification of this device accepts it.
   `ALTER TABLE devices ADD COLUMN pending_place TEXT NOT NULL DEFAULT ''`,
+  // A new place withdrew the trust: the device is refused until the owner verifies it again. Kept apart from verified_at,
+  // which stays the true time of the last check (blanking it made an old device look unverified for 90 days and purged it).
+  `ALTER TABLE devices ADD COLUMN lapsed INTEGER NOT NULL DEFAULT 0`,
+  // The second factor's lockout: the steps reached (and when last), the time the lock ends, and the day's failure count (totp.ts).
+  `ALTER TABLE totp ADD COLUMN strikes INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE totp ADD COLUMN strike_ts INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE totp ADD COLUMN locked_until INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE totp ADD COLUMN day_start INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE totp ADD COLUMN day_fails INTEGER NOT NULL DEFAULT 0`,
 ];
 /** Meta key: set once the devices stored before verification existed were graded (see `gradeOnce`). */
 export const VERIFY_KEY = "verify_v1";

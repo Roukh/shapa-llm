@@ -8,7 +8,7 @@ import { nowIso } from "./records.js";
 import { DAY_MS, EVENT_KEEP_DAYS, EVENT_MAX_ROWS } from "./verify.js";
 
 export const EVENT_KINDS = [
-  "grant", "mint", "verify", "verify_failed", "revoke", "delete", "lapse", "anomaly", "replay", "purge", "totp",
+  "grant", "mint", "verify", "verify_failed", "revoke", "delete", "lapse", "anomaly", "replay", "purge", "totp", "host",
 ] as const;
 export type EventKind = (typeof EVENT_KINDS)[number];
 

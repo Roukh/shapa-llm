@@ -31,6 +31,7 @@ export async function freshTotp(steps = 0): Promise<string> {
   await runInDurableObject(store(), (_i, state) => {
     state.storage.sql.exec(`UPDATE totp SET last_step = 0 WHERE id = 1`);
     state.storage.sql.exec(`DELETE FROM attempts WHERE ip = 'totp:seed'`);
+    state.storage.sql.exec(`UPDATE totp SET strikes = 0, strike_ts = 0, locked_until = 0, day_start = 0, day_fails = 0 WHERE id = 1`);
   });
   return codeAt(steps);
 }
