@@ -720,7 +720,8 @@ OWED = "owed:"
 def rearm(home, session: str) -> None:
     """A compaction took what this session was given: every scope it had loaded (``scope:`` marks) is to be delivered again,
     in full, by the hook at the next tool call or prompt, whatever that call touches (``again:`` marks, kept until the scope
-    is delivered whole). Never raises; a session with no scope loaded changes nothing."""
+    is delivered whole). A scope that still owes rules (``owed:`` mark) is delivered again from its first rule: the rules it had
+    already sent went with the context. Never raises; a session with no scope loaded or owed changes nothing."""
     try:
         conn = _state(home)
         if conn is None:
@@ -729,7 +730,8 @@ def rearm(home, session: str) -> None:
             now = time.time()
             keys = [r[0][len("scope:"):] for r in conn.execute(
                 "SELECT key FROM s_scope WHERE session = ? AND key LIKE 'scope:%'", (session[:120],))]
-            if keys:
+            owes = conn.execute("SELECT 1 FROM s_scope WHERE session = ? AND key LIKE 'owed:%' LIMIT 1", (session[:120],)).fetchone()
+            if keys or owes:
                 conn.executemany("INSERT OR REPLACE INTO s_scope(session, key, ts) VALUES (?,?,?)",
                                  [(session[:120], AGAIN + k, now) for k in keys])
                 conn.execute("DELETE FROM s_scope WHERE session = ? AND (key LIKE 'scope:%' OR key LIKE 'rec:%')", (session[:120],))

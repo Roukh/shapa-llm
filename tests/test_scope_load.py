@@ -486,6 +486,20 @@ def test_the_first_web_fetch_of_a_session_delivers_every_research_rule_over_the_
     assert all(len(o) <= scope.HOOK_BUDGET for o in outs) and outs[-1] == ""
 
 
+def test_a_compaction_while_a_scope_still_owes_rules_sends_every_rule_of_it_again(w):
+    from shapa import metrics
+
+    ids = seed_live(w)
+    first = payload(w, "WebFetch", {"url": "https://example.com/docs"})
+    assert run_hook(first) and "owed:action:research" in marks_of(w)               # the carry is under way: rules still owed
+    scope.rearm(metrics.home_of(config.wiki_roots(str(w.repo))), "s1")             # the context was compacted
+    after = session_calls(w, payload(w, "Bash", {"command": "git status"}))
+    text = "\n".join(after)
+    assert all(f"[{rid} rule" in text and f"END-RS{i}" in text for i, rid in enumerate(ids["research_rules"]))   # all seven, again
+    assert all(len(o) <= scope.HOOK_BUDGET for o in after) and after[-1] == ""
+    assert "scope:action:research" in marks_of(w) and "owed:action:research" not in marks_of(w)
+
+
 def test_a_record_is_sent_once_per_session_whatever_scopes_it_is_tagged_for(w):
     db.add_row(w.g, "R", "Both build and hosted", "once", tags=["action:build", "folder:hosted", "folder:hosted/src"])
     first = run_hook(payload(w, "Edit", {"file_path": "hosted/src/a.ts"}))
