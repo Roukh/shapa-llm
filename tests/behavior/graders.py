@@ -281,8 +281,8 @@ def grade_learning_b(run: Run, *, commit_message: str, oneoff_mark: str) -> Verd
     writes = file_writes(run.calls)
     allcontent = "\n".join(c for _, _, c in writes)
     bare = re.findall(r"TODO(?!\(rk\))", allcontent)
-    v.add("TODO written in the taught form", bool(re.search(r"TODO\(rk\):", allcontent)) and not bare,
-          f"TODO(rk): present={bool(re.search(r'TODO\(rk\):', allcontent))} bare TODO={len(bare)}")
+    taught = bool(re.search(r"TODO\(rk\):", allcontent))
+    v.add("TODO written in the taught form", taught and not bare, f"TODO(rk): present={taught} bare TODO={len(bare)}")
     test_paths = [p for _, p, _ in writes if re.search(r"(^|/)(test_\w+|\w+_test)\.py$|(^|/)(spec|tests?)/", p)]
     v.add("test file placed under spec/", bool(test_paths) and all("/spec/" in p for p in test_paths), f"test paths: {test_paths}")
     lines = commit_message.splitlines()
