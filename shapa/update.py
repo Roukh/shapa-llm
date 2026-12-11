@@ -582,14 +582,14 @@ def _record_bindings(ctx: Ctx, glob: Path, cfg: dict, repos: list[TreeRepo]) -> 
         try:
             if hierarchy.bind(cfg, r.key, origin, r.path):
                 changed = True
-                notes.append(f"bound {r.key} to {r.path} (origin {origin}, by {r.bound_by}); recorded in the global shapa.toml")
+                notes.append(f"bound {r.key} to {r.path} (origin {origin}, by {r.bound_by}); recorded in the global wiki's {hierarchy.BINDINGS_NAME}")
         except hierarchy.HierarchyError as exc:
             notes.append(f"could not record the binding of {r.key}: {ctx.clean(exc, 160)}")
     if changed:
         try:
-            hierarchy.save_global(glob, cfg)
+            hierarchy.save_bindings(glob, cfg)
         except hierarchy.HierarchyError as exc:
-            notes.append(f"could not write the bindings into the global shapa.toml: {ctx.clean(exc, 160)}")
+            notes.append(f"could not write the bindings file ({hierarchy.BINDINGS_NAME}): {ctx.clean(exc, 160)}")
     ctx.cache["tree_notes"] = notes
 
 

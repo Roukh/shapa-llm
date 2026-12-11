@@ -198,9 +198,10 @@ def clone_reason(wiki_root) -> str:
     primary's), or a temp folder of this machine. A folder name further up the path never counts (``~/Projects/agent-pay/web`` is a
     repo), and neither does a shared origin: two checkouts of one repository are both the operator's until they say otherwise
     (:func:`clone_of` names the candidate, for a report). The folder rules read the real path, so a symlink cannot move a clone out
-    of its folder."""
+    of its folder. The folder is the wiki's OWN checkout, never :func:`checkout_dir` (a linked worktree's database path resolves to
+    its primary's file, which would judge the primary instead and call the worktree a repo)."""
     try:
-        return _folder_reason(checkout_dir(wiki_root).resolve())
+        return _folder_reason(Path(wiki_root).resolve().parent)
     except OSError:
         return ""
 

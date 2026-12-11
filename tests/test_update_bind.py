@@ -142,6 +142,54 @@ def test_a_worktree_with_the_matching_origin_is_never_the_checkout(world, capsys
     assert primary in world.store.roots and (wt / ".shapa").resolve() not in world.store.roots
 
 
+def linked_worktree(world, primary_wiki: Path, name: str, *, via: str = "bootstrap") -> Path:
+    """What ``git worktree add ../elsewhere/NAME`` makes: a folder OUTSIDE the primary's ``.worktrees`` whose ``.git`` is a file naming
+    ``<primary>/.git/worktrees/NAME``, which holds ``commondir``. The wiki database of such a folder is the primary's file."""
+    primary = primary_wiki.parent
+    admin = primary / ".git" / "worktrees" / name
+    admin.mkdir(parents=True)
+    (admin / "commondir").write_text("../..\n", encoding="utf-8")
+    root = world.tmp / "elsewhere" / name
+    root.mkdir(parents=True)
+    (root / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    (admin / "gitdir").write_text(f"{root / '.git'}\n", encoding="utf-8")
+    w = root / ".shapa"
+    w.mkdir()
+    (w / "AGENTS.md").write_text("# wiki\n", encoding="utf-8")
+    registry.register([w], via=via)
+    return w.resolve()
+
+
+def test_a_linked_git_worktree_is_a_clone_and_never_a_second_claimant_of_its_primarys_key(world, capsys, monkeypatch):
+    primary = make_repo(world.tmp, "getreely", records=["Deploy to staging"], node=True)       # its origin is recorded in its node
+    wt = linked_worktree(world, primary, "F2")
+    assert remotesync.clone_reason(wt), "a .git FILE is a linked worktree, whatever its database path resolves to"
+    assert not remotesync.clone_reason(primary)
+    link_tree(["alpha", "getreely"])
+    serve(monkeypatch, [])
+    entry = by_key(run(world, capsys))["getreely"]
+    assert entry["status"] == "done" and primary in world.store.roots, entry
+    assert wt not in world.store.roots
+
+
+def test_a_linked_worktree_found_only_beside_a_checkout_is_never_a_candidate_for_a_key(world, capsys, monkeypatch):
+    primary = make_repo(world.tmp, "getreely", records=["Deploy to staging"], node=True, via=None)    # not registered: found by a sibling scan
+    wt = linked_worktree(world, primary, "F3", via="bootstrap")
+    link_tree(["alpha", "getreely"])
+    serve(monkeypatch, [])
+    entry = by_key(run(world, capsys))["getreely"]
+    assert entry["status"] == "done" and primary in world.store.roots and wt not in world.store.roots, entry
+
+
+def test_trust_is_never_kept_for_a_linked_git_worktree(world, capsys):
+    primary = make_repo(world.tmp, "getreely", records=["Deploy to staging"], node=False)
+    wt = linked_worktree(world, primary, "F4")
+    out = run(world, capsys, "--trust", str(wt))
+    details = next(s for s in out["steps"] if s["name"] == "wikis")["details"]
+    assert registry.load().get(str(wt), {}).get("via") != "trust"      # the run may also drop the worktree's registry entry
+    assert any("not trusted" in d and str(wt) in d and "worktree" in d for d in details), details
+
+
 def test_a_tree_key_with_path_characters_binds_no_folder_outside_the_registry_and_its_siblings(world, capsys, monkeypatch):
     secret = make_repo(world.tmp, "etc-shapa", parent="vault", via=None, records=["Secret text"], node=False)
     link_tree(["alpha", "work/../etc-shapa", "a/../../../etc"])
@@ -230,11 +278,28 @@ def test_a_bound_repo_is_written_into_the_tree_and_the_next_run_needs_no_server(
     run(world, capsys)
     cfg = hierarchy.load_global()
     assert cfg["bindings"]["getreely"] == {"origin": "git.example/owner/getreely", "path": str(getreely)}
-    assert [k for k, _ in hierarchy.tree_repos(cfg)] == ["alpha", "getreely"] and "[bindings.\"getreely\"]" in tree_file()
+    assert [k for k, _ in hierarchy.tree_repos(cfg)] == ["alpha", "getreely"]
+    assert '[bindings."getreely"]' in (config.global_root() / "bindings.toml").read_text(encoding="utf-8")
     seen.clear()
     serve(monkeypatch, [], fail=True)                                 # the server is gone: the recorded origin is enough
     out = run(world, capsys)
     assert by_key(out)["getreely"]["status"] == "done" and by_key(out)["getreely"]["bound_by"] == "tree"
+
+
+#: The top-level keys of a global shapa.toml as the shapa before J309 reads them (the hierarchy's and the policy's): any other key
+#: makes that policy loader fail closed to the strict preset, for every session on the machine, so a binding must live elsewhere.
+BEFORE_J309_GLOBAL_KEYS = {"preset", "allow_loosen", "guard", "sandbox", "hooks", "mcp", "gates", "devices",
+                           "global_store", "levels", "types", "max_depth", "max_children", "tree"}
+
+
+def test_a_binding_leaves_the_global_shapa_toml_readable_by_an_older_shapa(world, capsys, monkeypatch):
+    import tomllib
+    make_repo(world.tmp, "getreely", records=["Deploy to staging"], node=False)
+    link_tree(["alpha", "getreely"])
+    serve(monkeypatch, [listed("getreely", "git.example/owner/getreely")])
+    run(world, capsys)
+    assert hierarchy.load_global()["bindings"]["getreely"]["origin"] == "git.example/owner/getreely"       # it was bound and kept
+    assert set(tomllib.loads(tree_file())) <= BEFORE_J309_GLOBAL_KEYS, tree_file()
 
 
 def test_a_binding_keeps_the_policy_of_the_file_it_rewrites(world, capsys, monkeypatch):

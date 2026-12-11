@@ -48,6 +48,8 @@ def test_a_binding_round_trips_goes_with_its_repo_and_a_bad_one_is_refused(tmp_p
     assert hierarchy.bind(cfg, "api", "git.example/o/api", "/work/api/.shapa") is False        # nothing changed
     hierarchy.save_global(tmp_path, cfg)
     assert hierarchy.load_global(tmp_path)["bindings"] == {"api": {"origin": "git.example/o/api", "path": "/work/api/.shapa"}}
+    assert "bindings" not in (tmp_path / "shapa.toml").read_text(encoding="utf-8")                 # an older shapa fails closed on the key
+    assert '[bindings."api"]' in (tmp_path / "bindings.toml").read_text(encoding="utf-8")
     with pytest.raises(hierarchy.HierarchyError):
         hierarchy.bind(cfg, "ghost", "git.example/o/ghost", "/work/ghost/.shapa")              # not linked
     for origin, path in (("https://u:p@h/o/r", "/x"), ("git.example/o/api", "relative/path"), ("git.example/o/api", "/x\n/y"),
@@ -59,7 +61,8 @@ def test_a_binding_round_trips_goes_with_its_repo_and_a_bad_one_is_refused(tmp_p
     cfg["bindings"]["gone"] = {"origin": "git.example/o/gone", "path": "/x"}                  # and a stale one is not written
     hierarchy.save_global(tmp_path, cfg)
     assert "bindings" not in (tmp_path / "shapa.toml").read_text(encoding="utf-8")
-    (tmp_path / "shapa.toml").write_text('[bindings."x"]\norigin = "git.example/o/x"\npath = "relative"\n', encoding="utf-8")
+    assert "gone" not in (tmp_path / "bindings.toml").read_text(encoding="utf-8") if (tmp_path / "bindings.toml").exists() else True
+    (tmp_path / "bindings.toml").write_text('[bindings."x"]\norigin = "git.example/o/x"\npath = "relative"\n', encoding="utf-8")
     with pytest.raises(hierarchy.HierarchyError):
         hierarchy.load_global(tmp_path)
 

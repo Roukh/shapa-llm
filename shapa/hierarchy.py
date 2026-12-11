@@ -42,6 +42,7 @@ from pathlib import Path
 from shapa import config, db
 
 CONFIG_NAME = "shapa.toml"
+BINDINGS_NAME = "bindings.toml"
 STORES = ("local", "hosted")
 #: A group, level or type name, written as a quoted TOML key: no space, quote, dot or slash can break the file.
 #: ``\Z``, not ``$``: ``$`` also matches before a trailing newline, which would reach the session text.
@@ -173,8 +174,14 @@ def load_global(root=None) -> dict:
         cfg["tree"] = _read_group(raw.get("tree", {}), "tree")
     except RecursionError:
         raise HierarchyError("the tree is nested too deeply to read") from None
-    cfg["bindings"] = _bindings(raw.get("bindings", {}))
+    cfg["bindings"] = _bindings(read_toml(_bindings_path(root)).get("bindings", {}))
     return cfg
+
+
+def _bindings_path(root=None) -> Path:
+    """The bindings live in their own file, never in ``shapa.toml``: a key the policy loader of an older shapa does not know fails
+    the whole policy closed (strict preset) for every session on the machine, and this is machine-local data anyway."""
+    return Path(root if root is not None else config.global_root()) / BINDINGS_NAME
 
 
 def _q(text: str) -> str:
@@ -256,11 +263,16 @@ def dumps_global(cfg: dict, policy: dict | None = None) -> str:
             out.append(f"{key} = {cfg[key]}")
     out += plain
     _tables(cfg["tree"], [], out)
+    return "\n".join(out + tables) + "\n"
+
+
+def dumps_bindings(cfg: dict) -> str:
+    out = ["# shapa tree bindings: where each tree repo was found on this machine, written by `shapa update`."]
     linked = {k for k, _ in tree_repos(cfg)}  # a binding of a repo no longer in the tree goes with it
     for key, ent in cfg.get("bindings", {}).items():
         if key in linked:
             out += ["", f"[bindings.{_q(key)}]", f"origin = {_q(ent['origin'])}", f"path = {_text(ent['path'])}"]
-    return "\n".join(out + tables) + "\n"
+    return "\n".join(out) + "\n"
 
 
 def write_file(path: Path, text: str) -> None:
@@ -282,6 +294,16 @@ def save_global(root, cfg: dict, policy: dict | None = None) -> None:
         raise HierarchyError(problems[0])
     path = Path(root if root is not None else config.global_root()) / CONFIG_NAME
     write_file(path, dumps_global(cfg, carried_policy(path) if policy is None else policy))
+    save_bindings(root, cfg)
+
+
+def save_bindings(root, cfg: dict) -> None:
+    """Write the bindings file alone (what ``shapa update`` records), leaving the operator's ``shapa.toml`` untouched. With nothing to
+    keep, a file that is there is emptied and none is made."""
+    path = _bindings_path(root)
+    text = dumps_bindings(cfg)
+    if "[bindings." in text or path.exists():
+        write_file(path, text)
 
 
 def load_repo(root) -> dict:
