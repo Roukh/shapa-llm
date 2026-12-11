@@ -406,8 +406,8 @@ def _model_prompt(batch: list[Item], services: list[str], folders: list[str]) ->
         "",
         "Actions (the only valid values): " + "; ".join(f"{a} = {ACTION_TEXT[a].split()[0]} and its neighbours" for a in db.ACTIONS) + ".",
         "Meaning of each: " + " | ".join(f"{a}: {' '.join(ACTION_TEXT[a].split()[:9])}" for a in db.ACTIONS),
-        "Services of this project (the only valid service values): " + (", ".join(services) or "none"),
-        "Folders of this project (the only valid folder values): " + (", ".join(folders) or "none"),
+        "Services of this project (the only valid service values, a JSON list): " + json.dumps(services),
+        "Folders of this project (the only valid folder values, a JSON list): " + json.dumps(folders),
         "",
         "For each record answer the action it is about when ONE action clearly fits, else null. Give a service or a folder only "
         "when the record names it or is plainly about it, else null. Never invent a value outside the lists above; when unsure, null.",
@@ -536,11 +536,33 @@ def _model_pass(conn, label, checkout, rep: Report, left: list[Item], runner, *,
         _remember(index_home, [it for it in asked_items if it.id not in done])
 
 
+#: The environment the model call gets: the names the CLI needs to start, find its own login and reach the network, and nothing
+#: else, so no token of the operator's (GH_TOKEN, a cloud key, the owner key) is in the process even though no tool can read it.
+MODEL_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TZ", "TMPDIR", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME",
+             "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy",
+             "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS")
+
+#: The call's flags, from ``claude --help``: no built-in tool (``--tools ""``), no MCP server (``--strict-mcp-config`` with no
+#: ``--mcp-config``), no hook, no user, project or local settings, nothing saved. No permission flag is given, so nothing is approved.
+MODEL_FLAGS = ["--settings", '{"hooks":{}}', "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"]
+
+
+def model_env(environ=None) -> dict[str, str]:
+    env = os.environ if environ is None else environ
+    return {k: env[k] for k in MODEL_ENV if k in env}
+
+
 def claude_runner(prompt: str, timeout: int = MODEL_CALL_S) -> str:
-    """One headless ``claude -p`` call: hooks off, stdin closed, a neutral working directory (as ``maintain`` does)."""
-    r = subprocess.run(["claude", "-p", "--settings", '{"hooks":{}}', prompt], capture_output=True, text=True, timeout=timeout,
-                       stdin=subprocess.DEVNULL, cwd=tempfile.gettempdir())
-    return r.stdout or ""
+    """One headless ``claude -p`` call that can do nothing but answer: every tool and MCP server off, hooks off, stdin closed, a
+    fresh empty working directory (removed after), a minimal environment. The records travel only as quoted data inside *prompt*,
+    which follows ``--`` so it can never be read as an option."""
+    scratch = tempfile.mkdtemp(prefix="shapa-classify-")
+    try:
+        r = subprocess.run(["claude", "-p", *MODEL_FLAGS, "--", prompt], capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, cwd=scratch, env=model_env())
+        return r.stdout or ""
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def model_runner(enabled: bool = True):

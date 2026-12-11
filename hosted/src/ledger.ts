@@ -168,6 +168,10 @@ function planSupersede(repo: Repo, d: Device, wiki: string, text: string, refs: 
   return olds;
 }
 
+/** The `source` the server itself set from an authenticated device (`agent:NAME`) is a label, not text a caller wrote: a device name
+ *  that happens to look like a credential must not make the records it wrote uneditable. Any other source is scanned. */
+const serverSource = (v: unknown): unknown => (typeof v === "string" && v.startsWith(AGENT_SOURCE_PREFIX) ? "" : v);
+
 const BASELINE_EDIT_EVENT = "baseline_edit";
 const hourAgo = (): string => new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
 
@@ -265,9 +269,9 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
     raw = { title: text, body: body.body ?? "", alias: body.alias ?? null, ...(body.mime ? { mime: body.mime } : {}) };
   } else {
     id = `${kind}1`;
-    // A rule an agent device writes keeps who wrote it: set here from the authenticated device (a create carries no `source`),
-    // so the session start can label an agent's stage-0 rule apart from the operator's.
-    raw = { summary: text, body: body.body ?? "", alias: body.alias ?? null, ...(kind === "R" && isAgent(d) ? { source: AGENT_SOURCE_PREFIX + d.name } : {}) };
+    // A rule or memory an agent device writes keeps who wrote it: set here from the authenticated device (a create carries no `source`),
+    // so the session start and a scoped load can label an agent's records apart from the operator's.
+    raw = { summary: text, body: body.body ?? "", alias: body.alias ?? null, ...((kind === "R" || kind === "M") && isAgent(d) ? { source: AGENT_SOURCE_PREFIX + d.name } : {}) };
   }
   if (olds.length) raw = { ...raw, body: [String(raw["body"] ?? "").trimEnd(), "Evidence:", supersedeLines(olds)].filter(Boolean).join("\n") };
   const built = wrap(() => buildData(kind, id, raw));
@@ -461,7 +465,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
   const warnings = piiGate(
     writesText ? [
       retitled ? p.summary : rec.data["summary"], retitled ? p.title : rec.data["title"], kept("body", p.body), kept("alias", p.alias),
-      kept("git_ref", p.git_ref), kept("mime", p.mime), rec.data["source"], rec.data["session"], rec.data["claimed_by"],
+      kept("git_ref", p.git_ref), kept("mime", p.mime), serverSource(rec.data["source"]), rec.data["session"], rec.data["claimed_by"],
     ] : [],
     p.tags === undefined ? [] : nextTags,
   );

@@ -64,6 +64,23 @@ describe("a record an agent wrote is labelled and is data (review B5, audit B)",
   });
 });
 
+describe("every record type an agent writes is labelled, not only its rules (review round 2)", () => {
+  it("opens an agent device's memory with its label and leaves a full device's memory plain", async () => {
+    const { token, w } = await setup();
+    await wiki(token, "global", "global");
+    const k = freshKey();
+    const minted = await send("POST", "/admin/devices", { token: OWNER, body: { name: `bot-${freshKey()}`, scopes: ["read", "write"], reach: "baseline" } });
+    const bot = minted.body.token as string;
+    const made = await send("POST", rec("global"), { token: bot, body: { type: "idea", summary: `Deploys go through the queue ${k}`, tags: ["action:deploy"] } });
+    expect(made.status, made.text).toBe(201);
+    const own = await create(token, w, { type: "memory", summary: `Own deploy note ${k}`, tags: ["action:deploy"] });
+    expect(own.status).toBe(201);
+    const text = (await get(url(w, "action=deploy"), token)).body.text as string;
+    expect(text).toMatch(new RegExp(`\\[M\\d+ memory global action:deploy\\] \\[agent:bot-[\\w.-]+\\] Deploys go through the queue ${k}`));
+    expect(text).toMatch(new RegExp(`\\[M\\d+ memory repo action:deploy\\] Own deploy note ${k}`));
+  });
+});
+
 describe("the records no scope brings (review B1a)", () => {
   it("lists them on REST and MCP, never a scoped or stage-0 one, and counts them at the session start", async () => {
     const { token, w } = await setup();

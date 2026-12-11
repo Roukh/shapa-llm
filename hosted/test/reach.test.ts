@@ -541,7 +541,7 @@ describe("reach: what a baseline device writes", () => {
       // a rename onto a taken alias keeps the alias the record had
       const mine = await create(c.token, s.w, { type: "idea", summary: `mine ${freshKey()}`, alias: `mine-${freshKey()}` });
       const renamed = await send("PATCH", rec(s.w, `/${mine.body.id}`), { token: c.token, body: { alias: taken } });
-      expect(renamed.status).toBe(200);
+      expect(renamed.status, renamed.text).toBe(200);
       expect(renamed.body.data.alias).toBe(mine.body.data.alias);
     }
     // a full device is still told which record holds it

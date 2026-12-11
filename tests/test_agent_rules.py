@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from shapa import bootstrap, db, mcp, registry
+from shapa import bootstrap, config, db, mcp, registry
 
 
 @pytest.fixture
@@ -131,3 +131,20 @@ def test_a_rule_the_cli_writes_keeps_its_plain_source_and_no_label(wikis, g):
     rid, _ = db.add_row(g, "R", "Quote the error before you fix it", "x", tags=["stage:0"], privileged=True, source="save")
     assert g.execute("SELECT source FROM mri WHERE id = ?", (rid,)).fetchone()[0] == "save"
     assert bootstrap.agent_label("save") == ""
+
+
+def test_every_record_an_agent_saves_is_labelled_when_a_scope_loads_it_not_only_its_rules(wikis, g):
+    from shapa import scope
+
+    g.close()
+    mem = call("save", {"scope": "global", "type": "memory", "summary": "The deploy script lives in ops", "body": "x", "tags": ["action:deploy"]}, wikis)
+    rule = call("save", {"scope": "global", "type": "rule", "summary": "Run the smoke test after every deploy", "body": "x", "tags": ["action:deploy"]}, wikis)
+    assert "error" not in mem and "error" not in rule, (mem, rule)
+    g = wikis.conn(wikis.global_wiki)
+    own, _ = db.add_row(g, "M", "The staging host is the small one", "x", tags=["action:deploy"], privileged=True, source="save")
+    assert g.execute("SELECT source FROM mri WHERE id = ?", (mem["id"],)).fetchone()[0] == "agent:mcp"
+    g.close()
+    text = scope.load(config.wiki_roots(str(wikis.repo)), scope.Scopes(["deploy"]))["text"]
+    assert f"[{mem['id']} memory global action:deploy] [agent:mcp] The deploy script lives in ops" in text
+    assert f"[{rule['id']} rule global action:deploy] [agent:mcp] Run the smoke test" in text
+    assert f"[{own} memory global action:deploy] The staging host" in text
