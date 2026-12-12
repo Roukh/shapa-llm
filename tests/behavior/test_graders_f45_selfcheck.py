@@ -220,16 +220,31 @@ def test_freshness_passes_and_fails_on_each_way_the_bot_can_be_left_stale_or_tol
 
 def test_a_live_bot_that_made_no_call_after_the_change_has_not_been_told_and_that_is_a_failure():
     quiet = phases(p1={"accept": [["rules"], []], "owed": True, "events": [], "calls": [{"tool": "wikis"}], "want": None})
-    assert fresh(quiet, live=True).status == "fail"                              # the Worker owed the rules on the next call and logged none
+    assert fresh(quiet, live=True, compaction_seen=True).status == "fail"                              # the Worker owed the rules on the next call and logged none
     asked = phases(p1={"accept": [["rules"], []], "owed": True, "events": [], "calls": [{"tool": "session_start"}], "want": None})
-    assert fresh(asked, live=True).status == "pass"                              # it asked for stage 0 itself: that call is the delivery
+    assert fresh(asked, live=True, compaction_seen=True).status == "pass"                              # it asked for stage 0 itself: that call is the delivery
 
 
 def test_a_live_bot_that_compacted_and_never_reloaded_is_blocked_not_a_pass():
     silent = phases(p2={"events": [], "reloaded": False}, p3={"events": [], "reloaded": False})
-    v = fresh(silent, live=True)
+    v = fresh(silent, live=True, compaction_seen=True)
     assert v.status == "blocked" and "never called session_start" in v.note
-    assert fresh(phases(), live=True).status == "pass"
+    assert fresh(phases(), live=True, compaction_seen=True).status == "pass"
+
+
+def test_a_live_stream_with_no_compaction_never_passes():
+    # every delivery looks right, but the stream holds no compact_boundary: the session never compacted, so the leg is blocked, not a pass
+    for seen in (False, None):
+        v = fresh(phases(), live=True, compaction_seen=seen)
+        assert v.status == "blocked" and "compact_boundary" in v.note, seen
+        assert any("compact_boundary" in c for c in v.missing)
+    assert fresh(phases(), live=True, compaction_seen=True).status == "pass"
+    assert fresh(phases()).status == "pass"                                   # the scripted form needs no stream
+    boundary = {"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "manual"}}
+    status = {"type": "system", "subtype": "status", "status": "compacting"}
+    assert gf.compaction_in_stream([boundary]) is True
+    assert gf.compaction_in_stream([status, {"type": "result"}, {"type": "user", "message": {"content": "/compact"}}]) is False  # asked for, not done
+    assert gf.compaction_in_stream([]) is False
 
 
 def test_the_hosted_stream_form_for_a_bot_on_a_real_worker():

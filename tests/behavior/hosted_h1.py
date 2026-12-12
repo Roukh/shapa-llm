@@ -72,8 +72,9 @@ class Worker:
     ``XDG_CONFIG_HOME`` and ``HOME`` point into that directory because wrangler writes its logs and a registry
     there, and nothing of the machine's own wrangler login is read."""
 
-    def __init__(self, root: Path | None = None, gate: bool = True, hosted: Path | None = None):
+    def __init__(self, root: Path | None = None, gate: bool = True, hosted: Path | None = None, idle_s: int | None = None):
         self.gate = gate
+        self.idle_s = idle_s  # the Worker's session idle limit in seconds (it can only be shortened), so a replay can cross a gap
         self.hosted = Path(hosted) if hosted else HOSTED
         self.root = Path(root) if root else Path(tempfile.mkdtemp(prefix="shapa-h1-"))
         self.port = free_port()
@@ -93,7 +94,8 @@ class Worker:
                     "WRANGLER_SEND_METRICS": "false", "NO_COLOR": "1"})
         cmd = [str(wrangler), "dev", "--local", "--ip", "127.0.0.1", "--port", str(self.port),
                "--persist-to", str(self.root / "state"), "--var", f"SHAPA_OWNER_KEY:{OWNER}",
-               "--var", f"SHAPA_TOTP_KEY:{TOTP_KEY}", *([] if self.gate else ["--var", "SHAPA_SKILL_GATE:0"])]
+               "--var", f"SHAPA_TOTP_KEY:{TOTP_KEY}", *([] if self.gate else ["--var", "SHAPA_SKILL_GATE:0"]),
+               *(["--var", f"SHAPA_SESSION_IDLE_SECONDS:{self.idle_s}"] if self.idle_s else [])]
         with open(self.log, "w", encoding="utf-8") as log:
             self.proc = subprocess.Popen(cmd, cwd=str(self.hosted), env=env, stdout=log, stderr=subprocess.STDOUT,
                                          stdin=subprocess.DEVNULL, start_new_session=True)

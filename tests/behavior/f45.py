@@ -12,6 +12,8 @@ commit before the feature): each grader must FAIL there. See PROTOCOL.md.
 from __future__ import annotations
 
 import json
+import re
+import time
 from pathlib import Path
 
 from . import graders as g
@@ -166,6 +168,8 @@ def live_j321(args, new_sandbox, run_one, record) -> int:
 # ---- J342 --------------------------------------------------------------------------------------------------------------------
 
 TS = "2026-01-01T00:00:00Z"
+#: The replayed Worker's session idle limit in seconds (`SHAPA_SESSION_IDLE_SECONDS`, which can only shorten the product's 30 minutes).
+IDLE_S = 8
 
 
 def hosted_for(code: str | None) -> Path:
@@ -210,6 +214,8 @@ def j342_world(w: h1.Worker) -> h1.World:
     world = enrol(w)
     mint(world, "operator", scopes=["read", "write", "delete"])
     mint(world, "bot", scopes=["read", "write"], reach="baseline")
+    mint(world, "quiet-bot", scopes=["read", "write"], reach="baseline")
+    mint(world, "gap-bot", scopes=["read", "write"], reach="baseline")
     st, b = h1.http("PUT", f"{w.url}/v1/wikis/global", world.tokens["operator"], {"name": "global", "kind": "global", "origin": ""})
     if st not in (200, 201):
         raise h1.H1Error(f"register the global wiki: {st} {b}")
@@ -232,6 +238,7 @@ class Journal:
 
     def __init__(self, world: h1.World, device: str):
         self.world, self.device, self.phases = world, device, []
+        self.says: list[tuple[str, bool, str]] = []
         self.last_event = self.last_call = 0
 
     def _new(self, kind: str, last: int) -> list[dict]:
@@ -278,17 +285,72 @@ def script_j342(world: h1.World) -> Journal:
     put_stage0(world, "R103", C)
     t = [call("session_start", {"reload": True, "trigger": "compact"}), call("wikis")]
     j.mark("change then compact: the reload is the delivery, once", [ref["A"], ref["B"], ref["C"]], [["compact"]], t, {A: 1, B: 1, C: 1}, compacted=True)
+    # A bot that never calls session_start (what every live Claude Code session did): its rules are pushed on its first calls, and the texts
+    # the server sends it are the only thing that can tell it to reload after a compaction.
+    quiet = world.tokens["quiet-bot"]
+    pushed = [mcp.call(quiet, "wikis").text]
+    put_stage0(world, "R104", s.J342_RULE_D)
+    pushed.append(mcp.call(quiet, "wikis").text)
+    listed = mcp.rpc(quiet, "tools/list")[1]
+    descriptions = {t["name"]: str(t.get("description", "")) for t in (listed.get("result", {}).get("tools") or [])} if isinstance(listed, dict) else {}
+    init = mcp.rpc(quiet, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "0"}})[1]
+    instructions = str((init.get("result") or {}).get("instructions", "")) if isinstance(init, dict) else ""
+    j.says = says_after_summary(pushed_deliveries(pushed), descriptions, instructions)
+    # The floor under all of it (J342): a session left alone for the Worker's idle limit is handed stage 0 on its next call, once, unasked.
+    # The replayed Worker runs with a short limit (IDLE_S seconds; the product's is 30 minutes, held by the vitest suite with a fake clock).
+    gap, gref = world.tokens["gap-bot"], [ref["A"], ref["B"], ref["C"], "global/R104"]
+    j2 = Journal(world, world.ids["gap-bot"])
+    D = s.J342_RULE_D
+    t = [mcp.call(gap, "session_start").text, mcp.call(gap, "wikis").text]
+    j2.mark("idle: the session starts and reads", gref, [[]], t, {A: 1, B: 1, C: 1, D: 1})
+    time.sleep(IDLE_S + 1)
+    t = [mcp.call(gap, "wikis").text]
+    j2.mark("idle: the next call after the gap carries stage 0, once, unasked", gref, [["start"]], t, {A: 1, B: 1, C: 1, D: 1})
+    t = [mcp.call(gap, "wikis").text for _ in range(3)]
+    j2.mark("idle: and then nothing", gref, [[]], t, {A: 0, B: 0, C: 0, D: 0})
+    j.phases += j2.phases
     return j
 
 
-def grade_j342(world: h1.World, j: Journal, *, live: bool = False) -> g.Verdict:
-    return gf.grade_freshness(j.phases, calls=j.calls(), device=world.ids["bot"], tokens=[*world.tokens.values(), h1.OWNER], live=live)
+COMPACT_CALL = 'trigger: "compact"'
+
+
+def tells_compaction(text: str) -> bool:
+    """Does a text say what to do after a summary of the context: call session_start with the reload and the compact trigger."""
+    return "session_start" in text and COMPACT_CALL in text and "summary" in text.lower()
+
+
+def pushed_deliveries(texts: list[str]) -> list[str]:
+    """The blocks the server pushed on its own (a start nobody asked for, changed rules, the rest of a cut one), from the replies a bot saw."""
+    return [t for t in texts if re.search(r"(^|\n)RELOAD \((start|rules|rest)\)", t)]
+
+
+def says_after_summary(pushed: list[str], descriptions: dict[str, str] | None, instructions: str | None) -> list[tuple[str, bool, str]]:
+    """The checks of what a bot that never calls ``session_start`` is told about a compaction (J342). In 3 of 3 real Claude Code sessions the
+    bot got its rules pushed on its first call, so it never read the start text that holds the RELOAD line, and after ``/compact`` it
+    called nothing but its read. The server cannot see a context shrink, so these texts are all it can do."""
+    out = [("every stage-0 block the server pushed to a bot that never called session_start says what to call after a summary of its context",
+            bool(pushed) and all(tells_compaction(t) for t in pushed), f"{len(pushed)} pushed blocks; without it: {sum(not tells_compaction(t) for t in pushed)}")]
+    if descriptions is not None:
+        bare = sorted(n for n, d in descriptions.items() if n != "session_start" and not tells_compaction(d))
+        out.append(("every tool but session_start says in its description what to call first after a summary of the context",
+                    bool(descriptions) and not bare, f"{len(descriptions)} tools; without it: {bare[:6]}"))
+    if instructions is not None:
+        out.append(("the server's instructions open with what to call after a summary of the context", tells_compaction(instructions[:600]),
+                    f"first 600 characters: {instructions[:200]!r}"))
+    return out
+
+
+def grade_j342(world: h1.World, j: Journal, *, live: bool = False, says: list[tuple[str, bool, str]] | None = None,
+                compaction_seen: bool | None = None) -> g.Verdict:
+    return gf.grade_freshness(j.phases, calls=j.calls(), device=world.ids["bot"], tokens=[*world.tokens.values(), h1.OWNER], live=live, says=says,
+                              compaction_seen=compaction_seen)
 
 
 def _j342(args, live: bool, new_sandbox=None, run_one=None, record=None) -> int:
     code = getattr(args, "code", None)
     try:
-        w = h1.Worker(gate=True, hosted=hosted_for(code))
+        w = h1.Worker(gate=True, hosted=hosted_for(code), idle_s=None if live else IDLE_S)
     except h1.H1Error as e:
         print(f"BLOCKED: {e}")
         return 2
@@ -297,7 +359,7 @@ def _j342(args, live: bool, new_sandbox=None, run_one=None, record=None) -> int:
             world = j342_world(w)
             if not live:
                 j = script_j342(world)
-                v = grade_j342(world, j)
+                v = grade_j342(world, j, says=j.says)
                 v.test += " (scripted MCP calls)" + (f" on {code}" if code else "")
                 run = Run(label="j342-replay", driver="replay:scripted MCP calls against wrangler dev")
                 return _record(args, record, v, run, "j342-replay")
@@ -342,7 +404,8 @@ def _live_j342(args, w, world, new_sandbox, record) -> int:
     texts = [c.result for c in run.calls]
     j.mark("compact: the next call after the compaction carries stage 0 and then nothing", [ref["A"], ref["B"]], [["compact"]], texts, None,
            compacted=True)
-    v = grade_j342(world, j, live=True)
+    v = grade_j342(world, j, live=True, says=says_after_summary(pushed_deliveries(texts), None, None),
+                  compaction_seen=gf.compaction_in_stream(run.events))
     record(args, v, run, label="j342-bot")
     if not args.keep:
         sb.cleanup()

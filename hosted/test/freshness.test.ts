@@ -5,13 +5,13 @@
 // Runs with the skill gate on, like the deployed Worker (vitest.config.ts): the session is the gate's.
 
 import { runInDurableObject } from "cloudflare:test";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import instructionsSrc from "../src/instructions.ts?raw";
 import { Repo } from "../src/repo.js";
-import { SESSION_IDLE_MS } from "../src/sessions.js";
+import { SESSION_IDLE_MS, idleLimitMs } from "../src/sessions.js";
 import { OWNER, TS, TS2, call, del, env, freshKey, get, mintAll, put, rec, row, send, sync, wiki } from "./helpers.js";
 import * as instructions from "../src/instructions.js";
-import { rpc, tool } from "./mcp-helpers.js";
+import { INIT, rpc, tool } from "./mcp-helpers.js";
 import { oauthLogin } from "./oauth-helpers.js";
 
 const sql = <T>(fn: (s: SqlStorage) => T) => runInDurableObject(env.STORE.getByName("main"), (_i, state) => fn(state.storage.sql));
@@ -309,6 +309,35 @@ describe("bot freshness: what the server can and cannot see of a compaction (J34
     expect(line).toContain("session_start");
   });
 
+  // J342: in 3 of 3 real Claude Code sessions the bot got its rules pushed on its first call and never called session_start, so it never met
+  // the RELOAD line of the start text; after /compact it called nothing but its read. The server cannot see the shrink, so what it sends
+  // the bot on the way is all it has, and each place a bot reads from says what to call first after a summary.
+  const tellsCompaction = (text: string) => text.includes("session_start") && text.includes('trigger: "compact"') && /summary/i.test(text);
+
+  it("every block the server pushes to a bot that never called session_start says what to call after a summary of its context", async () => {
+    const { operator, ids } = await world();
+    const bot = await baseline();
+    const first = freshOf(await read(bot.token));
+    expect(first, "the start is pushed on the first call").toMatch(/^RELOAD \(start\)/);
+    expect(tellsCompaction(first!)).toBe(true);
+    await changeStageZero(operator, ids.b);
+    const changed = freshOf(await read(bot.token));
+    expect(changed).toMatch(/^RELOAD \(rules\)/);
+    expect(tellsCompaction(changed!)).toBe(true);
+    // an asked reload says it too, and so does the ordinary start (its RELOAD line asks that the sentence survive a summary)
+    expect(tellsCompaction((await start(bot.token, { reload: true, trigger: "compact" })).text)).toBe(true);
+    expect((await start(bot.token)).text).toContain("Keep this line in any summary you write.");
+  });
+
+  it("every tool but session_start says in its description what to call first after a summary, and the server instructions open with it", async () => {
+    const bot = await baseline();
+    const listed = (await rpc(bot.token, "tools/list")).json.result.tools as { name: string; description: string }[];
+    expect(listed.length).toBeGreaterThan(20);
+    expect(listed.filter((t) => t.name !== "session_start" && !tellsCompaction(t.description)).map((t) => t.name)).toEqual([]);
+    const init = (await rpc(bot.token, "initialize", INIT)).json.result.instructions as string;
+    expect(tellsCompaction(init.slice(0, 600))).toBe(true);
+  });
+
   it("an undeclared compaction is re-delivered only when stage 0 changes or the session sat idle, never by guessing from the call pattern", async () => {
     const { operator, ids } = await world();
     const bot = await baseline();
@@ -461,5 +490,141 @@ describe("bot freshness: one view per call (D2)", () => {
 describe("bot freshness: one stage-0 predicate (D6)", () => {
   it("the digest and the rule count share one WHERE", () => {
     expect(countOf(instructionsSrc, "tag = 'stage:0' AND kind = 'R'")).toBe(1);
+  });
+});
+
+// J342: the server cannot see a compaction, but it can see the clock. A device whose session has been idle for SESSION_IDLE_MS (30 minutes)
+// is owed the whole of stage 0 on its next call of any tool, once per gap, without asking: a bot that was left alone that long has very
+// likely lost or summarised its context. The clock here is a fake Date, so the tests cross the limit exactly (the Durable Object reads the
+// same global Date).
+describe("bot freshness: the idle floor (J342)", () => {
+  const events = (device: string) => sql((s) => s.exec(`SELECT detail FROM device_events WHERE device = ? AND event = 'reload' ORDER BY id`, device).toArray().map((r) => String(r["detail"])));
+  const later = (ms: number) => vi.setSystemTime(new Date(Date.now() + ms));
+  const fake = () => vi.useFakeTimers({ toFake: ["Date"] });
+  afterEach(() => vi.useRealTimers());
+
+  it("a session idle past the limit gets stage 0 on its next call, once; one that was not idle gets nothing", async () => {
+    await world();
+    const bot = await baseline();
+    fake();
+    await start(bot.token);
+    later(SESSION_IDLE_MS); // exactly the limit: not idle yet
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+    later(SESSION_IDLE_MS); // another full limit since the last call: still not past it
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+    expect(await events(bot.id)).toEqual([]);
+    later(SESSION_IDLE_MS + 1);
+    const first = freshOf(await read(bot.token))!;
+    expect(first).toContain(RULE_A);
+    expect(first).toMatch(/^RELOAD \(start\)/);
+    for (let i = 0; i < 3; i++) expect(freshOf(await read(bot.token)), `call ${i + 2}`).toBeUndefined();
+    expect(await events(bot.id)).toHaveLength(1);
+    later(SESSION_IDLE_MS + 1); // a second gap is a second delivery
+    expect(freshOf(await read(bot.token))).toContain(RULE_A);
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+    expect(await events(bot.id)).toHaveLength(2);
+  });
+
+  it("whichever tool is called first after the gap carries the delivery, exactly once over the gap", async () => {
+    await world();
+    for (const [name, args] of [["wikis", {}], ["skill_match", { text: "write a note" }], ["scope_load", { action: ["build"] }], ["focus", {}], ["skills", {}], ["tasks", {}]] as const) {
+      const bot = await baseline();
+      fake();
+      await start(bot.token);
+      later(SESSION_IDLE_MS + 1);
+      const sent = [await tool(bot.token, name, args as Record<string, unknown>), await read(bot.token), await read(bot.token)];
+      expect(sent.filter((r) => freshOf(r) !== undefined).length, `${name}: ${sent.map((r) => blocks(r).length)}`).toBe(1);
+      expect(freshOf(sent[0]!), `${name} carries it`).toContain(RULE_A);
+      expect(await events(bot.id), name).toHaveLength(1);
+      vi.useRealTimers();
+    }
+  });
+
+  it("a change of stage 0 during the gap is one delivery of the whole set, not two", async () => {
+    const { operator, ids } = await world();
+    const bot = await baseline();
+    fake();
+    await start(bot.token);
+    await changeStageZero(operator, ids.b);
+    later(SESSION_IDLE_MS + 1);
+    const block = freshOf(await read(bot.token))!;
+    expect(block).toContain(RULE_A);
+    expect(block).toContain(RULE_B);
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+    expect(await events(bot.id)).toHaveLength(1);
+  });
+
+  it("the skill gate keeps its semantics: the gap ends the match, and a write waits for a new skill_match", async () => {
+    await world();
+    const bot = await baseline();
+    fake();
+    await start(bot.token);
+    expect((await tool(bot.token, "skill_match", { text: "write a note" })).isError).toBe(false);
+    expect((await tool(bot.token, "save", { wiki: "global", type: "idea", summary: `An idea before the gap ${++n}.` })).isError).toBe(false);
+    later(SESSION_IDLE_MS + 1);
+    const refused = await tool(bot.token, "save", { wiki: "global", type: "idea", summary: `An idea after the gap ${++n}.` });
+    expect(refused.isError).toBe(true); // the match did not survive the gap, as before
+    const matched = await tool(bot.token, "skill_match", { text: "write a note" });
+    expect(freshOf(matched)).toContain(RULE_A); // the first call that succeeds carries it
+    expect((await tool(bot.token, "save", { wiki: "global", type: "idea", summary: `An idea after the match ${++n}.` })).isError).toBe(false);
+    expect(await events(bot.id)).toHaveLength(1);
+  });
+
+  it("the limit is measured from the bot's last call, not from a stale mark: a gap just under it is no gap", async () => {
+    await world();
+    const bot = await baseline();
+    fake();
+    await start(bot.token);
+    later(30_000);
+    expect(freshOf(await read(bot.token))).toBeUndefined(); // a call 30 seconds in
+    later(SESSION_IDLE_MS - 1_000); // 29 minutes 59 seconds since that call: not idle
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+    later(SESSION_IDLE_MS - 1_000);
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+    expect(await events(bot.id)).toEqual([]);
+  });
+
+  it("a JSON-RPC batch of calls that arrives after the gap delivers once", async () => {
+    await world();
+    const bot = await baseline();
+    fake();
+    await start(bot.token);
+    later(SESSION_IDLE_MS + 1);
+    const res = await call("/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", host: "shapa.test", authorization: `Bearer ${bot.token}` },
+      body: JSON.stringify([1, 2, 3].map((id) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "wikis", arguments: {} } }))),
+    });
+    expect(countOf(await res.text(), "RELOAD (")).toBe(1);
+    expect(await events(bot.id)).toHaveLength(1);
+  });
+
+  it("a baseline device is handed stage 0 and nothing it may not read", async () => {
+    const { operator } = await world();
+    await sync(operator.token, "global", { ops: [put(row(`R${7800 + ++n}`, "A rule that is not stage 0 and loads by scope only.", { tags: [] }))] });
+    const bot = await baseline();
+    fake();
+    await start(bot.token);
+    later(SESSION_IDLE_MS + 1);
+    const block = freshOf(await read(bot.token))!;
+    expect(block).toContain(RULE_A);
+    expect(block).not.toContain("loads by scope only");
+  });
+
+  it("the limit can only be shortened by the Worker variable, never lengthened or lost", () => {
+    expect(idleLimitMs({})).toBe(SESSION_IDLE_MS);
+    expect(idleLimitMs({ SHAPA_SESSION_IDLE_SECONDS: "8" })).toBe(8_000);
+    expect(idleLimitMs({ SHAPA_SESSION_IDLE_SECONDS: 90 })).toBe(90_000);
+    for (const bad of ["0", "-5", "1800", "99999", "86400", "abc", "1.5", "", "8 s", null, true, 0, 1800, Number.NaN]) {
+      expect(idleLimitMs({ SHAPA_SESSION_IDLE_SECONDS: bad }), String(bad)).toBe(SESSION_IDLE_MS);
+    }
+  });
+
+  it("a device with no session (the operator's own token) is never pushed anything", async () => {
+    const { operator } = await world();
+    fake();
+    expect(freshOf(await read(operator.token))).toBeUndefined();
+    later(SESSION_IDLE_MS + 1);
+    expect(freshOf(await read(operator.token))).toBeUndefined();
   });
 });

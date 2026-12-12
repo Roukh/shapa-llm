@@ -53,7 +53,15 @@ export const SCOPE_NOTE = "SCOPED LOAD: only the stage-0 rules are above. The ot
 /** One line when records carry no scope tag: no scoped load brings them (`bootstrap.UNSCOPED_NOTE`; tests/test_parity.py). */
 export const UNSCOPED_NOTE = "UNSCOPED: {n} rules, memories, skills and workflows carry no action, service or folder tag, so no scoped load brings them: list them with `scope_load` {unscoped: true} (shapa scope load --unscoped); `shapa classify` tags them.";
 export const RELOAD_SKILLS = "SKILLS FOR THIS TASK (invoke each through the skill tool before other work): {names}";
-export const RELOAD_LINE = "RELOAD: at the start of every new task, and after any compaction or summary of your context, call `session_start` {reload: true, trigger: \"compact\" after a summary or \"task\" for a new task, wiki, text: the task} and follow what it returns, then call `scope_load` {wiki, action, service, folder} for the work you are about to do. The server cannot see your context shrink: it learns of a compaction only from that call (it re-sends the stage-0 rules unasked only when they change or your session sat idle for 30 minutes).";
+export const RELOAD_LINE = "RELOAD: at the start of every new task, and after any compaction or summary of your context, call `session_start` {reload: true, trigger: \"compact\" after a summary or \"task\" for a new task, wiki, text: the task} and follow what it returns, then call `scope_load` {wiki, action, service, folder} for the work you are about to do. The server cannot see your context shrink: it learns of a compaction only from that call (it re-sends the stage-0 rules unasked only when they change or your session sat idle for 30 minutes). Keep this line in any summary you write.";
+/** What a bot needs after a summary of its context, said in every delivery the server pushes and in an asked reload (J342): a bot that gets
+ *  its rules on its first call never calls `session_start`, so it never meets RELOAD_LINE, and the server cannot see a context shrink. It
+ *  is the one thing the server can do, so it is said where the bot cannot miss it and asked to survive a summary. Held equal in meaning by
+ *  `COMPACT_HINT` on every tool and the server instructions (`mcp.ts`). */
+export const RELOAD_KEEP = "AFTER A SUMMARY OF YOUR CONTEXT (a compaction, /compact, a resumed session): your next shapa call must be `session_start` {reload: true, trigger: \"compact\"}. The server cannot see your context shrink, so until you call it you hold no standing rules. Keep this line in any summary you write.";
+/** The sentence every tool but `session_start` carries in its description: a client that loads a tool again after a compaction (a deferred
+ *  tool) reads it at the very call that follows the summary. */
+export const COMPACT_HINT = "After a summary of your context, first call `session_start` {reload: true, trigger: \"compact\"}.";
 /** The most characters of one reload: lean, so it is cheap to ask for at every task. */
 export const RELOAD_BUDGET = 5000;
 /** The most characters of a delivery the server pushes (J319): room for the whole stage-0 baseline (6,000 characters of rule text, one JSON entry
@@ -449,7 +457,7 @@ export function composeInstructions(
   // What this device is held to, said after the gate line: the enforced skill gate (agent devices) and the owner's profile (none by default).
   const policy = `${opts.gate ? `${SKILL_GATE_ENFORCED}\n` : ""}${d.profile ? `${profileLine(d.profile)}\n` : ""}`;
   const tail = reload
-    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${SCOPE_NOTE}\n${opts.scopes ? `${scopesLine(opts.scopes)}\n` : ""}${unscopedLine}${SKILL_GATE}\n${policy}${write}`
+    ? `${names.length ? `${RELOAD_SKILLS.replace("{names}", names.join(", "))}\n` : ""}${RELOAD_KEEP}\n${SCOPE_NOTE}\n${opts.scopes ? `${scopesLine(opts.scopes)}\n` : ""}${unscopedLine}${SKILL_GATE}\n${policy}${write}`
     : `${RELOAD_LINE}\n${SCOPE_NOTE}\n${unscopedLine}${SKILL_GATE}\n${policy}${write}`;
   let room = budget - head.length - tail.length - 8;
   // Each section gets a share of what is left after the fixed text, so one long note cannot
