@@ -298,6 +298,30 @@ describe("bot freshness: an edit and a delete of a stage-0 rule are delivered (J
   });
 });
 
+describe("bot freshness: what the server can and cannot see of a compaction (J343)", () => {
+  it("the session text tells the bot that the server learns of a compaction only from its call", async () => {
+    await world();
+    const bot = await baseline();
+    const s = await start(bot.token);
+    const line = s.text.split("\n").find((l) => l.startsWith("RELOAD:"))!;
+    expect(line).toContain('trigger: "compact"');
+    expect(line).toMatch(/server cannot see/i);
+    expect(line).toContain("session_start");
+  });
+
+  it("an undeclared compaction is re-delivered only when stage 0 changes or the session sat idle, never by guessing from the call pattern", async () => {
+    const { operator, ids } = await world();
+    const bot = await baseline();
+    await start(bot.token);
+    // the calls a bot makes after losing its context look like any other task: a skill_match, a scope_load, another skill_match
+    for (const f of [() => tool(bot.token, "skill_match", { text: "a task" }), () => tool(bot.token, "scope_load", { action: ["build"] }), () => tool(bot.token, "skill_match", { text: "the same task again" })]) {
+      expect(freshOf(await f())).toBeUndefined();
+    }
+    await changeStageZero(operator, ids.b);
+    expect(freshOf(await read(bot.token))).toContain(RULE_B);
+  });
+});
+
 // A full baseline: the 6,000-character budget the Reach contract names, as 36 rules of 150 characters. The freshness block has room for
 // all of them, and a delivery that was cut is never marked delivered (B1).
 const FILLER = "keep the stated scope and report each change with its file and line number so the operator can check the work quickly and fully. ";

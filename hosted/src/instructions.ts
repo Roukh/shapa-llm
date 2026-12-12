@@ -53,7 +53,7 @@ export const SCOPE_NOTE = "SCOPED LOAD: only the stage-0 rules are above. The ot
 /** One line when records carry no scope tag: no scoped load brings them (`bootstrap.UNSCOPED_NOTE`; tests/test_parity.py). */
 export const UNSCOPED_NOTE = "UNSCOPED: {n} rules, memories, skills and workflows carry no action, service or folder tag, so no scoped load brings them: list them with `scope_load` {unscoped: true} (shapa scope load --unscoped); `shapa classify` tags them.";
 export const RELOAD_SKILLS = "SKILLS FOR THIS TASK (invoke each through the skill tool before other work): {names}";
-export const RELOAD_LINE = "RELOAD: at the start of every new task, and after any compaction or summary of your context, call `session_start` {reload: true, wiki, text: the task} and follow what it returns, then call `scope_load` {wiki, action, service, folder} for the work you are about to do.";
+export const RELOAD_LINE = "RELOAD: at the start of every new task, and after any compaction or summary of your context, call `session_start` {reload: true, trigger: \"compact\" after a summary or \"task\" for a new task, wiki, text: the task} and follow what it returns, then call `scope_load` {wiki, action, service, folder} for the work you are about to do. The server cannot see your context shrink: it learns of a compaction only from that call (it re-sends the stage-0 rules unasked only when they change or your session sat idle for 30 minutes).";
 /** The most characters of one reload: lean, so it is cheap to ask for at every task. */
 export const RELOAD_BUDGET = 5000;
 /** The most characters of a delivery the server pushes (J319): room for the whole stage-0 baseline (6,000 characters of rule text, one JSON entry
