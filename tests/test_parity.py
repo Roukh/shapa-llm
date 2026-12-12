@@ -349,7 +349,7 @@ def test_the_scope_load_page_and_fixed_texts_match_the_worker():
     consts = _consts()
     for ts_name, py in (("SCOPE_OPEN", scope.OPEN), ("SCOPE_CLOSE", scope.CLOSE), ("SCOPE_HEAD", scope.HEAD), ("SCOPE_MORE", scope.MORE)):
         assert consts[ts_name] == py, ts_name
-    assert "MAX_RECORDS" in ts
+    assert "MAX_RECORDS" not in ts  # a scope is paged whole, never capped (R198)
 
 
 def test_the_scope_load_renders_the_shared_cases_like_the_worker():
