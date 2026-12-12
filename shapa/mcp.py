@@ -518,7 +518,8 @@ def tool_reload(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
     task text matches), for a harness with no hook that fires after a compaction. Logged; changes nothing else."""
     from shapa import reload
 
-    return reload.tool(args.get("root") or cwd, str(args.get("text") or ""), session=str(args.get("session") or ""))
+    return reload.tool(args.get("root") or cwd, str(args.get("text") or ""), session=str(args.get("session") or ""),
+                       after=str(args.get("after") or ""))
 
 
 def tool_skill(args: dict[str, Any], cwd: str | None) -> dict[str, Any]:
@@ -1279,6 +1280,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {"text": {"type": "string", "description": "the task, in a sentence or two (for the skills)"},
                            "session": {"type": "string", "description": "your session or conversation id, if you know it"},
+                           "after": {"type": "string", "description": "the next page of the stage-0 rules: the rule id a MEMPM MORE line names"},
                            "root": {"type": "string"}},
         },
     },

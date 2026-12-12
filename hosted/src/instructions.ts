@@ -18,7 +18,7 @@ import { ledgerTree } from "./ledger.js";
 import { readNodes, sameGroup } from "./nodes.js";
 import { AGENT_SOURCE_PREFIX, LIMITS, NORTHSTAR_MAX, oneLine, type Data } from "./records.js";
 import { redact } from "./redact.js";
-import { unscopedCount } from "./scopeload.js";
+import { packPages, unscopedCount } from "./scopeload.js";
 import type { Repo } from "./repo.js";
 import { matchTask } from "./skills.js";
 import { STAGE_MAX, stageOf } from "./tags.js";
@@ -53,12 +53,20 @@ export const SCOPE_NOTE = "SCOPED LOAD: only the stage-0 rules are above. The ot
 /** One line when records carry no scope tag: no scoped load brings them (`bootstrap.UNSCOPED_NOTE`; tests/test_parity.py). */
 export const UNSCOPED_NOTE = "UNSCOPED: {n} rules, memories, skills and workflows carry no action, service or folder tag, so no scoped load brings them: list them with `scope_load` {unscoped: true} (shapa scope load --unscoped); `shapa classify` tags them.";
 export const RELOAD_SKILLS = "SKILLS FOR THIS TASK (invoke each through the skill tool before other work): {names}";
-export const RELOAD_LINE = "RELOAD: at the start of every new task, and after any compaction or summary of your context, call `session_start` {reload: true, wiki, text: the task} and follow what it returns, then call `scope_load` {wiki, action, service, folder} for the work you are about to do.";
+export const RELOAD_LINE = "RELOAD: at the start of every new task, and after any compaction or summary of your context, call `session_start` {reload: true, trigger: \"compact\" after a summary or \"task\" for a new task, wiki, text: the task} and follow what it returns, then call `scope_load` {wiki, action, service, folder} for the work you are about to do. The server cannot see your context shrink: it learns of a compaction only from that call (it re-sends the stage-0 rules unasked only when they change or your session sat idle for 30 minutes).";
 /** The most characters of one reload: lean, so it is cheap to ask for at every task. */
 export const RELOAD_BUDGET = 5000;
 /** The most characters of a delivery the server pushes (J319): room for the whole stage-0 baseline (6,000 characters of rule text, one JSON entry
  *  each) and the fixed lines, under the hook cap the engine's session start shares (`hookcap.HOOK_CAP`; tests/test_parity.py). */
 export const FRESH_BUDGET = 8000;
+/** What a start says when more of it follows (J319): a reload's stage-0 rules past its lean budget (`after` names the last rule delivered), and
+ *  a `full` start's rules and live features past the room it has (`page`). Nothing is cut: the next call loads the rest. */
+export const MEMPM_MORE = "MEMPM MORE: ";
+export const FULL_MORE = "FULL START MORE: ";
+/** The room of a later page of a `full` start: the scoped load's own page (`scopeload.SCOPE_PAGE_CHARS`). */
+const FULL_PAGE_CHARS = 6000;
+/** The room an asked reload keeps free for its MORE line (the call it names is the longest line the start adds). */
+const MORE_ROOM = 260;
 export const RELOAD_TRIGGERS = ["task", "compact"] as const;
 export type ReloadTrigger = (typeof RELOAD_TRIGGERS)[number];
 /** Why a reload is handed over: an agent asks (`task`, `compact`), or the server finds the session owed the rules (J319): a session with none
@@ -359,9 +367,23 @@ export function mempmSection(m: Mempm, room: number): { block: string; note: str
  *  `cut` above 0 is not a complete one, and the store keeps the rest owed (J319). */
 export type Composed = { text: string; loaded: string[]; skills: string[]; cut: number };
 
+/** The call that loads the next page of a start (a MORE line names it): the arguments that make the same text again, then the cursor. */
+function nextCall(opts: { wiki?: string; budget: number; stage?: number; reload?: ReloadWhy; full?: boolean }, cursor: string): string {
+  const args = [
+    ...(opts.reload ? [`reload: true`, `trigger: "${opts.reload}"`] : []), ...(opts.full ? ["full: true"] : []),
+    ...(opts.wiki ? [`wiki: "${opts.wiki}"`] : []), ...(opts.stage ? [`stage: ${opts.stage}`] : []),
+    ...(opts.budget !== LIMITS.instructionsBudget.default ? [`budget: ${opts.budget}`] : []), cursor,
+  ];
+  return `session_start {${args.join(", ")}}`;
+}
+/** A stage-0 rule's number: the order the list is read in. */
+const ruleNo = (id: string): number => Number(id.slice(1)) || 0;
+/** The rule ids a reload cursor may name (`after`). */
+export const AFTER_RE = /^R\d{1,9}$/;
+
 export function composeInstructions(
-  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadWhy; text?: string; gate?: boolean; scopes?: string[]; skip?: ReadonlySet<string> },
-): Composed {
+  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadWhy; text?: string; gate?: boolean; scopes?: string[]; skip?: ReadonlySet<string>; page?: number; after?: string },
+): Composed & { pages?: number } {
   needScope(d, "read");
   const { min, max } = LIMITS.instructionsBudget;
   if (opts.budget < min || opts.budget > max) fail("invalid", `budget must be between ${min} and ${max} characters`);
@@ -392,6 +414,35 @@ export function composeInstructions(
   const reload = opts.reload;
   const pushed = reload === "start" || reload === "rules" || reload === "rest";
   const budget = reload ? Math.min(opts.budget, pushed ? FRESH_BUDGET : RELOAD_BUDGET) : opts.budget;
+  // An asked reload (`task`, `compact`) is paged: its stage-0 rules past the lean budget follow on the next call, named by the rule they start after.
+  const pagedReload = reload === "task" || reload === "compact";
+  const page = opts.page ?? 1;
+  if (!Number.isInteger(page) || page < 1) fail("invalid", "page must be a whole number from 1");
+  if (opts.after !== undefined && (!pagedReload || !AFTER_RE.test(opts.after))) fail("invalid", "after continues an asked reload (reload: true) and names a rule id such as R12");
+  if (page > 1 && !(opts.full && !reload)) fail("invalid", "page continues a start that has pages: full: true, or a role or service start");
+  if (opts.after !== undefined) {
+    const mem = mempmOf(repo, repo.wiki("global") !== null, stage, { reload: true });
+    const from = mem.P.findIndex((e) => ruleNo(e[0]) > ruleNo(opts.after!));
+    const left = from < 0 ? [] : mem.P.slice(from);
+    const loadedRefs = (mem.loaded ?? []).slice(mem.P.length - left.length);
+    const lead = `${RELOAD_HEAD.replace("{trigger}", reload!)}\n\nThe rest of the standing rules (the ones after ${opts.after}); apply them with the ones you already hold.`;
+    const room = RELOAD_BUDGET - lead.length - MEMPM_HEAD.length - 320; // the heading, the JSON braces and the MORE line
+    const take: Entry[] = [];
+    let used = 0;
+    for (const e of left) {
+      const n = JSON.stringify(e).length + 1;
+      if (used + n > room && take.length) break;
+      take.push(e);
+      used += n;
+    }
+    const rest = left.length - take.length;
+    const more = rest ? `${MEMPM_MORE}${rest} more rule${rest !== 1 ? "s" : ""} (P); load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), reload }, `after: "${take[take.length - 1]![0]}"`)}.` : "";
+    const over = mem.cut?.P ?? 0;
+    return {
+      text: [lead, `${MEMPM_HEAD}\n${mempmJson({ P: take, X: [], M: [] })}`, more, over ? cutNote({ P: over, X: 0, M: 0 }) : ""].filter(Boolean).join("\n\n"),
+      loaded: loadedRefs.slice(0, take.length), skills: [], cut: rest + over, pages: 1,
+    };
+  }
   const names = reload && opts.text ? matchTask(repo, d, opts.text, opts.wiki).map((m) => m.name).filter((n) => /^[a-z0-9][a-z0-9-]{0,63}$/.test(n)) : [];
   const parts: string[] = [];
   const head = reload ? `${RELOAD_HEAD.replace("{trigger}", reload)}\n\n${section("PRECEDENCE", PRECEDENCE)}` : section("PRECEDENCE", PRECEDENCE);
@@ -445,13 +496,21 @@ export function composeInstructions(
   let loaded: string[] = [];
   let cut = mem.cut?.P ?? 0;
   if (mem.P.length || mem.X.length || mem.M.length) {
-    const cap = Math.min(room, Math.floor(total * MEMPM_SHARE));
-    const { block, note, kept } = mempmSection(mem, Math.max(0, cap));
+    // An asked reload keeps room for its MORE line, so a baseline that does not fit the lean budget goes on the next call, never cut.
+    const cap = Math.min(room, Math.floor(total * MEMPM_SHARE)) - (pagedReload ? MORE_ROOM : 0);
+    const fitted = mempmSection(mem, Math.max(0, cap));
+    const { block, kept } = fitted;
+    let note = fitted.note;
     if (block) {
       place(block);
       loaded = (mem.loaded ?? []).slice(0, kept.P);
     }
     cut = mem.P.length - kept.P + (mem.cut?.P ?? 0);
+    const rest = mem.P.length - kept.P;
+    if (pagedReload && rest > 0) {
+      const last = kept.P > 0 ? mem.P[kept.P - 1]![0] : "R0";
+      note = [mem.cut?.P ? cutNote({ P: mem.cut.P, X: 0, M: 0 }) : "", `${MEMPM_MORE}${rest} more rule${rest !== 1 ? "s" : ""} (P) of the stage-0 rules; load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), reload }, `after: "${last}"`)}.`].filter(Boolean).join("\n");
+    }
     if (note) place(note);
   }
   if (!reload) add(FETCH_NOTE);
@@ -461,37 +520,44 @@ export function composeInstructions(
     add(section("OPERATOR'S STYLE", noteBody(repo, "response-style")), 0.1);
   }
 
-  // The rules not in the mempm and the other live features only when asked for: `full`.
+  // The rules not in the mempm and the other live features only when asked for: `full`. Every one is delivered: what does not fit the room this
+  // start has goes on the next page (the scoped load's own page size), and a MORE line names the call that loads it (J319).
+  let pageCount = 1;
   if (opts.full && !reload) {
-    const rules: string[] = [];
+    type Item = { group: "RULES" | "LIVE FEATURES"; line: string };
+    const items: Item[] = [];
     // Rules come from the global wiki, plus the wiki the request names: not from every wiki.
     for (const w of visible) {
       if (w.key !== "global" && w.key !== opts.wiki) continue;
       for (const r of repo.live(w.key, ["R"])) {
         if (shown.has(`${w.key}/${r.id}`)) continue; // already in the mempm
-        rules.push(`${w.key === "global" ? "" : `${w.key}/`}${r.id} ${line((r.data as Data)["summary"], 160)}`);
+        items.push({ group: "RULES", line: `${w.key === "global" ? "" : `${w.key}/`}${r.id} ${line((r.data as Data)["summary"], 160)}` });
       }
     }
-    if (rules.length) {
-      const cap = Math.min(room, Math.floor(total * 0.25));
-      add(section("RULES", fit(rules, Math.max(0, cap - 8))));
-    }
-
-    const features: string[] = [];
     for (const w of visible) {
       if (w.key === "global") continue;
       for (const f of ledgerTree(repo, w.key)) {
         if (f.type !== "feature") continue;
         const open = f.children.length;
         const by = line(f.claimed_by, 64);
-        features.push(`${w.key}/${f.id} ${line(f.title, LIMITS.title)}${by ? ` [claimed by ${by}]` : ""}${open ? ` (${open} open ${open === 1 ? "job" : "jobs"})` : ""}`);
+        items.push({ group: "LIVE FEATURES", line: `${w.key}/${f.id} ${line(f.title, LIMITS.title)}${by ? ` [claimed by ${by}]` : ""}${open ? ` (${open} open ${open === 1 ? "job" : "jobs"})` : ""}` });
       }
     }
-    if (features.length) add(section("LIVE FEATURES", fit(features, Math.max(0, room - 16))));
+    // a section heading costs its line on each page that holds the group: the room keeps 40 characters for the two
+    const pages = packPages(items, (i) => i.line.length + 1, Math.max(0, room - MORE_ROOM - 40), FULL_PAGE_CHARS - MORE_ROOM - 40);
+    pageCount = pages.length;
+    if (page > pageCount) fail("invalid", `page ${page}: this start has ${pageCount} page${pageCount !== 1 ? "s" : ""}`);
+    const mine = pages[page - 1] ?? [];
+    const sections = (["RULES", "LIVE FEATURES"] as const).map((g) => section(g, mine.filter((i) => i.group === g).map((i) => i.line).join("\n"))).filter(Boolean);
+    const left = pages.slice(page).reduce((n, pg) => n + pg.length, 0);
+    const more = left ? `${FULL_MORE}${left} entr${left !== 1 ? "ies" : "y"} on ${pageCount - page} more page${pageCount - page !== 1 ? "s" : ""}; load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), full: true }, `page: ${page + 1}`)}.` : "";
+    if (page > 1) return { text: [`FULL START, page ${page} of ${pageCount}: the rules and live features that follow the start text.`, ...sections, more].filter(Boolean).join("\n\n"), loaded: [], skills: names, cut: 0, pages: pageCount };
+    for (const sec of sections) place(sec);
+    if (more) place(more);
   }
 
   const text = [head, ...parts, tail].join("\n\n");
   // Text cut at its end by the budget (the parts are sized to fit it, so this is a guard) leaves no sure account of what it carried.
   if (text.length > budget) return { text: clip(text, budget), loaded: [], skills: names, cut: Math.max(cut, 1) };
-  return { text, loaded, skills: names, cut };
+  return { text, loaded, skills: names, cut, ...(pageCount > 1 ? { pages: pageCount } : {}) };
 }

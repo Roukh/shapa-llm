@@ -35,6 +35,10 @@ export interface Session {
   carried: string[];
 }
 
+/** What a delivery changed in a session's row: the values before (`was`) and after (`now`), so it can be taken back if the block it marked
+ *  never reached the bot (J344). The session id is the server's own, so a mark can only ever act on the row it was made for. */
+export interface DeliveryMark { session: string; was: { stage0: string; carried: string[] }; now: { stage0: string; carried: string[] } }
+
 /** Distinct scope_load calls kept per session: bounded, so a bot that walks a whole tree cannot grow the row without limit. */
 export const MAX_SCOPES = 8;
 /** Stage-0 refs kept as carried: past the session start's own list maximum (instructions.ts `MEMPM_MAX.P`), so the row stays small. */
@@ -95,6 +99,27 @@ export class Sessions {
    *  so the next call offers only the rest. */
   carriedSome(device: string, refs: string[]): void {
     this.sql.exec(`UPDATE device_sessions SET carried = ? WHERE device = ?`, JSON.stringify(refs.slice(-MAX_CARRIED)), device);
+  }
+
+  /** The row's freshness state: what `mark` compares and `undo` restores. */
+  private state(device: string): { stage0: string; carried: string[] } | null {
+    const r: Row | undefined = this.sql.exec(`SELECT stage0, carried FROM device_sessions WHERE device = ?`, device).toArray()[0];
+    return r ? { stage0: String(r["stage0"]), carried: JSON.parse(String(r["carried"])) as string[] } : null;
+  }
+
+  /** The change a delivery just made to the row (`was` is the state before it), to hand back to `undo` if the block is dropped. */
+  mark(device: string, session: string, was: { stage0: string; carried: string[] }): DeliveryMark | null {
+    const now = this.state(device);
+    return now ? { session, was, now } : null;
+  }
+
+  /** Take a delivery back: restore the state before it, only if the row is still this session's and still exactly as the delivery left it
+   *  (a later delivery, a new session or a newer change is never undone). */
+  undo(device: string, m: DeliveryMark): void {
+    this.sql.exec(
+      `UPDATE device_sessions SET stage0 = ?, carried = ? WHERE device = ? AND session = ? AND stage0 = ? AND carried = ?`,
+      m.was.stage0, JSON.stringify(m.was.carried), device, m.session, m.now.stage0, JSON.stringify(m.now.carried),
+    );
   }
 
   /** A `scope_load` call of this session (its arguments as JSON), kept once each, the newest MAX_SCOPES. A session starts one when it has none. */

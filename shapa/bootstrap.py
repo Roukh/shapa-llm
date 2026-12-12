@@ -357,6 +357,19 @@ def mempm_json(mem: dict) -> str:
 #: The line a cut prints, so a cut is never silent: the counts left out and the calls that load them. The count
 #: phrases are read back by ``hookcap`` (:func:`parse_cut`), so a trim after the build adds to them.
 MEMPM_CUT = "MEMPM CUT: left out "
+#: What a reload says when the stage-0 rules it carries do not all fit its lean budget (J319): the rest follows on the next call, named
+#: by the last rule this page carried. The Worker's `session_start` says the same (`instructions.MEMPM_MORE`; tests/test_parity.py).
+MEMPM_MORE = "MEMPM MORE: "
+#: The rule ids a reload cursor may name.
+AFTER_RE = re.compile(r"R\d{1,9}")
+#: The room a reload keeps free for its MORE line (the call it names is the longest line the reload adds).
+MORE_ROOM = 320
+
+
+def more_note(rest: int, after: str) -> str:
+    """The line that names the call loading the stage-0 rules a reload left for the next page: *rest* of them, after rule *after*."""
+    return (f"{MEMPM_MORE}{rest} more rule{'s' if rest != 1 else ''} (P) of the stage-0 rules; load the next: "
+            f"`shapa reload show --after {after}` (MCP `reload` {{after: \"{after}\"}}).")
 _CUT_WORDS = {"P": "rules", "X": "mistakes", "M": "memories"}
 _CUT_CALLS = {"P": "`shapa row list R`", "X": "`shapa row list I`", "M": "`shapa row list M`"}
 _CUT_COUNT = re.compile(r"(\d{1,6}) (?:rules|mistakes|memories) \(([PXM])\)")
@@ -691,7 +704,14 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
     where = [_clip(hier, 300)] if hier else []   # after the fires, before the mempm
     fixed = len("\n".join([*top, *fire_lines, *where, *tail])) + 2
     room = max(0, budget - fixed)
-    block, note, kept = mempm_section(mem, min(room, int(budget * MEMPM_SHARE))) if has_mem else ("", "", {})
+    # A reload never cuts its stage-0 rules: what does not fit goes on the next page (`reload.more`), named by a MORE line.
+    paged = bool(reload) and has_mem
+    block, note, kept = mempm_section(mem, min(room, int(budget * MEMPM_SHARE)) - (MORE_ROOM if paged else 0)) if has_mem else ("", "", {})
+    if paged and kept.get("P", 0) < len(mem["P"]):
+        left = len(mem["P"]) - kept.get("P", 0)
+        over = (mem.get("cut") or {}).get("P", 0)
+        last = mem["P"][kept["P"] - 1][0] if kept.get("P") else "R0"
+        note = "\n".join(x for x in (cut_note({"P": over}) if over else "", more_note(left, last)) if x)
     room -= (len(block) + 1 if block else 0) + (len(note) + 1 if note else 0)
     if block:
         shown = list(zip(mem["src"], (e[2] for e in mem["P"])))[:kept["P"]]
@@ -726,6 +746,41 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
         lines.append(note)
     lines += tail
     return "\n".join(lines)
+
+
+def build_reload_more(wiki_roots: list[WikiRoot], after: str, trigger: str, budget: int) -> tuple[str, list[tuple[str, str, str]]]:
+    """The stage-0 rules after rule *after*, as the next page of a reload whose first page ended there (its MORE line names the call):
+    ``(text, [(wiki, id, text)] printed)``. The rules a page carries fit *budget* characters; when more follow, the page ends with
+    its own MORE line, so a baseline of any size is delivered whole in as many pages as it takes. ``""`` when nothing follows."""
+    if not AFTER_RE.fullmatch(after or ""):
+        raise ValueError("after names a rule id such as R12")
+    ordered = sorted((wr for wr in wiki_roots if wr.kind in ("global", "repo")), key=lambda wr: wr.kind != "global")
+    repo_wr = next((wr for wr in ordered if wr.kind == "repo"), None)
+    global_wr = next((wr for wr in ordered if wr.kind == "global"), None)
+    limit = hierarchy.global_access(repo_wr.path) if repo_wr else None
+    conn = db.connect(global_wr.path, busy_ms=SESSION_BUSY_MS) if global_wr is not None and db.exists(global_wr.path) else None
+    try:
+        mem = build_mempm(conn, 0, limit, reload=True)
+    finally:
+        if conn is not None:
+            conn.close()
+    n = int(after[1:])
+    first = next((i for i, e in enumerate(mem["P"]) if int(e[0][1:] or 0) > n), len(mem["P"]))
+    entries, src = mem["P"][first:], mem["src"][first:]
+    if not entries:
+        return "", []
+    lead = (RELOAD_HEAD.format(trigger=trigger)
+            + f"\n\nThe rest of the standing rules (the ones after {after}); apply them with the ones you already hold.")
+    block, _note, kept = mempm_section({"P": entries, "X": [], "M": [], "cut": {}}, max(0, budget - len(lead) - MORE_ROOM - 40))
+    taken = max(kept.get("P", 0), 1) if block else 0
+    if not taken:                       # the page is too small for one rule: never loop on it, print that one
+        block, kept = _fit({"P": entries[:1], "X": [], "M": [], "cut": {}}, 10 ** 6)
+        taken = 1
+    left = len(entries) - taken
+    over = (mem.get("cut") or {}).get("P", 0)
+    parts = [lead, block, more_note(left, entries[taken - 1][0]) if left else (cut_note({"P": over}) if over else "")]
+    shown = [(w, i, e[2]) for (w, i), e in zip(src[:taken], entries[:taken])]
+    return "\n\n".join(p for p in parts if p), shown
 
 
 def build_context(

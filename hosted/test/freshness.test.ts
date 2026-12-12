@@ -9,8 +9,10 @@ import { describe, expect, it, vi } from "vitest";
 import instructionsSrc from "../src/instructions.ts?raw";
 import { Repo } from "../src/repo.js";
 import { SESSION_IDLE_MS } from "../src/sessions.js";
-import { OWNER, TS, call, del, env, freshKey, get, mintAll, put, rec, row, send, sync, wiki } from "./helpers.js";
+import { OWNER, TS, TS2, call, del, env, freshKey, get, mintAll, put, rec, row, send, sync, wiki } from "./helpers.js";
+import * as instructions from "../src/instructions.js";
 import { rpc, tool } from "./mcp-helpers.js";
+import { oauthLogin } from "./oauth-helpers.js";
 
 const sql = <T>(fn: (s: SqlStorage) => T) => runInDurableObject(env.STORE.getByName("main"), (_i, state) => fn(state.storage.sql));
 let n = 0;
@@ -212,6 +214,20 @@ describe("bot freshness: break-it", () => {
     expect(freshOf(await read(bot.token))).toContain(RULE_B); // still owed
   });
 
+  it("a delivery is spent only when the block went into a successful result (J344)", async () => {
+    const { operator, ids } = await world();
+    const bot = await baseline();
+    await start(bot.token);
+    await changeStageZero(operator, ids.b);
+    // `serial` reads the store, then answers NOT RESOLVED as an error result: the block cannot ride on it, so the delivery must stay owed
+    const failed = await tool(bot.token, "serial", { serial: "S987654321" });
+    expect(failed.isError).toBe(true);
+    expect(freshOf(failed)).toBeUndefined();
+    const next = await read(bot.token);
+    expect(freshOf(next), JSON.stringify(blocks(next))).toContain(RULE_B);
+    expect(freshOf(await read(bot.token))).toBeUndefined(); // and now it is spent, once
+  });
+
   it("a JSON-RPC batch of two reads delivers once", async () => {
     const { operator, ids } = await world();
     const bot = await baseline();
@@ -224,6 +240,85 @@ describe("bot freshness: break-it", () => {
     });
     expect(countOf(await res.text(), "RELOAD (rules)")).toBe(1);
     void rpc;
+  });
+});
+
+describe("bot freshness: an edit and a delete of a stage-0 rule are delivered (J345)", () => {
+  const EDITED = "Always name the file, the line and the commit when you cite code in a report.";
+
+  it("an edit of a stage-0 rule reaches a session that already held the old text, once", async () => {
+    const { operator, ids } = await world();
+    const bot = await baseline();
+    const first = await start(bot.token);
+    expect(first.text).toContain(RULE_A);
+    // the operator rewrites rule A in place (same id and uid, a newer revision)
+    expect((await sync(operator.token, "global", { ops: [put(row(ids.a, EDITED, { tags: ["stage:0"], updated: TS2 }), 1)] })).status).toBe(200);
+    const block = freshOf(await read(bot.token));
+    expect(block, "the edit was not delivered").toBeDefined();
+    expect(block).toContain(EDITED);
+    expect(block).not.toContain(RULE_A);
+    expect(block).toMatch(/^RELOAD \(rules\)/);
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+  });
+
+  it("a delete of a stage-0 rule reaches a session that held it: the next delivery no longer carries it", async () => {
+    const { operator, ids } = await world();
+    await changeStageZero(operator, ids.b);
+    const bot = await baseline();
+    const first = await start(bot.token);
+    expect(first.text).toContain(RULE_A);
+    expect(first.text).toContain(RULE_B);
+    expect((await sync(operator.token, "global", { ops: [del(ids.a, TS, "2026-06-01T00:00:00Z")] })).status).toBe(200);
+    const block = freshOf(await read(bot.token));
+    expect(block, "the delete was not delivered").toBeDefined();
+    expect(block).toContain(RULE_B);
+    expect(block).not.toContain(RULE_A);
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+  });
+
+  it("a device that cannot read is owed nothing and the server does not try to compose for it on every call", async () => {
+    const { operator, ids } = await world();
+    const w = freshKey();
+    await wiki(operator.token, w);
+    // No API makes a device that may write but not read (write needs read), so the row is one an older Worker or a hand edit left behind.
+    const writer = await oauthLogin({ name: `writer-${++n}` });
+    await sql((q) => q.exec(`UPDATE devices SET scopes = '["write"]' WHERE client_id = ?`, writer.clientId));
+    const spy = vi.spyOn(instructions, "composeInstructions");
+    try {
+      for (let i = 0; i < 3; i++) {
+        const r = await tool(writer.access, "correction", { wiki: w, text: `Keep the report to three paragraphs, number ${i}.` });
+        expect(r.isError, r.text).toBe(false);
+        expect(blocks(r)).toHaveLength(1);
+      }
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    void ids;
+  });
+});
+
+describe("bot freshness: what the server can and cannot see of a compaction (J343)", () => {
+  it("the session text tells the bot that the server learns of a compaction only from its call", async () => {
+    await world();
+    const bot = await baseline();
+    const s = await start(bot.token);
+    const line = s.text.split("\n").find((l) => l.startsWith("RELOAD:"))!;
+    expect(line).toContain('trigger: "compact"');
+    expect(line).toMatch(/server cannot see/i);
+    expect(line).toContain("session_start");
+  });
+
+  it("an undeclared compaction is re-delivered only when stage 0 changes or the session sat idle, never by guessing from the call pattern", async () => {
+    const { operator, ids } = await world();
+    const bot = await baseline();
+    await start(bot.token);
+    // the calls a bot makes after losing its context look like any other task: a skill_match, a scope_load, another skill_match
+    for (const f of [() => tool(bot.token, "skill_match", { text: "a task" }), () => tool(bot.token, "scope_load", { action: ["build"] }), () => tool(bot.token, "skill_match", { text: "the same task again" })]) {
+      expect(freshOf(await f())).toBeUndefined();
+    }
+    await changeStageZero(operator, ids.b);
+    expect(freshOf(await read(bot.token))).toContain(RULE_B);
   });
 });
 
@@ -289,7 +384,8 @@ describe("bot freshness: a cut delivery is never marked delivered (B1)", () => {
     const { texts } = await fullWorld();
     const bot = await baseline();
     const s = await start(bot.token, { reload: true, trigger: "task", text: "a new task" });
-    expect(s.text).toContain("MEMPM CUT");
+    expect(s.text).toContain("MEMPM MORE");
+    expect(s.text).not.toContain("MEMPM CUT");
     const rest = await drain(bot.token);
     expect(tally(texts, [s.text, ...rest])).toEqual(texts.map(() => 1));
     expect(freshOf(await read(bot.token))).toBeUndefined();

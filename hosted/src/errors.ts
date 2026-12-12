@@ -2,6 +2,8 @@
 // custom Error properties, so every store method returns `Out<T>` and the Worker side unwraps
 // it back into an `ApiError`.
 
+import type { DeliveryMark } from "./sessions.js";
+
 export type ErrorCode = "invalid" | "unauthorized" | "forbidden" | "not_found" | "conflict" | "too_large" | "rate_limited" | "unavailable";
 
 const STATUS: Record<ErrorCode, number> = {
@@ -18,8 +20,9 @@ export class ApiError extends Error {
 }
 
 export type Out<T> =
-  /** `fresh`: text the MCP layer appends to the tool's result as a block of its own (the stage-0 rules a bot session is owed, store.ts). */
-  | { ok: true; value: T; fresh?: string }
+  /** `fresh`: text the MCP layer appends to the tool's result as a block of its own (the stage-0 rules a bot session is owed, store.ts), and
+   *  the mark that takes the delivery back when the block does not go out with a successful result (J344). */
+  | { ok: true; value: T; fresh?: { text: string; undo: DeliveryMark } }
   | { ok: false; code: ErrorCode; message: string; extra?: Record<string, unknown>; headers?: Record<string, string> };
 
 export function fail(code: ErrorCode, message: string, extra?: Record<string, unknown>): never {
