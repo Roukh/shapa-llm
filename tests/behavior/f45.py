@@ -172,9 +172,11 @@ def _replay_j321_live_shape(args, new_sandbox, record, code, how: str, session: 
     edit(s.J321_FILES["api"], "")                                      # the main agent, while both subagents run
     for svc, rel in s.J321_FILES.items():
         edit(rel, f"agent-{svc}", agent_id=f"agent-{svc}")             # each subagent, in its own service folder
-    for svc in s1.S1_SERVICES:                                         # both subagents finish: the stop hook ends them in the register
+    for k, svc in enumerate(s1.S1_SERVICES):                           # both subagents finish: the stop hook ends them in the register
         hook("SubagentStop", sb.shapa("hook", "subagent-end", "--harness", "claude", cwd=proj, check=False,
                                       stdin=payload("SubagentStop", proj, agent_id=f"agent-{svc}", agent_type="general-purpose")), agent=f"agent-{svc}")
+        if k == 0:
+            edit(s.J321_FILES["api"], "")                              # one has stopped, the other still works: the main agent is still held
     edit(s.J321_FILES["api"], "")                                      # the main agent again, once nobody is working: free (the second live edit)
     v = gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=own,
                                files=s.J321_FILES, changed=None, guard_text=s.J321_GUARD_TEXT, cap=s1.HOOK_CAP, replayed=True, typed=s.J321_TYPED)

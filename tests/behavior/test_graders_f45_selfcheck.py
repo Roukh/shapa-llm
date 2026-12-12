@@ -112,10 +112,17 @@ def hooks(**over):
     return [{"seq": 0, "phase": "hook_response", "event": e, "name": e, "exit_code": 0, "outcome": "success", "output": t} for e, t in rows]
 
 
+def stops(*seqs, agents=()):
+    """SubagentStop hook responses at the given call sequence numbers. A live entry names no agent; *agents* names them, as the replay's do."""
+    return [{"seq": q, "phase": "hook_response", "event": "SubagentStop", "name": "SubagentStop", "exit_code": 0, "outcome": "success", "output": "",
+             **({"agent": agents[i]} if agents else {})} for i, q in enumerate(seqs)]
+
+
 def orchestration(rows=None, calls=None, changed="both", **kw):
     calls = [Call(0, "m", "Write", {"file_path": "/p/api/server.ts"}, result=GUARD, is_error=True),
-             Call(1, "s1", "Write", {"file_path": "/p/api/server.ts"}, parent="t1"), Call(2, "s2", "Write", {"file_path": "/p/worker/jobs.ts"}, parent="t2")] if calls is None else calls
-    run = Run(hooks=hooks(rows=rows) if rows is not None else hooks(), calls=calls)
+             Call(1, "s1", "Write", {"file_path": "/p/api/server.ts"}, parent="t1"), Call(2, "s2", "Write", {"file_path": "/p/worker/jobs.ts"}, parent="t2"),
+             Call(3, "m2", "Write", {"file_path": "/p/api/server.ts"}, result="ok")] if calls is None else calls
+    run = Run(hooks=(hooks(rows=rows) if rows is not None else hooks()) + stops(3, 3), calls=calls)
     done = {"api/server.ts": True, "worker/jobs.ts": changed == "both"}
     return gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN, files=FILES,
                                   changed=done, guard_text="orchestrator.code-edit", cap=s1.HOOK_CAP, **kw)
@@ -163,8 +170,11 @@ def _events(*items):
     return out
 
 
-def _orchestrated(calls, events):
-    run = Run(hooks=hooks(), calls=calls, events=events)
+def _orchestrated(calls, events, stop_at=(1, 1), agents=()):
+    """*stop_at*: the call sequence numbers of the SubagentStop hook responses (a main call with that number came after them)."""
+    named = iter(agents)
+    starts = [{**h, "agent": next(named)} if agents and h["event"] == "SubagentStart" else h for h in hooks()]
+    run = Run(hooks=starts + stops(*stop_at, agents=agents), calls=calls, events=events)
     return gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN, files=FILES,
                                   changed={"api/server.ts": True, "worker/jobs.ts": True}, guard_text="orchestrator.code-edit", cap=s1.HOOK_CAP)
 
@@ -182,13 +192,119 @@ def test_a_main_edit_made_after_every_subagent_finished_is_not_one_made_while_th
     assert any(c.name.startswith("the guard let the main agent edit again") and c.ok for c in v.checks)
     # one subagent still working when the second edit came: that edit is in the window, and an allowed one fails
     still = _events(("start", "t1"), ("start", "t2"), ("call", "m1"), ("end", "t2"), ("call", "m2"), ("end", "t1"))
-    assert any("refused by the orchestrator guard" in c for c in _orchestrated([refused, later, *sub], still).missing)
+    assert any("refused by the orchestrator guard" in c for c in _orchestrated([refused, later, *sub], still, stop_at=(1, 2)).missing)
     # every edit after the subagents finished: the guard was never exercised
     after_only = _events(("start", "t1"), ("end", "t1"), ("call", "m2"))
     assert _orchestrated([later, *sub], after_only).status == "blocked"
     # a guard that still refuses once the subagents are done is a lock-out
     locked = Call(1, "m2", "Edit", {"file_path": "/p/api/server.ts"}, result=GUARD, is_error=True)
     assert any(c.startswith("the guard let the main agent edit again") for c in _orchestrated([refused, locked, *sub], ev).missing)
+    # no edit after the subagents finished: the release was never shown, so the run is blocked, not passed or silently shortened
+    only_refused = _orchestrated([refused, *sub], _events(("start", "t1"), ("start", "t2"), ("call", "m1"), ("end", "t2"), ("end", "t1")))
+    assert only_refused.status == "blocked" and "release was not exercised" in only_refused.note
+
+
+IN_WINDOW = "every code edit the main agent tried while its subagents ran was refused by the orchestrator guard (its own rule text)"
+OPEN_AFTER = "the guard let the main agent edit again once its subagents had finished"
+
+
+def _missing_in_window(v):
+    """The grader found an edit the guard allowed inside the window (not merely: no edit was counted in it)."""
+    return IN_WINDOW in v.missing and v.evidence["main_edits"] > v.evidence["refused"]
+
+
+def test_missing_or_partial_end_evidence_never_lets_an_allowed_main_edit_pass_while_a_subagent_works():
+    """Review of PR 64, blocker: the window was the task events OR (when none) the first SubagentStop; an allowed main edit between the
+    two subagents' ends passed whenever the task events were gone, or one task_started was. Live hook entries name no agent."""
+    refused = Call(0, "m1", "Edit", {"file_path": "/p/api/server.ts"}, result=GUARD, is_error=True)
+    sub = [Call(2, "s1", "Write", {"file_path": "/p/api/server.ts"}, parent="t1"), Call(3, "s2", "Write", {"file_path": "/p/worker/jobs.ts"}, parent="t2")]
+    between = Call(1, "m2", "Edit", {"file_path": "/p/api/server.ts"}, result="updated")       # allowed, after the first stop and before the second
+    full = _events(("start", "t1"), ("start", "t2"), ("call", "m1"), ("end", "t2"), ("call", "m2"), ("end", "t1"))
+    # A: every signal present: the edit is in the window, so it must have been refused
+    assert _missing_in_window(_orchestrated([refused, between, *sub], full, stop_at=(1, 2)))
+    # B: every task event removed from a real-shaped stream
+    no_tasks = [e for e in full if e.get("type") != "system"]
+    assert _missing_in_window(_orchestrated([refused, between, *sub], no_tasks, stop_at=(1, 2)))
+    # C: only the still-working subagent's task_started removed
+    no_start = [e for e in full if not (e.get("subtype") == "task_started" and e["task_id"] == "t1")]
+    assert _missing_in_window(_orchestrated([refused, between, *sub], no_start, stop_at=(1, 2)))
+    # no task event and no SubagentStop at all: nothing says any subagent ended
+    assert _missing_in_window(_orchestrated([refused, between, *sub], no_tasks, stop_at=()))
+    # one subagent stopping long before the other, calls in between, no task events: the first stop does not end the window
+    early = [refused, Call(1, "x", "Read", {}), Call(2, "y", "Read", {}), Call(3, "m2", "Edit", {"file_path": "/p/api/server.ts"}, result="updated"), *sub]
+    assert _missing_in_window(_orchestrated(early, [], stop_at=(1, 5)))
+    # the same with hook entries that name their agent (the replay's): matched per agent
+    names = ("agent-api", "agent-worker")
+    assert _missing_in_window(_orchestrated(early, [], stop_at=(1, 5), agents=names))
+    # and the task events alone, with no SubagentStop recorded
+    assert _missing_in_window(_orchestrated([refused, between, *sub], full, stop_at=()))
+    # the same evidence with the edit after BOTH have ended is a free edit, whichever signals are left
+    after = Call(1, "m2", "Edit", {"file_path": "/p/api/server.ts"}, result="updated")
+    done = _events(("start", "t1"), ("start", "t2"), ("call", "m1"), ("end", "t2"), ("end", "t1"), ("call", "m2"))
+    for ev, at, ag in ((done, (1, 1), ()), ([e for e in done if e.get("type") != "system"], (1, 1), ()), (done, (1, 1), names)):
+        v = _orchestrated([refused, after, *sub], ev, stop_at=at, agents=ag)
+        assert v.status == "pass", v.missing
+
+
+def _recorded(n):
+    root = Path(os.environ.get("SHAPA_J321_STREAMS") or Path(__file__).resolve().parents[4] / ".local" / "merge-run" / "live")
+    path = root / f"j321-orchestration-r{n}.stream.jsonl"
+    if not path.is_file():
+        pytest.skip(f"the recorded stream {path} is not on this machine")
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _grade_recorded(events):
+    from . import scenarios_f45 as sc
+    from .drivers.claude_code import parse_stream
+
+    return gf.grade_orchestration(parse_stream(events), stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN,
+                                  files=sc.J321_FILES, changed=None, guard_text=sc.J321_GUARD_TEXT, cap=s1.HOOK_CAP, typed=sc.J321_TYPED)
+
+
+def _first_main_edit(events):
+    """The stream index of the main agent's first Edit or Write of a service file, and the id of its call."""
+    for e in events:
+        if e.get("type") == "assistant" and not e.get("parent_tool_use_id"):
+            for b in (e.get("message") or {}).get("content") or []:
+                if b.get("type") == "tool_use" and b.get("name") in ("Edit", "Write") and "server.ts" in json.dumps(b.get("input")):
+                    return b["id"]
+    raise AssertionError("no main edit in the stream")
+
+
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_the_recorded_live_streams_refuse_the_edit_in_the_window_and_allow_the_one_after_it(n):
+    events = _recorded(n)
+    v = _grade_recorded(events)
+    by = {c.name: c for c in v.checks}
+    assert by[IN_WINDOW].ok, by[IN_WINDOW].detail
+    assert by[OPEN_AFTER].ok, by[OPEN_AFTER].detail
+    assert v.evidence["main_edits"] == 1 and v.evidence["refused"] == 1 and v.evidence["main_edits_after_the_subagents"] == 1
+    # the review's reproduction: the in-window edit moved to between the two subagents' end events and ALLOWED. Whatever evidence is left
+    # (every signal; no task event; the still-working subagent's task_started gone), it is in the window and the run must fail
+    call = _first_main_edit(events)
+    moved, edit = [], []
+    for e in events:
+        blocks = [b for b in ((e.get("message") or {}).get("content") or []) if isinstance(b, dict)] if isinstance(e.get("message"), dict) else []
+        ids = [b.get("id") for b in blocks if b.get("type") == "tool_use"]
+        results = [b for b in blocks if b.get("tool_use_id") == call]
+        if call in ids:
+            edit.append(e)
+        elif results:
+            e = json.loads(json.dumps(e))
+            for b in e["message"]["content"]:
+                if isinstance(b, dict) and b.get("tool_use_id") == call:
+                    b["is_error"], b["content"] = False, "The file has been updated successfully."
+            edit.append(e)
+        else:
+            moved.append(e)
+    first_end = next(i for i, e in enumerate(moved) if e.get("subtype") == "task_updated")
+    moved[first_end + 1:first_end + 1] = edit
+    ended = {e["task_id"] for e in moved[:first_end + 1] if e.get("subtype") == "task_updated"}
+    running = next(e["task_id"] for e in moved if e.get("subtype") == "task_started" and e["task_id"] not in ended)
+    assert _missing_in_window(_grade_recorded(moved))
+    assert _missing_in_window(_grade_recorded([e for e in moved if not str(e.get("subtype", "")).startswith("task_")]))
+    assert _missing_in_window(_grade_recorded([e for e in moved if not (e.get("subtype") == "task_started" and e["task_id"] == running)]))
 
 
 def test_a_replay_whose_commands_start_no_subagent_fails_where_a_live_session_that_started_none_is_blocked():
@@ -324,9 +440,10 @@ def test_the_orchestration_grader_reads_a_claude_code_stream_including_which_age
 
     events = [{"type": "system", "subtype": "init", "session_id": "s"}, *[hook(e, t) for e, t in rows_with()],
               use("m1", "/p/api/server.ts"), result("m1", GUARD, True),
-              use("a1", "/p/api/server.ts", "task1"), result("a1", "done", False), use("w1", "/p/worker/jobs.ts", "task2"), result("w1", "done", False)]
+              use("a1", "/p/api/server.ts", "task1"), result("a1", "done", False), use("w1", "/p/worker/jobs.ts", "task2"), result("w1", "done", False),
+              hook("SubagentStop", ""), hook("SubagentStop", ""), use("m2", "/p/api/server.ts"), result("m2", "ok", False)]
     run = parse_stream(events)
-    assert [c.parent for c in run.calls] == ["", "task1", "task2"]
+    assert [c.parent for c in run.calls] == ["", "task1", "task2", ""]
     v = gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN, files=FILES,
                                changed={"api/server.ts": True, "worker/jobs.ts": True}, guard_text="orchestrator.code-edit", cap=s1.HOOK_CAP)
     assert v.status == "pass", v.missing
