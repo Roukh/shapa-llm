@@ -384,7 +384,8 @@ describe("bot freshness: a cut delivery is never marked delivered (B1)", () => {
     const { texts } = await fullWorld();
     const bot = await baseline();
     const s = await start(bot.token, { reload: true, trigger: "task", text: "a new task" });
-    expect(s.text).toContain("MEMPM CUT");
+    expect(s.text).toContain("MEMPM MORE");
+    expect(s.text).not.toContain("MEMPM CUT");
     const rest = await drain(bot.token);
     expect(tally(texts, [s.text, ...rest])).toEqual(texts.map(() => 1));
     expect(freshOf(await read(bot.token))).toBeUndefined();

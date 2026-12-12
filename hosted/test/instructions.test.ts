@@ -78,7 +78,7 @@ describe("session start (MCP session_start)", () => {
     // the MCP tool takes no client flavor any more
     const list = await rpc(token, "tools/list", {});
     const start = (list.json.result.tools as { name: string; inputSchema: { properties: Record<string, unknown> } }[]).find((t) => t.name === "session_start")!;
-    expect(Object.keys(start.inputSchema.properties).sort()).toEqual(["budget", "full", "reload", "stage", "text", "trigger", "wiki"]);
+    expect(Object.keys(start.inputSchema.properties).sort()).toEqual(["after", "budget", "full", "page", "reload", "role", "service", "stage", "text", "trigger", "wiki"]);
   });
 
   it("stays within the budget and never cuts the gate or the write-back line", async () => {
@@ -94,7 +94,8 @@ describe("session start (MCP session_start)", () => {
       expect(text).toContain("PRECEDENCE");
     }
     const tight = await sessionText(token, { budget: 2500, full: true });
-    expect(tight).toMatch(/…and \d+ more/); // the listing takes the room left: the cut is loud, never silent
+    expect(tight).toMatch(/FULL START MORE: \d+ entr/); // the listing takes the room left and the rest follows on the next page: never cut, never silent
+    expect(tight).not.toMatch(/…and \d+ more/);
     const roomy = await sessionText(token, { budget: 30000, full: true });
     expect(roomy.length).toBeGreaterThan(tight.length);
     for (const bad of [1999, 40001]) expect((await tool(token, "session_start", { budget: bad })).isError, String(bad)).toBe(true);

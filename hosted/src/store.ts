@@ -19,6 +19,7 @@ import { TOTP_DAILY_FAIL_CAP, TOTP_LOCK_STEPS_MS, TOTP_SEED_FAIL_LIMIT, TOTP_STR
 import { DAY_MS, LAPSED_MESSAGE, PLACE_MESSAGE, PURGE_AFTER_DAYS, REFRESH_MAX_AGE_S, reverifyDays } from "./verify.js";
 import * as focus from "./focus.js";
 import { FRESH_BUDGET, composeInstructions, stageZeroDigest, type Composed, type ReloadTrigger } from "./instructions.js";
+import { type SegmentRole, composeSegment } from "./segment.js";
 import * as skills from "./skills.js";
 import * as workflows from "./workflows.js";
 import * as scopeload from "./scopeload.js";
@@ -57,7 +58,10 @@ const SEED_KEY = "totp:seed";
 const placeOf = (m: ReqMeta): string => (m.country || m.asn ? `${m.country}|${m.asn}` : "");
 /** What an operation tells `act` beyond its answer: a `session_start`'s composed text, so `act` can account for what it carried (J319). */
 interface ActNote {
+  /** What a `session_start` composed, when it is a delivery of stage 0 (a start, or a later page of an asked reload). */
   composed?: Composed;
+  /** A later page of a start that is already open: it is no new session. */
+  continued?: boolean;
 }
 
 /** What the first transaction of a code check counted, so the check can take it back. */
@@ -264,7 +268,14 @@ export class ShapaStore extends DurableObject<Env> {
       let session = g.session;
       if (g.gated && out.ok) {
         const now = Date.now();
-        if (tool === "session_start") {
+        if (tool === "session_start" && note.continued) {
+          // A later page of a start that is already open: the session, its skill match and its scopes stay. A page of an asked reload carries
+          // more of stage 0, which is added to what the session holds; a page of a full or segment start carries no stage 0.
+          const live = this.sessions.live(d.id, now);
+          const s = live ?? this.sessions.open(d.id, now);
+          session = s.id;
+          if (note.composed) this.settle(d.id, stageZeroDigest(repo), s.carried, note.composed);
+        } else if (tool === "session_start") {
           session = this.sessions.open(d.id, now).id;
           // The start is the delivery, but only the part of it that was not cut: a cut start leaves the rest owed.
           if (note.composed) this.settle(d.id, stageZeroDigest(repo), [], note.composed);
@@ -765,16 +776,25 @@ export class ShapaStore extends DurableObject<Env> {
 
   // --- read -----------------------------------------------------------------------------------
 
-  instructions(cred: Cred, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string }): Out<{ text: string }> {
+  instructions(
+    cred: Cred, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadTrigger; text?: string; page?: number; after?: string; role?: SegmentRole; service?: string },
+  ): Out<{ text: string }> {
     return this.act(cred, "session_start", opts.wiki ?? "", (repo, d, note) => {
       // A reload names the scope_load calls the session made: after a compaction (the bot lost its context, not its work) those it must redo,
-      // for a new task none. Any start but a compaction begins the next task's scopes afresh.
+      // for a new task none. Any start but a compaction begins the next task's scopes afresh, and a later page of a start is no new start.
       const gated = this.gateOn(d);
-      if (gated && opts.reload !== "compact") this.sessions.forgetScopes(d.id);
-      const scopes = gated && opts.reload ? (this.sessions.live(d.id, Date.now())?.scopes ?? []) : undefined;
-      const out = composeInstructions(repo, d, { ...opts, gate: gated, ...(scopes ? { scopes } : {}) });
-      note.composed = out;
-      if (opts.reload) this.logReload(d, cred.meta ?? NO_META, opts.reload, opts.wiki ?? "", out);
+      const segment = opts.role !== undefined || opts.service !== undefined;
+      const continued = (opts.page ?? 1) > 1 || opts.after !== undefined;
+      if (segment && opts.full) fail("invalid", "full: true is the start of the whole wiki; a role or service start has its own set");
+      if (gated && opts.reload !== "compact" && !continued) this.sessions.forgetScopes(d.id);
+      const scopes = gated && opts.reload && !segment ? (this.sessions.live(d.id, Date.now())?.scopes ?? []) : undefined;
+      const out = segment
+        ? composeSegment(repo, d, { ...(opts.wiki ? { wiki: opts.wiki } : {}), ...(opts.role ? { role: opts.role } : {}), ...(opts.service ? { service: opts.service } : {}), budget: opts.budget, page: opts.page ?? 1, gate: gated })
+        : composeInstructions(repo, d, { ...opts, gate: gated, ...(scopes ? { scopes } : {}) });
+      note.continued = continued;
+      // Only a start and a later page of an asked reload account for stage 0: the later pages of the others carry none.
+      if (!continued || opts.after !== undefined) note.composed = out;
+      if (opts.reload || (segment && !continued)) this.logReload(d, cred.meta ?? NO_META, opts.reload ?? "start", opts.wiki ?? "", out);
       return { text: out.text };
     });
   }

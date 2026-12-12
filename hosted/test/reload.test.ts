@@ -131,7 +131,7 @@ describe("session_start with reload", () => {
     expect((await events(made.body.id)).filter((e) => e.event === "reload")).toHaveLength(1);
   });
 
-  it("cuts to its budget whole and says so", async () => {
+  it("pages its stage-0 rules past the lean budget whole: a MORE line names the next call, nothing is cut", async () => {
     const { token, w } = await setup();
     await seed(token, w);
     // stage-0 rules fill the 6,000-character baseline, more than the 5,000-character reload leaves room for
@@ -139,7 +139,8 @@ describe("session_start with reload", () => {
     for (let i = 0; i < ops.length; i += 20) expect((await sync(token, "global", { ops: ops.slice(i, i + 20) })).status).toBe(200);
     const text = await reload(token, { wiki: w, budget: 40_000 });
     expect(text.length).toBeLessThanOrEqual(RELOAD_BUDGET);
-    expect(text).toContain("MEMPM CUT: left out");
+    expect(text).not.toContain("MEMPM CUT");
+    expect(text).toMatch(/MEMPM MORE: \d+ more rules? \(P\) of the stage-0 rules; load the next: session_start \{reload: true, trigger: "task", wiki: "[^"]+", budget: 40000, after: "R\d+"\}/);
     const n = mempmIn(text).P.length;
     expect(n).toBeGreaterThan(0);
     expect(n).toBeLessThanOrEqual(MEMPM_MAX.P);

@@ -1,0 +1,30 @@
+{
+  "about": "Which records of a repo a segment start loads, and in what order (shapa/segment.py collect, hosted/src/segment.ts segmentRecords). The local engine and the Worker are both replayed through these cases (tests/test_segment_twin.py, hosted/test/session-segments.test.ts). A record is written in the order of this list, so its number grows with it; {KEY} is the repo wiki's key. `tokens` are one word of each record's text, in the order a start must list them: global before repo, rules, skills (name and description), workflows, memories, then by number.",
+  "records": [
+    { "wiki": "global", "type": "rule", "text": "G-STAGE0 report what you verified", "tags": ["stage:0"] },
+    { "wiki": "global", "type": "rule", "text": "G-PROJECT-RULE keep the project promise", "tags": ["project:{KEY}"] },
+    { "wiki": "global", "type": "rule", "text": "G-TYPE-RULE use plain short words", "tags": ["type:language"] },
+    { "wiki": "global", "type": "rule", "text": "G-API-RULE global rule for the api", "tags": ["service:api"] },
+    { "wiki": "repo", "type": "rule", "text": "R-API-RULE retry with a backoff", "tags": ["service:api", "folder:api"] },
+    { "wiki": "repo", "type": "rule", "text": "R-API-OTHER-RULE api and worker share this", "tags": ["service:api", "service:worker"] },
+    { "wiki": "repo", "type": "rule", "text": "R-WORKER-RULE keep jobs idempotent", "tags": ["service:worker"] },
+    { "wiki": "repo", "type": "rule", "text": "R-MAIN-RULE name every branch after its job", "tags": [] },
+    { "wiki": "repo", "type": "rule", "text": "R-MAIN-ACTION-RULE run the tests before a commit", "tags": ["action:test"] },
+    { "wiki": "repo", "type": "memory", "text": "R-API-MEMORY the gateway drops idle calls", "tags": ["service:api"] },
+    { "wiki": "repo", "type": "memory", "text": "R-MAIN-MEMORY the release train leaves on friday", "tags": [] },
+    { "wiki": "repo", "type": "skill", "text": "api-skill", "description": "R-API-SKILL how to call the gateway", "body": "SECRET-SKILL-BODY step one", "tags": ["service:api"] },
+    { "wiki": "repo", "type": "skill", "text": "main-skill", "description": "R-MAIN-SKILL how to cut a release", "body": "SECRET-MAIN-BODY step one", "tags": [] },
+    { "wiki": "repo", "type": "workflow", "text": "api-flow", "body": "- [ ] R-API-FLOW check the gateway", "tags": ["service:api"] },
+    { "wiki": "repo", "type": "workflow", "text": "sub-flow", "body": "- [ ] R-SUB-FLOW only for subagents", "tags": ["role:subagent", "service:api"] },
+    { "wiki": "repo", "type": "workflow", "text": "boss-flow", "body": "- [ ] R-BOSS-FLOW only for the orchestrator", "tags": ["role:orchestrator"] },
+    { "wiki": "repo", "type": "workflow", "text": "main-flow", "body": "- [ ] R-MAIN-FLOW tag the release", "tags": [] }
+  ],
+  "cases": [
+    { "name": "a subagent in api gets the api set, a record that names another service too, and no main record", "role": "subagent", "service": "api",
+      "tokens": ["G-API-RULE", "R-API-RULE", "R-API-OTHER-RULE", "R-API-SKILL", "R-API-FLOW", "R-SUB-FLOW", "R-API-MEMORY"] },
+    { "name": "a subagent in worker gets the worker rule and the shared one, nothing of api", "role": "subagent", "service": "worker",
+      "tokens": ["R-API-OTHER-RULE", "R-WORKER-RULE"] },
+    { "name": "an orchestrator gets the main set: the repo records that name no service, and the global records of the project", "role": "orchestrator", "service": "",
+      "tokens": ["G-PROJECT-RULE", "R-MAIN-RULE", "R-MAIN-ACTION-RULE", "R-MAIN-SKILL", "R-BOSS-FLOW", "R-MAIN-FLOW", "R-MAIN-MEMORY"] }
+  ]
+}

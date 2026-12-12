@@ -11,6 +11,7 @@ import { z } from "zod";
 import { store } from "./auth.js";
 import { ApiError, type Out, unwrap as unwrapOut } from "./errors.js";
 import { RELOAD_TRIGGERS } from "./instructions.js";
+import { SEGMENT_ROLES } from "./segment.js";
 import type { DeliveryMark } from "./sessions.js";
 import { toolAllowed } from "./profiles.js";
 import { LIMITS, PATCH_FIELDS, PATCH_FIELD_NAMES, type PatchIn, type RecordWire } from "./records.js";
@@ -116,12 +117,17 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
     {
       title: "Start a session",
       description:
-        "Call this first. Returns the operator's precedence statement, the northstar and the three ranked fires (one line each), the mempm block (a compact JSON object: P principles, X mistakes, M memories, each [id, date, text]; `get` opens one in full), which tool fetches tasks, notes, projects and skills, the operator's style, the SKILL GATE and the one-line write-back pointer. `stage` loads more of the rules and memories; `full: true` also returns the other rules and the live features. " +
-        "Call it again with `reload: true` at the start of every new task and after any compaction or summary of your context: it returns only the lean standing set (the focus, stage-0 rules, principles, the named wiki's rules and its project's own) and the names of the skills `text` matches, and the owner's audit log records it with the revision of every rule loaded. Writes nothing but that log line.",
+        "Call this first. Returns the operator's precedence statement, the northstar and the three ranked fires (one line each), the mempm block (a compact JSON object: P principles, X mistakes, M memories, each [id, date, text]; `get` opens one in full), which tool fetches tasks, notes, projects and skills, the operator's style, the SKILL GATE and the one-line write-back pointer. `stage` loads more of the rules and memories; `full: true` also returns the other rules and the live features, every one, a page at a time (a MORE line names the call for the next `page`). " +
+        "A subagent starts with `role: \"subagent\"` and `service` (stage 0 and that service's full set, paged and none cut) and an orchestrator with `role: \"orchestrator\"` (stage 0, the service list and the repo's main set). " +
+        "Call it again with `reload: true` at the start of every new task and after any compaction or summary of your context: it returns only the lean standing set (the focus, the stage-0 rules and the names of the skills `text` matches; stage-0 rules past its lean budget follow on the call its MEMPM MORE line names, with `after`), and the owner's audit log records it with the revision of every rule loaded. Writes nothing but that log line.",
       inputSchema: z.object({
         wiki: wikiKey.optional().describe("Focus on one repo wiki."),
         full: z.boolean().default(false).describe("Also the rules and the other live features. Default: the northstar, the three fires and the mempm."),
         stage: z.number().int().min(0).max(9).default(0).describe("Load rules and memories up to this stage (default 0, the baseline)."),
+        role: z.enum(SEGMENT_ROLES).optional().describe("A segment start (see above): `orchestrator` is given the service list and the repo's main set, `subagent` the full set of one `service`."),
+        service: z.string().max(64).optional().describe("With role subagent: the service you work in (a name from the orchestrator's service list). A service alone is a subagent start."),
+        page: z.number().int().min(1).max(10_000).default(1).describe("The next page of a `full` or segment start: a MORE line in the text names the call."),
+        after: z.string().max(16).optional().describe("With reload: the rule the previous page of the standing rules ended at (the MEMPM MORE line names it)."),
         budget: z.number().int().min(LIMITS.instructionsBudget.min).max(LIMITS.instructionsBudget.max).default(LIMITS.instructionsBudget.default).describe("Most characters the text may take."),
         reload: z.boolean().default(false).describe("The lean reload of the standing rules (see above): at each new task and after a compaction."),
         trigger: z.enum(RELOAD_TRIGGERS).default("task").describe("With reload: why: a new `task`, or a `compact`ion of your context."),
@@ -129,9 +135,12 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
       }),
       annotations: READ,
     },
-    ({ wiki, full, stage, budget, reload, trigger, text: task }) =>
+    ({ wiki, full, stage, budget, reload, trigger, text: task, role, service, page, after }) =>
       guarded(async () => {
-        const r = await unwrap(s.instructions(as("session_start"), { ...(wiki ? { wiki } : {}), budget, full, stage, ...(reload ? { reload: trigger, ...(task ? { text: task } : {}) } : {}) }));
+        const r = await unwrap(s.instructions(as("session_start"), {
+          ...(wiki ? { wiki } : {}), budget, full, stage, ...(reload ? { reload: trigger, ...(task ? { text: task } : {}) } : {}),
+          ...(role ? { role } : {}), ...(service ? { service } : {}), ...(page > 1 ? { page } : {}), ...(after ? { after } : {}),
+        }));
         return text(r.text);
       }),
   );
