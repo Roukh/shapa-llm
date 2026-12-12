@@ -285,6 +285,8 @@ export class ShapaStore extends DurableObject<Env> {
    *  One indexed read per call. A re-delivery inside a live session touches neither its skill match nor its scopes: the block names the
    *  scope_load calls to redo. */
   private owedStageZero(repo: Repo, d: Device, now: number, meta: ReqMeta): { text: string; undo: DeliveryMark } | undefined {
+    // A device that cannot read is owed nothing it could be shown: compose would refuse it on every call, so do not try.
+    if (!d.scopes.includes("read")) return undefined;
     const digest = stageZeroDigest(repo);
     const live = this.sessions.live(d.id, now);
     const s = live ?? this.sessions.open(d.id, now);
