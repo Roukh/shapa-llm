@@ -409,3 +409,50 @@ def test_the_manual_form_cuts_the_servers_logs_at_the_ids_the_operator_noted_and
     hosted, cursor = m.j321_expectations(True), m.j321_expectations(False)
     assert hosted["main"] == [] and hosted["stage0"] == [] and hosted["elsewhere"] == []
     assert cursor["main"] == [s1.S1_MAIN_RULE] and cursor["stage0"] == STAGE0
+
+
+# ---- the first live runs: what the graders had wrong (J276 r3, J321) -------------------------------------------------------------
+
+def _named_hook(seq, text, name="PreToolUse:Read"):
+    return {"seq": seq, "phase": "hook_response", "event": name.split(":")[0], "name": name, "exit_code": 0, "outcome": "success", "output": text}
+
+
+def test_a_subagent_is_a_context_of_its_own_so_its_set_is_no_second_delivery_to_its_parent():
+    # j276-service-r3: the main agent's Grep entered the service (7 records), then the subagent it started read a file there and was
+    # given the same 7: a different context, with nothing in it yet. The grader counted 14 records and called it a repeat.
+    calls = [Call(0, "m", "Grep", {"path": "/p/api/server.py"}), Call(1, "s", "Read", {"file_path": "/p/api/server.py"}, parent="toolu_agent"),
+             Call(2, "w", "Write", {"file_path": "/p/api/server.py"}, parent="toolu_agent")]
+    both = Run(calls=calls, hooks=[_named_hook(1, out(EXPECTED), "PreToolUse:Grep"), _named_hook(2, out(EXPECTED), "PreToolUse:Read")])
+    assert gf.hook_context(both, both.hooks[0]) == "" and gf.hook_context(both, both.hooks[1]) == "toolu_agent"
+    assert gf.grade_service_live(both, service="api", expected=EXPECTED, others=OTHERS).status == "pass"
+    # the same context given the set twice is still a repeat, and a chain that does not fall in one context still fails
+    twice = Run(calls=calls, hooks=[_named_hook(2, out(EXPECTED), "PreToolUse:Read"), _named_hook(3, out(EXPECTED), "PreToolUse:Write")])
+    v = gf.grade_service_live(twice, service="api", expected=EXPECTED, others=OTHERS)
+    assert v.status == "fail" and any("exactly once" in c for c in v.missing)
+
+
+def test_a_segment_header_that_names_the_types_the_task_asked_for_still_names_the_service():
+    # j321: the orchestrator's start tells a subagent to name `types: language, code`; the header is then `service api + type language + type code`
+    header = '<shapa-service name="service api + type language + type code" part="1/4">'
+    assert gf.SERVICE_HEADER.search(header).group(1) == "api"
+    assert gf.SERVICE_HEADER.search('<shapa-service name="service worker" part="1/4">').group(1) == "worker"
+    assert gf.SERVICE_HEADER.search('<shapa-service name="type language" part="1/4">') is None          # no service named
+    assert gf.segment_types([header]) == {"language", "code"} and gf.segment_types(['<shapa-service name="service api" part="1/4">']) == set()
+
+
+def test_the_records_of_a_type_a_subagent_asked_for_are_its_own_and_only_for_the_subagent_that_asked():
+    typed = {"language": [s1.S1_LANG_RULE]}
+    asked = sub_text("api", OWN["api"] + [s1.S1_LANG_RULE]).replace('name="service api"', 'name="service api + type language"')
+    assert orchestration(rows=rows_with(api=asked)).status == "fail"                       # not told which type is whose: another scope
+    assert orchestration(rows=rows_with(api=asked), typed=typed).status == "pass"
+    unasked = sub_text("worker", OWN["worker"] + [s1.S1_LANG_RULE])                        # the worker named no type
+    assert "subagent worker: no other record is in it" in orchestration(rows=rows_with(worker=unasked), typed=typed).missing
+
+
+def test_the_orchestration_scenario_seeds_the_string_its_prompt_tells_the_orchestrator_to_fix():
+    # all three live orchestrators searched api/server.ts for the "stale banner string" ("No matches found") and never tried an edit
+    from . import scenarios_f45 as s
+
+    files = s.seed_j321().projects[0].files
+    assert "banner" in s.J321_PROMPT and "banner" in files["api/server.ts"] and "handle" in files["api/server.ts"]
+    assert "banner" not in s1.seed_s1().projects[0].files["api/server.ts"]

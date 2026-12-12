@@ -11,10 +11,15 @@ WHICH SERVICE a subagent works in, in this order:
 
 1. its working directory: the folder it was started in (or the same folder inside a git worktree of the repo) is a service
    folder of the repo's service map (``shapa services``);
-2. its task: the Agent tool call that started it is in the parent session's transcript (a SubagentStart payload carries no
-   prompt: the documented fields are ``agent_id`` and ``agent_type``), and a line ``service: NAME`` in the task names one. The
-   dispatch is paired to the agent by the register: the running Agent calls not yet paired, narrowed by ``agent_type``; when
-   they name different services, the pairing is ambiguous, nothing is guessed, and the agent is told how to load its set itself.
+2. its task: the Agent tool call that started it (a SubagentStart payload carries no prompt: the documented fields are
+   ``agent_id`` and ``agent_type``), and a line ``service: NAME`` in the task names one. The call is read from two places that
+   do not depend on each other: the PreToolUse event of the Agent tool, filed by ``shapa scope --hook`` (:func:`register_dispatch`;
+   a session may have no transcript, as with ``claude -p --no-session-persistence``), and the parent session's transcript. A
+   background Agent call is answered at once with ``Async agent launched ... agentId: ID``, BEFORE its SubagentStart hooks run
+   (measured in a live ``claude -p`` stream: the result precedes the hook responses), so a launch notice is not an end, and it
+   names the agent: the call whose notice names this ``agent_id`` is this agent's own. Otherwise the dispatch is paired to the
+   agent by the register: the running Agent calls not yet paired, narrowed by ``agent_type``; when they name different services,
+   the pairing is ambiguous, nothing is guessed, and the agent is told how to load its set itself.
 
 WHICH TYPES: a line ``types: language, code`` in the task, else the types the task text fits (``classify.score_types``).
 
@@ -24,10 +29,12 @@ allow or deny anything.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import stat
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,6 +42,8 @@ from shapa import config, db, hierarchy, metrics, reload, scope, segment, servic
 from shapa.gates import agents, state, transcript
 
 TABLE = "svcbind"
+DISPATCHED = "dispatched"      # the Agent calls the PreToolUse hook saw, waiting for the SubagentStart that belongs to them
+DISPATCH_TTL_S = 600
 TAIL_BYTES = 512 * 1024
 PROMPT_MAX = 20_000
 DISPATCH_TOOLS = ("Agent", "Task")
@@ -45,6 +54,10 @@ TYPES_LINE = re.compile(r"^[ \t>*_-]*types?[ \t]*:[ \t]*(.+)$", re.I | re.M)
 CORE_ROOM = reload.BUDGET + 200
 
 
+LAUNCH = re.compile(r"async agent launched", re.I)
+AGENT_ID = re.compile(r"agentId:\s*([A-Za-z0-9][A-Za-z0-9_-]{3,127})")
+
+
 @dataclass
 class Dispatch:
     id: str
@@ -52,6 +65,8 @@ class Dispatch:
     service: str = ""
     types: list[str] = field(default_factory=list)
     text: str = ""
+    agent: str = ""          # the agent a result named (``agentId: ...``), once the call has been answered
+    running: bool = True     # false once a result other than a launch notice came back
 
 
 @dataclass
@@ -88,13 +103,20 @@ def declared(prompt: str, valid_services: list[str], valid_types: list[str]) -> 
     return service, kinds[:db.MAX_SCOPE_TAGS]
 
 
-def running_dispatches(payload: dict, valid_services: list[str], valid_types: list[str]) -> list[Dispatch]:
-    """The Agent tool calls of the parent session that have no result yet, in transcript order."""
+def _result_text(block: dict) -> str:
+    body = block.get("content")
+    if isinstance(body, list):
+        body = "\n".join(str(b.get("text") or "") for b in body if isinstance(b, dict))
+    return str(body or "")[:PROMPT_MAX]
+
+
+def scan_dispatches(payload: dict, valid_services: list[str], valid_types: list[str]) -> list[Dispatch]:
+    """Every Agent tool call in the tail of the parent session's transcript, in transcript order, with what its result said: a
+    result that is not a launch notice ends the call (``running`` false); a launch notice leaves it running and names the agent."""
     main = payload.get("transcript_path")
     if not isinstance(main, str) or not main:
         return []
-    calls: list[Dispatch] = []
-    done: set[str] = set()
+    calls: dict[str, Dispatch] = {}
     try:
         for line in _tail(Path(main)):
             try:
@@ -112,18 +134,75 @@ def running_dispatches(payload: dict, valid_services: list[str], valid_types: li
                     given = block.get("input") if isinstance(block.get("input"), dict) else {}
                     prompt = str(given.get("prompt") or "")[:PROMPT_MAX]
                     service, kinds = declared(prompt, valid_services, valid_types)
-                    calls.append(Dispatch(str(block.get("id") or ""), str(given.get("subagent_type") or ""), service, kinds,
-                                          f"{given.get('description') or ''}\n{prompt}"))
+                    cid = str(block.get("id") or "")
+                    if cid:
+                        calls[cid] = Dispatch(cid, str(given.get("subagent_type") or ""), service, kinds,
+                                              f"{given.get('description') or ''}\n{prompt}")
                 elif entry.get("type") == "user" and block.get("type") == "tool_result":
-                    done.add(str(block.get("tool_use_id") or ""))
+                    call = calls.get(str(block.get("tool_use_id") or ""))
+                    if call is None:
+                        continue
+                    text = _result_text(block)
+                    named = AGENT_ID.search(text)
+                    call.agent = named.group(1) if named else call.agent
+                    if not LAUNCH.search(text):
+                        call.running = False
     except OSError:
         return []
-    return [c for c in calls if c.id and c.id not in done]
+    return list(calls.values())
+
+
+def running_dispatches(payload: dict, valid_services: list[str], valid_types: list[str]) -> list[Dispatch]:
+    """The Agent tool calls of the parent session with no result yet, or only a launch notice, in transcript order."""
+    return [c for c in scan_dispatches(payload, valid_services, valid_types) if c.running]
+
+
+def register_dispatch(data: dict) -> bool:
+    """File an Agent tool call from its PreToolUse payload (``shapa scope --hook``), so that a SubagentStart can read the task
+    whether or not the session has a transcript. Never raises; False when nothing was filed."""
+    try:
+        session = str(data.get("session_id") or "")
+        given = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+        if data.get("tool_name") not in DISPATCH_TOOLS or data.get("agent_id") or not transcript.ID_RE.match(session):
+            return False                       # a dispatch made inside a subagent is that agent's, not the session's
+        from shapa import redact              # the register is a file on disk: a secret in a task is masked before it is kept
+
+        prompt = redact.scrub(str(given.get("prompt") or "")[:PROMPT_MAX])[0]
+        tool_use = str(data.get("tool_use_id") or "")
+        stamp = hashlib.sha1(f"{given.get('description')}\n{prompt}\n{time.time()}".encode("utf-8", "replace")).hexdigest()[:16]
+        ident = tool_use if transcript.ID_RE.match(tool_use) else stamp
+        now = time.time()
+
+        def put(table: dict) -> None:
+            books = table.setdefault(DISPATCHED, {})
+            for old in [k for k, r in books.items() if not isinstance(r, dict) or now - float(r.get("t") or 0) > DISPATCH_TTL_S]:
+                del books[old]
+            books[f"{session[:24]}:{ident}"] = {"t": now, "id": ident, "agent_type": str(given.get("subagent_type") or ""),
+                                                "description": redact.scrub(str(given.get("description") or "")[:300])[0], "prompt": prompt}
+
+        return state.transact(put)[0]
+    except Exception:  # noqa: BLE001 - a hook that only adds context never fails a tool call
+        return False
+
+
+def _registered(table: dict, session: str, valid_services: list[str], valid_types: list[str]) -> list[Dispatch]:
+    """The Agent calls the PreToolUse hook filed for *session*, oldest first, that are not too old to belong to a start."""
+    now = time.time()
+    found: list[tuple[float, Dispatch]] = []
+    for key, rec in table.get(DISPATCHED, {}).items():
+        if not key.startswith(session[:24] + ":") or not isinstance(rec, dict) or now - float(rec.get("t") or 0) > DISPATCH_TTL_S:
+            continue
+        prompt = str(rec.get("prompt") or "")
+        service, kinds = declared(prompt, valid_services, valid_types)
+        found.append((float(rec.get("t") or 0), Dispatch(str(rec.get("id") or key), str(rec.get("agent_type") or ""), service, kinds,
+                                                           f"{rec.get('description') or ''}\n{prompt}")))
+    return [d for _t, d in sorted(found, key=lambda f: f[0])]
 
 
 def bind(session: str, agent: str, payload: dict, valid_services: list[str], valid_types: list[str]) -> tuple[Dispatch | None, str]:
-    """``(the dispatch this agent was started by, why not)``. The first entry to run pairs the agent with the earliest unpaired
-    running dispatch and the pairing is stored under the lock, so every entry of the same start reads one answer."""
+    """``(the dispatch this agent was started by, why not)``. The call whose result named this agent is its own; otherwise the first
+    entry to run pairs the agent with the earliest unpaired running dispatch (the transcript's and the PreToolUse register's, the
+    same call counted once) and the pairing is stored under the lock, so every entry of the same start reads one answer."""
     key = hashlib_key(session, agent)
     if not key:
         return None, "the payload carries no usable session or agent id"
@@ -136,11 +215,16 @@ def bind(session: str, agent: str, payload: dict, valid_services: list[str], val
             box["rec"] = books[key]
             return
         taken = {r.get("tool_use") for k, r in books.items() if k.startswith(session[:24]) and isinstance(r, dict)}
-        cands = [d for d in running_dispatches(payload, valid_services, valid_types) if d.id not in taken]
+        seen = scan_dispatches(payload, valid_services, valid_types)
+        known = {d.text.strip() for d in seen}
+        everyone = [*seen, *(d for d in _registered(table, session, valid_services, valid_types) if d.text.strip() not in known)]
+        own = next((d for d in everyone if d.agent and d.agent == agent), None)
+        # a call answered for ANOTHER agent is not this one's, and neither is one that has ended
+        cands = [] if own else [d for d in everyone if d.running and not (d.agent and d.agent != agent) and d.id not in taken]
         narrowed = [d for d in cands if not d.agent_type or not agent_type or d.agent_type == agent_type] or cands
         distinct = {(d.service, tuple(d.types)) for d in narrowed}
-        if len(narrowed) == 1 or (narrowed and len(distinct) == 1):
-            chosen = narrowed[0]
+        if own is not None or len(narrowed) == 1 or (narrowed and len(distinct) == 1):
+            chosen = own or narrowed[0]
             rec = {"tool_use": chosen.id, "service": chosen.service, "types": chosen.types, "text": chosen.text[:PROMPT_MAX], "why": ""}
         elif narrowed:
             rec = {"tool_use": "", "service": "", "types": [], "text": "", "why": f"{len(narrowed)} running Agent calls name different services, so this agent cannot be told from them"}

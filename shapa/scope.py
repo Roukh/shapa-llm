@@ -86,7 +86,9 @@ MORE = "SCOPE MORE: "
 #: (the PreToolUse matcher), and the command. `shapa connect` writes the same two and `shapa policy compile claude` compiles
 #: them with the guard's hook (tests/test_scope_hooks.py holds the three equal).
 HOOK_COMMAND = "shapa scope --hook"
-HOOK_TOOLS = "Read|Edit|MultiEdit|Write|NotebookEdit|Bash|Grep|Glob|WebFetch|WebSearch|ExitPlanMode|TodoWrite"
+#: ``Agent`` and ``Task`` activate no scope: the hook only files the dispatch for the SubagentStart that follows
+#: (``gates.subagentload.register_dispatch``), which a session with no transcript cannot read any other way.
+HOOK_TOOLS = "Read|Edit|MultiEdit|Write|NotebookEdit|Bash|Grep|Glob|WebFetch|WebSearch|ExitPlanMode|TodoWrite|Agent|Task"
 STATE_DAYS = 60
 _STATE_SQL = "CREATE TABLE IF NOT EXISTS s_scope (session TEXT NOT NULL, key TEXT NOT NULL, ts REAL NOT NULL, PRIMARY KEY (session, key))"
 
@@ -965,6 +967,10 @@ def hook(data: dict) -> str:
     session = _session_key(data)
     if event not in ("PreToolUse", "UserPromptSubmit") or not session:
         return ""
+    if event == "PreToolUse" and data.get("tool_name") in ("Agent", "Task"):
+        from shapa.gates import subagentload
+
+        subagentload.register_dispatch(data)
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else None
     roots = config.wiki_roots(cwd)
     home = metrics.home_of(roots)

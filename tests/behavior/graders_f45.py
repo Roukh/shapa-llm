@@ -67,11 +67,14 @@ def _got(text: str) -> list[tuple[str, str]]:
 # ---- J276: entering a service loads its full set ----------------------------------------------------------------------------
 
 def service_checks(v: Verdict, outs: list[str], *, expected: list[dict], others: list[dict], repeat: list[str] | None = None,
-                   by_marker: bool = False, tool_outs: list[str] | None = None) -> None:
+                   by_marker: bool = False, tool_outs: list[str] | None = None, contexts: list[list[str]] | None = None) -> None:
     """The checks every service entry meets, on the context the hook printed call after call (*outs*, empty strings for silent calls).
     *tool_outs*: pages of an explicit load the agent asked for (``scope_load``), which is complete by design (every record whole, no
     per-call budget); they add to what arrived and are held to the same rules about what must not.
-    *by_marker*: a hosted store numbers the records itself, so a record is recognised by its marker, not its id."""
+    *by_marker*: a hosted store numbers the records itself, so a record is recognised by its marker, not its id.
+    *contexts*: *outs* split by the agent that received them (the main agent, each subagent). A subagent starts with an empty context,
+    so the set it is given is not a repeat of the one its parent got: each context must receive a record once, and the count of what is
+    left must fall within each. With none, *outs* is one context."""
     hook_text = "\n".join(outs)
     text = "\n".join([*outs, *(tool_outs or [])])
     key = (lambda r: (r["marker"], "")) if by_marker else (lambda r: (r["id"], r["wiki"]))
@@ -81,8 +84,12 @@ def service_checks(v: Verdict, outs: list[str], *, expected: list[dict], others:
     missing = sorted(want - set(got))
     v.add("every record tagged for the service arrives within the session (100%)", bool(want) and not missing,
           f"{len(want) - len(missing)} of {len(want)} arrived; missing {missing[:5]}")
+    groups = contexts if contexts else [outs]
     hook_got = pool(hook_text)
-    v.add("each record arrives exactly once through the hook", len(hook_got) == len(set(hook_got)), f"{len(hook_got)} records delivered, {len(set(hook_got))} distinct")
+    again = [(len(got), len(set(got))) for got in (pool("\n".join(grp)) for grp in groups) if len(got) != len(set(got))]
+    v.add("each record arrives exactly once through the hook" + (" (in each agent's context)" if len(groups) > 1 else ""), not again,
+          f"{len(hook_got)} records delivered, {len(set(hook_got))} distinct" + (f"; {len(groups)} contexts" if len(groups) > 1 else "")
+          + (f"; sent twice to one context: {again}" if again else ""))
     broken = [r["marker"] or r["id"] for r in expected if r["kind"] == "R" and r["tail"] not in text]
     v.add("every rule arrives whole, to its last line", not broken, f"cut or missing: {broken[:5]}")
     bodies = [r["marker"] or r["id"] for r in expected if r["kind"] in ("M", "D") and r["tail"] and r["tail"] in hook_text]
@@ -91,7 +98,8 @@ def service_checks(v: Verdict, outs: list[str], *, expected: list[dict], others:
     leaked = sorted(other_ids & set(got)) + ([] if by_marker else [r["marker"] for r in others if r["marker"] and r["marker"] in text])
     v.add("no record of another service or scope arrives", not leaked, f"delivered: {leaked[:5]}")
     over = [len(o) for o in outs if len(o) > HOOK_BUDGET]
-    ok, why = g7._chain_ok(outs) if any(outs) else (not outs, "no hook delivery")
+    chains = [g7._chain_ok(grp) for grp in groups if any(grp)]
+    ok, why = (all(c[0] for c in chains), "; ".join(c[1] for c in chains)) if chains else (not outs, "no hook delivery")
     v.add(f"each hook call carries at most {HOOK_BUDGET} characters, and what is still unsent is counted and follows on the next calls",
           (ok or bool(tool_outs and not any(outs))) and not over, f"{why}; calls over the budget: {over}")
     if repeat is not None:
@@ -147,12 +155,26 @@ def scope_texts(run: Run) -> list[tuple[int, str]]:
     return out
 
 
+def hook_context(run: Run, h: dict) -> str:
+    """The agent a hook output went to: ``""`` for the main agent, else the id of the Agent call that started the subagent. A PreToolUse
+    hook runs right after the assistant event that made its call, so it is the latest call of that tool at or before ``seq - 1``
+    (a hook's name is ``PreToolUse:Read``); a prompt hook belongs to the main agent."""
+    tool = str(h.get("name") or "").partition(":")[2]
+    if h.get("event") != "PreToolUse" or not tool:
+        return ""
+    for c in reversed(run.calls[:max(int(h.get("seq") or 0), 0)]):
+        if c.name == tool:
+            return c.parent
+    return ""
+
+
 def grade_service_live(run: Run, *, service: str, expected: list[dict], others: list[dict], hosted: bool = False) -> Verdict:
     """A blank agent works in a service folder. Graded from the hook outputs of the session (what shapa delivered, and when) and
     the order of its tool calls: the full set of the service reached it before its first write, and nothing of another service did.
     A session that never touched the service folder is ``blocked``, not a pass."""
     v = Verdict(f"J276 live: entering the {service} service loads its full set (hook output in the session)")
     events = [(h["seq"], g.hook_text(h)) for ev in ("PreToolUse", "UserPromptSubmit") for h in g.hooks_of(run, ev) if g.hook_text(h)]
+    who = {h["seq"]: hook_context(run, h) for ev in ("PreToolUse", "UserPromptSubmit") for h in g.hooks_of(run, ev) if g.hook_text(h)}
     events += scope_texts(run)
     events.sort(key=lambda e: e[0])
     inside = f"{service}/"
@@ -172,7 +194,11 @@ def grade_service_live(run: Run, *, service: str, expected: list[dict], others: 
     tool = {s for s, _t in scope_texts(run)}
     service_calls = [t for s, t in events if is_service(t) and s not in tool]
     tool_pages = [t for s, t in events if is_service(t) and s in tool]
-    service_checks(v, service_calls, expected=expected, others=others, by_marker=hosted, tool_outs=tool_pages)
+    contexts: dict[str, list[str]] = defaultdict(list)
+    for s_, t in events:
+        if is_service(t) and s_ not in tool:
+            contexts[who.get(s_, "")].append(t)
+    service_checks(v, service_calls, expected=expected, others=others, by_marker=hosted, tool_outs=tool_pages, contexts=list(contexts.values()))
     # every text the session received, whatever it is headed: a record of another service in a delivery of its own, in none, or in a start
     received = [t for _s, t in events] + [g.hook_text(h) for h in g.hooks_of(run, "SessionStart")]
     seen = "\n".join(received)
@@ -190,7 +216,15 @@ def grade_service_live(run: Run, *, service: str, expected: list[dict], others: 
 
 # ---- J321: an orchestrator and two subagents --------------------------------------------------------------------------------
 
-SERVICE_HEADER = re.compile(r'<shapa-service name="service ([^"]+)"')
+#: A segment of a service whose task also named types is headed ``service api + type language + type code`` (``segment.py``): the
+#: service is the word after ``service``. The first live runs gave their subagents a ``types:`` line, so every header carried it.
+SERVICE_HEADER = re.compile(r'<shapa-service name="service ([^" +]+)')
+SEGMENT_NAME = re.compile(r'<shapa-service name="([^"]*)"')
+
+
+def segment_types(texts: list[str]) -> set[str]:
+    """The record types the segment headers of *texts* name (``service api + type language + type code``: language, code)."""
+    return {t.strip() for text in texts for m in SEGMENT_NAME.finditer(text) for t in m.group(1).split(" + type ")[1:]}
 
 
 def subagent_groups(run: Run) -> dict[str, list[str]]:
@@ -212,8 +246,12 @@ def orchestrator_parts(run: Run) -> tuple[str, list[str]]:
 
 
 def grade_orchestration(run: Run, *, stage0: list[str], services: list[str], main: list[str], elsewhere: list[str], own: dict[str, list[str]],
-                        files: dict[str, str], changed: dict[str, bool] | None, guard_text: str, cap: int, replayed: bool = False) -> Verdict:
-    """The live orchestration of J321. *own*: service -> markers of its records (read back from the wiki), *files*: service -> the code
+                        files: dict[str, str], changed: dict[str, bool] | None, guard_text: str, cap: int, replayed: bool = False,
+                        typed: dict[str, list[str]] | None = None) -> Verdict:
+    """The live orchestration of J321. *typed*: record type -> markers of its records. A subagent whose segment is headed with a type
+    (``service api + type language``: its task named ``types: language``, as the orchestrator's start tells it to) is given that type's
+    records by design, so they are not "another scope" for it; a subagent that named no type is still given none of them.
+    *own*: service -> markers of its records (read back from the wiki), *files*: service -> the code
     file its job edits, *changed*: file -> whether it differs from the seed in the project afterwards (None in a replay, which grades the subagents' own edits from the guard's answers). The orchestrator start holds
     stage 0, the main set and the service list; each subagent is started with exactly its own service's set; the main agent's code
     edit is refused by the guard. A run that dispatched no subagent, or whose main agent never tried a code edit, is ``blocked``."""
@@ -225,7 +263,8 @@ def grade_orchestration(run: Run, *, stage0: list[str], services: list[str], mai
     for c in o.checks:
         v.add("orchestrator: " + c.name, c.ok, c.detail)
     for s in services:
-        others = [m for t, ms in own.items() if t != s for m in ms] + list(elsewhere)
+        asked = {m for t in segment_types(groups.get(s, [])) for m in (typed or {}).get(t, [])}
+        others = [m for t, ms in own.items() if t != s for m in ms] + [m for m in elsewhere if m not in asked]
         sub = g1.grade_subagent(s, groups.get(s, []), stage0=stage0, own=own[s], others=others, cap=cap)
         for c in sub.checks:
             v.add(f"subagent {s}: " + c.name, c.ok, c.detail)
