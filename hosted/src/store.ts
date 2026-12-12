@@ -11,7 +11,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { type AuditEvent, Events } from "./audit.js";
 import { type CallOutcome, type CallRow, Calls } from "./calls.js";
-import { Sessions } from "./sessions.js";
+import { type DeliveryMark, Sessions } from "./sessions.js";
 import { type Device, Devices, type Reach, needWiki, scopesCoherent, validDeviceName, validScopes, validWikis, wikiAllowed } from "./devices.js";
 import { ApiError, type ErrorCode, fail, run, type Out } from "./errors.js";
 import type { ReqMeta } from "./meta.js";
@@ -259,7 +259,7 @@ export class ShapaStore extends DurableObject<Env> {
     // The same step moves the skill gate: a session_start begins a new session, a skill_match that succeeded marks the session matched.
     // And the bot's freshness (J319): a session_start hands over the stage-0 rules itself, so the session is marked delivered; any other
     // MCP call from a session owed the rules (changed, new or idle) carries them, once.
-    let fresh: string | undefined;
+    let fresh: { text: string; undo: DeliveryMark } | undefined;
     this.ctx.storage.transactionSync(() => {
       let session = g.session;
       if (g.gated && out.ok) {
@@ -284,7 +284,7 @@ export class ShapaStore extends DurableObject<Env> {
    *  delivered only when nothing was left out: a cut delivery stays owed and the next call carries the rest, never a rule it already carried.
    *  One indexed read per call. A re-delivery inside a live session touches neither its skill match nor its scopes: the block names the
    *  scope_load calls to redo. */
-  private owedStageZero(repo: Repo, d: Device, now: number, meta: ReqMeta): string | undefined {
+  private owedStageZero(repo: Repo, d: Device, now: number, meta: ReqMeta): { text: string; undo: DeliveryMark } | undefined {
     const digest = stageZeroDigest(repo);
     const live = this.sessions.live(d.id, now);
     const s = live ?? this.sessions.open(d.id, now);
@@ -294,7 +294,19 @@ export class ShapaStore extends DurableObject<Env> {
     if (!r.ok) return undefined; // a device that cannot read is owed nothing it could be shown
     this.settle(d.id, digest, s.carried, r.value);
     this.logReload(d, meta, why, "", r.value);
-    return r.value.text;
+    // The delivery is marked now, so a batch of calls carries it once, and handed back with the way to take it back: the MCP layer calls
+    // `undoDelivery` when the block does not go out with a successful result, so a tool that fails after its store call spends nothing (J344).
+    const undo = this.sessions.mark(d.id, s.id, { stage0: s.stage0, carried: s.carried });
+    return undo ? { text: r.value.text, undo } : undefined;
+  }
+
+  /** Take back a delivery whose block never went out (the tool errored after its store call): the session is owed it again. It acts only on
+   *  the authenticated device's own row, and only while that row is still as the delivery left it. */
+  undoDelivery(cred: Cred, mark: DeliveryMark): Out<true> {
+    const a = this.authenticate(cred);
+    if (!a.ok) return a;
+    this.sessions.undo(a.value.id, mark);
+    return { ok: true, value: true };
   }
 
   /** Account for a delivery: all of stage 0 is held (mark the digest), or part of it is and the carried rules are kept for the rest. */

@@ -212,6 +212,20 @@ describe("bot freshness: break-it", () => {
     expect(freshOf(await read(bot.token))).toContain(RULE_B); // still owed
   });
 
+  it("a delivery is spent only when the block went into a successful result (J344)", async () => {
+    const { operator, ids } = await world();
+    const bot = await baseline();
+    await start(bot.token);
+    await changeStageZero(operator, ids.b);
+    // `serial` reads the store, then answers NOT RESOLVED as an error result: the block cannot ride on it, so the delivery must stay owed
+    const failed = await tool(bot.token, "serial", { serial: "S987654321" });
+    expect(failed.isError).toBe(true);
+    expect(freshOf(failed)).toBeUndefined();
+    const next = await read(bot.token);
+    expect(freshOf(next), JSON.stringify(blocks(next))).toContain(RULE_B);
+    expect(freshOf(await read(bot.token))).toBeUndefined(); // and now it is spent, once
+  });
+
   it("a JSON-RPC batch of two reads delivers once", async () => {
     const { operator, ids } = await world();
     const bot = await baseline();

@@ -11,6 +11,7 @@ import { z } from "zod";
 import { store } from "./auth.js";
 import { ApiError, type Out, unwrap as unwrapOut } from "./errors.js";
 import { RELOAD_TRIGGERS } from "./instructions.js";
+import type { DeliveryMark } from "./sessions.js";
 import { toolAllowed } from "./profiles.js";
 import { LIMITS, PATCH_FIELDS, PATCH_FIELD_NAMES, type PatchIn, type RecordWire } from "./records.js";
 import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
@@ -27,14 +28,17 @@ const json = (v: unknown): ToolResult => text(JSON.stringify(v, null, 2));
 
 /** The stage-0 block a call is owed (store.ts `owedStageZero`), set by `unwrap` and read once the tool body has returned. One slot per tool call
  *  (AsyncLocalStorage), so the calls of a JSON-RPC batch, which share one server, never see each other's. */
-const owed = new AsyncLocalStorage<{ text?: string }>();
+const owed = new AsyncLocalStorage<{ text?: string; undo?: DeliveryMark }>();
 
 /** `unwrap` for a tool body: the same, and it keeps the block the store says this call is owed, for `register` to append. */
 async function unwrap<T>(p: Promise<Out<T>> | Out<T>): Promise<T> {
   const r = await p;
   if (r.ok && r.fresh) {
     const slot = owed.getStore();
-    if (slot) slot.text = r.fresh;
+    if (slot) {
+      slot.text = r.fresh.text;
+      slot.undo = r.fresh.undo;
+    }
   }
   return unwrapOut(r);
 }
@@ -82,11 +86,25 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
   // content block, after the tool's own, so a client that reads the first block is not disturbed and one that reads all of them is current.
   const register = ((name: string, config: never, cb: never) => {
     const run = cb as (...a: unknown[]) => Promise<ToolResult>;
+    // The store marked the delivery when it composed the block. It stays marked only if the block goes into a successful result; a tool that
+    // errors after its store call, or throws, hands the delivery back so the next call carries it (J344).
     const carry = (...a: unknown[]) =>
       owed.run({}, async () => {
-        const r = await run(...a);
+        const giveBack = async () => {
+          const undo = owed.getStore()?.undo;
+          if (undo) await s.undoDelivery(cred, undo).catch(() => undefined);
+        };
+        let r: ToolResult;
+        try {
+          r = await run(...a);
+        } catch (e) {
+          await giveBack();
+          throw e;
+        }
         const text = owed.getStore()?.text;
-        return text && !r.isError ? { ...r, content: [...r.content, { type: "text" as const, text }] } : r;
+        if (text && !r.isError) return { ...r, content: [...r.content, { type: "text" as const, text }] };
+        await giveBack();
+        return r;
       });
     const t = server.registerTool(name, config, carry as never);
     if (!allowed(name)) t.remove();
