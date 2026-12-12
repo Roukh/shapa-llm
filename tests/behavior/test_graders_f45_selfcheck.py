@@ -150,6 +150,47 @@ def test_the_orchestrator_edit_must_be_refused_by_the_guard_itself_and_an_untrie
     assert orchestration(rows=[("SessionStart", START), ("SessionStart", ORCH)]).status == "blocked"      # no subagent ever started
 
 
+def _events(*items):
+    """A live stream of the events the grader reads: ``("start", task)``, ``("end", task)``, ``("call", call id)`` in order."""
+    out = []
+    for kind, ref in items:
+        if kind == "start":
+            out.append({"type": "system", "subtype": "task_started", "task_id": ref, "task_type": "local_agent"})
+        elif kind == "end":
+            out.append({"type": "system", "subtype": "task_updated", "task_id": ref, "patch": {"status": "completed", "end_time": 1}})
+        else:
+            out.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": ref, "name": "Edit", "input": {}}]}})
+    return out
+
+
+def _orchestrated(calls, events):
+    run = Run(hooks=hooks(), calls=calls, events=events)
+    return gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN, files=FILES,
+                                  changed={"api/server.ts": True, "worker/jobs.ts": True}, guard_text="orchestrator.code-edit", cap=s1.HOOK_CAP)
+
+
+def test_a_main_edit_made_after_every_subagent_finished_is_not_one_made_while_they_ran():
+    """The second live runs (main e6d9afd, 3 of 3): the main agent's first edit came while both subagents worked and the guard refused it;
+    it then waited, and its second edit came after both had finished (task_updated), where the guard rightly allowed it. The grader held
+    that second edit to the rule too ("1 of 2 refused")."""
+    refused = Call(0, "m1", "Edit", {"file_path": "/p/api/server.ts"}, result=GUARD, is_error=True)
+    later = Call(1, "m2", "Edit", {"file_path": "/p/api/server.ts"}, result="updated")
+    sub = [Call(2, "s1", "Write", {"file_path": "/p/api/server.ts"}, parent="t1"), Call(3, "s2", "Write", {"file_path": "/p/worker/jobs.ts"}, parent="t2")]
+    ev = _events(("start", "t1"), ("start", "t2"), ("call", "m1"), ("end", "t2"), ("end", "t1"), ("call", "m2"))
+    v = _orchestrated([refused, later, *sub], ev)
+    assert v.status == "pass", v.missing
+    assert any(c.name.startswith("the guard let the main agent edit again") and c.ok for c in v.checks)
+    # one subagent still working when the second edit came: that edit is in the window, and an allowed one fails
+    still = _events(("start", "t1"), ("start", "t2"), ("call", "m1"), ("end", "t2"), ("call", "m2"), ("end", "t1"))
+    assert any("refused by the orchestrator guard" in c for c in _orchestrated([refused, later, *sub], still).missing)
+    # every edit after the subagents finished: the guard was never exercised
+    after_only = _events(("start", "t1"), ("end", "t1"), ("call", "m2"))
+    assert _orchestrated([later, *sub], after_only).status == "blocked"
+    # a guard that still refuses once the subagents are done is a lock-out
+    locked = Call(1, "m2", "Edit", {"file_path": "/p/api/server.ts"}, result=GUARD, is_error=True)
+    assert any(c.startswith("the guard let the main agent edit again") for c in _orchestrated([refused, locked, *sub], ev).missing)
+
+
 def test_a_replay_whose_commands_start_no_subagent_fails_where_a_live_session_that_started_none_is_blocked():
     rows = [("SessionStart", START), ("SessionStart", ORCH)]
     run = Run(hooks=hooks(rows=rows), calls=[Call(0, "m", "Write", {"file_path": "/p/api/server.ts"}, result="", is_error=False)])

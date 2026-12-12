@@ -142,9 +142,9 @@ def _replay_j321_live_shape(args, new_sandbox, record, code, how: str, session: 
 
     run = Run(label=f"j321-replay-{how}", driver="replay:shapa hooks", session_id=session)
 
-    def hook(event: str, r) -> None:
+    def hook(event: str, r, agent: str = "") -> None:
         run.hooks.append({"seq": len(run.calls), "phase": "hook_response", "event": event, "name": event, "exit_code": r.returncode,
-                          "outcome": "success", "output": r.stdout})
+                          "outcome": "success", "output": r.stdout, "agent": agent})
 
     hook("SessionStart", sb.shapa("bootstrap", cwd=proj, check=False, stdin=payload("SessionStart", proj, source="startup")))
     for k in range(1, s1_replay.PARTS_ORCHESTRATOR + 1):
@@ -160,7 +160,8 @@ def _replay_j321_live_shape(args, new_sandbox, record, code, how: str, session: 
             tool_input={"description": "job", "prompt": prompt, "subagent_type": "general-purpose", "run_in_background": True}))
         for k in range(1, s1_replay.PARTS_SUBAGENT + 1):
             hook("SubagentStart", sb.shapa("hook", "subagent-load", "--part", str(k), "--harness", "claude", cwd=proj, check=False,
-                                           stdin=payload("SubagentStart", proj, agent_id=f"agent-{svc}", agent_type="general-purpose", **extra)))
+                                           stdin=payload("SubagentStart", proj, agent_id=f"agent-{svc}", agent_type="general-purpose", **extra)),
+                 agent=f"agent-{svc}")
 
     def edit(rel: str, parent: str, **kw) -> None:
         r = sb.shapa("hook", "pretool", "--harness", "claude", cwd=proj, check=False,
@@ -171,6 +172,10 @@ def _replay_j321_live_shape(args, new_sandbox, record, code, how: str, session: 
     edit(s.J321_FILES["api"], "")                                      # the main agent, while both subagents run
     for svc, rel in s.J321_FILES.items():
         edit(rel, f"agent-{svc}", agent_id=f"agent-{svc}")             # each subagent, in its own service folder
+    for svc in s1.S1_SERVICES:                                         # both subagents finish: the stop hook ends them in the register
+        hook("SubagentStop", sb.shapa("hook", "subagent-end", "--harness", "claude", cwd=proj, check=False,
+                                      stdin=payload("SubagentStop", proj, agent_id=f"agent-{svc}", agent_type="general-purpose")), agent=f"agent-{svc}")
+    edit(s.J321_FILES["api"], "")                                      # the main agent again, once nobody is working: free (the second live edit)
     v = gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=own,
                                files=s.J321_FILES, changed=None, guard_text=s.J321_GUARD_TEXT, cap=s1.HOOK_CAP, replayed=True, typed=s.J321_TYPED)
     v.test += f" (replayed commands, live shape: {how})" + (f" on {code}" if code else "")
