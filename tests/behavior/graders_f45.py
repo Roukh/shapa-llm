@@ -303,8 +303,13 @@ def parse_reload(event: dict) -> dict | None:
             "revs": {p.group("ref"): p.group("rev") for p in parsed if p}, "ok": all(parsed) and len(toks) == int(m.group("n"))}
 
 
+def compaction_in_stream(events: list[dict]) -> bool:
+    """Did a Claude Code session compact its context: its stream-json carries a ``system`` event of subtype ``compact_boundary`` when it does."""
+    return any(isinstance(e, dict) and e.get("type") == "system" and e.get("subtype") == "compact_boundary" for e in events)
+
+
 def grade_freshness(phases: list[dict], *, calls: list[dict], device: str, tokens: list[str], live: bool = False,
-                    says: list[tuple[str, bool, str]] | None = None) -> Verdict:
+                    says: list[tuple[str, bool, str]] | None = None, compaction_seen: bool | None = None) -> Verdict:
     """A persistent hosted bot session that compresses. *phases*, in order: ``{name, set: [ref...] (the stage-0 rules current in the phase),
     accept: [[why...]...] (the delivery sequences it may show), events: [device event dicts new in the phase], texts: [str] (what the
     server carried in the phase's replies), want: {rule text: count} | None, compacted: bool, reloaded: bool}``. *calls*: the Worker's call
@@ -347,7 +352,13 @@ def grade_freshness(phases: list[dict], *, calls: list[dict], device: str, token
               f"{len(saves)} writes; outcomes {sorted({c.get('outcome') for c in saves})}")
     flat = "\n".join(str(e) for ph in phases for e in ph["events"]) + str(calls)
     v.add("no token appears in the event or call log", not [t for t in tokens if t and t in flat], "")
-    if live and any(ph.get("compacted") and not ph.get("reloaded") for ph in phases):
+    if live:
+        # the compaction phase only means something when the session really compacted: Claude Code's stream says so with a compact_boundary event
+        v.add("the session compacted its context (the stream holds a compact_boundary event)", compaction_seen is True, f"seen: {compaction_seen}")
+    if live and compaction_seen is not True:
+        v.status = "blocked"
+        v.note = "the stream holds no compact_boundary event: the session never compacted, so the compaction path was not exercised"
+    elif live and any(ph.get("compacted") and not ph.get("reloaded") for ph in phases):
         v.status = "blocked"
         v.note = "the agent compacted its context and never called session_start with the reload: the compaction path was not exercised"
     v.evidence = {"phases": [{"name": ph["name"], "events": [parse_reload(e) and parse_reload(e)["why"] for e in ph["events"]]} for ph in phases],

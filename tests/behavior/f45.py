@@ -341,8 +341,10 @@ def says_after_summary(pushed: list[str], descriptions: dict[str, str] | None, i
     return out
 
 
-def grade_j342(world: h1.World, j: Journal, *, live: bool = False, says: list[tuple[str, bool, str]] | None = None) -> g.Verdict:
-    return gf.grade_freshness(j.phases, calls=j.calls(), device=world.ids["bot"], tokens=[*world.tokens.values(), h1.OWNER], live=live, says=says)
+def grade_j342(world: h1.World, j: Journal, *, live: bool = False, says: list[tuple[str, bool, str]] | None = None,
+                compaction_seen: bool | None = None) -> g.Verdict:
+    return gf.grade_freshness(j.phases, calls=j.calls(), device=world.ids["bot"], tokens=[*world.tokens.values(), h1.OWNER], live=live, says=says,
+                              compaction_seen=compaction_seen)
 
 
 def _j342(args, live: bool, new_sandbox=None, run_one=None, record=None) -> int:
@@ -402,7 +404,8 @@ def _live_j342(args, w, world, new_sandbox, record) -> int:
     texts = [c.result for c in run.calls]
     j.mark("compact: the next call after the compaction carries stage 0 and then nothing", [ref["A"], ref["B"]], [["compact"]], texts, None,
            compacted=True)
-    v = grade_j342(world, j, live=True, says=says_after_summary(pushed_deliveries(texts), None, None))
+    v = grade_j342(world, j, live=True, says=says_after_summary(pushed_deliveries(texts), None, None),
+                  compaction_seen=gf.compaction_in_stream(run.events))
     record(args, v, run, label="j342-bot")
     if not args.keep:
         sb.cleanup()
