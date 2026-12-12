@@ -159,6 +159,6 @@ export function composeSegment(repo: Repo, d: Device, ask: SegmentAsk): Composed
   const set = recs.length || left
     ? render(tag, name, label, shown, recs.length, ask.page, total, left ? { parts: left, later: total - ask.page, call } : null)
     : "";
-  if (ask.page > 1) return { text: set, loaded: [], skills: [], cut: 0, pages: total };
-  return { text: [core.text, note, set].filter(Boolean).join("\n\n"), loaded: core.loaded, skills: [], cut: core.cut, pages: total };
+  if (ask.page > 1) return { text: set, loaded: [], skills: [], cut: 0, cursor: 0, pages: total };
+  return { text: [core.text, note, set].filter(Boolean).join("\n\n"), loaded: core.loaded, skills: [], cut: core.cut, cursor: core.cursor, pages: total };
 }

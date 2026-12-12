@@ -275,6 +275,8 @@ def render_agents_md(
     )
 
 
+#: The most characters of the "wiki is behind" line a session start carries (several wikis behind make it long).
+NOTICE_MAX = 1000
 #: The characters of a session start written to a file a harness without hooks includes (``--format agents-md``): no hook cap applies.
 FILE_BUDGET = 1_000_000
 #: Candidates named on the unset-fire hint of a repo wiki.
@@ -366,16 +368,35 @@ MEMPM_CUT = "MEMPM CUT: left out "
 #: next calls (``shapa.baseline``, the Worker's owed delivery), so the line asks the agent for nothing. The Worker's `session_start` says
 #: the same (`instructions.MEMPM_MORE`, `MORE_FOLLOWS`; tests/test_parity.py).
 MEMPM_MORE = "MEMPM MORE: "
-MORE_FOLLOWS = "{n} more stage-0 rule{s} follow on your next calls, sent unasked: nothing to call."
+#: The line of a start, a compaction reload or a subagent's reload that leaves stage-0 rules for the next output: a harness with the shapa
+#: hook (Claude Code, Cursor) is sent them with its next prompts and tool calls; any other (Codex, Gemini, OpenCode) reads the next page
+#: with the MCP tool ``reload`` and the cursor named here. It never says the rest "follows unasked": where no hook pushes it, it does not.
+MORE_PUSHED = ("{n} more stage-0 rule{s} follow: the shapa hook sends them with your next prompts and tool calls; where your harness has no "
+               "such hook, load the next page with the MCP tool `reload` {{after: \"{after}\"}} (shapa reload show --after {after}).")
+#: The line of a page read on request (the MCP tool ``reload``, ``shapa reload show``): no hook is involved, the call is named.
+MORE_PULL = ("{n} more stage-0 rule{s}: load the next page with the MCP tool `reload` {{after: \"{after}\"}} "
+             "(shapa reload show --after {after}).")
 #: The rule ids a reload cursor may name.
 AFTER_RE = re.compile(r"R\d{1,9}")
 #: The room a start or a reload keeps free for its MORE line.
-MORE_ROOM = 160
+MORE_ROOM = 320
 
 
-def more_note(rest: int) -> str:
-    """The line that says *rest* stage-0 rules follow on the next calls, pushed by the hook."""
-    return MEMPM_MORE + MORE_FOLLOWS.format(n=rest, s="s" if rest != 1 else "")
+def more_note(rest: int, after: str, pull: bool = False) -> str:
+    """The line that says *rest* stage-0 rules are left after rule *after*: pushed by the hook, or (*pull*) read with the named call."""
+    return MEMPM_MORE + (MORE_PULL if pull else MORE_PUSHED).format(n=rest, s="s" if rest != 1 else "", after=after)
+
+
+def printed_p(text: str) -> int | None:
+    """How many P entries the mempm block of *text* (a session start as it is printed) holds, or None when the text has no readable block."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines[:-1]):
+        if line.startswith("MEMPM (") and lines[i + 1].startswith('{"P":'):
+            try:
+                return len(json.loads(lines[i + 1])["P"])
+            except (ValueError, KeyError, TypeError):
+                return None
+    return None
 _CUT_WORDS = {"P": "rules", "X": "mistakes", "M": "memories"}
 _CUT_CALLS = {"P": "`shapa row list R`", "X": "`shapa row list I`", "M": "`shapa row list M`"}
 _CUT_COUNT = re.compile(r"(\d{1,6}) (?:rules|mistakes|memories) \(([PXM])\)")
@@ -545,7 +566,7 @@ LEVEL_NAMES, LEVEL_POINTER = 2, 3
 
 
 def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stage: int = 0,
-                  reload: str = "", skills: list[str] | None = None, hook_cap: int | None = None) -> str:
+                  reload: str = "", skills: list[str] | None = None, hook_cap: int | None = None, pull: bool = False) -> str:
     """The default session start: the precedence sentence, each wiki scope's northstar, then its (up to
     three) fires, one line each, then the mempm block (the stage-0 rules, all of them, and the stage-0 memories
     as compact JSON: id, date and one masked line, never a body; every other rule loads on demand), the line
@@ -722,7 +743,8 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
     left_p = total_p - kept.get("P", 0)
     if has_mem and left_p > 0:
         cut_xm = {k: len(mem[k]) - kept.get(k, 0) + int((mem.get("cut") or {}).get(k, 0)) for k in ("X", "M")}
-        note = "\n".join(x for x in (cut_note({"P": 0, **cut_xm}), more_note(left_p)) if x)
+        last = mem["P"][kept["P"] - 1][0] if kept.get("P") else "R0"   # the cursor: the last rule this output printed
+        note = "\n".join(x for x in (cut_note({"P": 0, **cut_xm}), more_note(left_p, last, pull)) if x)
     room -= (len(block) + 1 if block else 0) + (len(note) + 1 if note else 0)
     _LOADED["all"] = list(mem.get("all") or [])
     if block:
@@ -790,7 +812,7 @@ def build_reload_more(wiki_roots: list[WikiRoot], after: str, trigger: str, budg
         taken = 1
     left = len(entries) - taken
     over = (mem.get("cut") or {}).get("P", 0)
-    parts = [lead, block, more_note(left) if left else (cut_note({"P": over}) if over else "")]
+    parts = [lead, block, more_note(left, entries[taken - 1][0], pull=True) if left else (cut_note({"P": over}) if over else "")]
     shown = [(w, i, e[2]) for (w, i), e in zip(src[:taken], entries[:taken])]
     return "\n\n".join(p for p in parts if p), shown
 
@@ -957,6 +979,17 @@ def main(argv: list[str] | None = None) -> None:
     except Exception:
         roots = []
 
+    # One line when the global or cwd wiki's format marker is behind this shapa (shapa-backend-spec.md section 11) - marker-only, so it
+    # stays cheap. It is known BEFORE the build, so the build leaves room for it: a line added after the build must never push a stage-0
+    # rule over the hook cap, where the wrapper would cut it after the session had been told it was delivered.
+    try:
+        notice = registry.behind_notice(roots)
+    except Exception:
+        notice = ""
+    if len(notice) > NOTICE_MAX:
+        notice = notice[:NOTICE_MAX - 1] + "…"
+    from shapa import hookcap
+
     t0 = time.perf_counter()
     text = ""
     if source == "compact" and not args.full and os.environ.get("SHAPA_RELOAD") != "0":
@@ -969,19 +1002,20 @@ def main(argv: list[str] | None = None) -> None:
     reloaded = bool(text)
     if not text:
         try:
-            text = build_context(start=start, budget=args.budget, full=args.full, stage=args.stage)
+            # the focused start (the default) leaves room for the notice; the old overview (--full) keeps the budget it was asked for
+            room = args.budget if args.full else min(args.budget, hookcap.HOOK_CAP - 200 - (len(notice) + 1 if notice else 0))
+            text = build_context(start=start, budget=room, full=args.full, stage=args.stage)
         except Exception:
             text = ""  # never block session start
     elapsed_ms = (time.perf_counter() - t0) * 1000
 
-    # One line when the global or cwd wiki's format marker is behind this
-    # shapa (shapa-backend-spec.md §11) - marker-only, so it stays cheap.
-    try:
-        notice = registry.behind_notice(roots)
-    except Exception:
-        notice = ""
     if notice:
         text = f"{text}\n{notice}" if text else notice
+    if not args.full:
+        try:
+            text = hookcap.cap(text)   # the final text, so what is marked delivered below is what is printed
+        except Exception:
+            pass
 
     try:
         registry.register(roots, via="bootstrap")
@@ -1005,6 +1039,13 @@ def main(argv: list[str] | None = None) -> None:
             from shapa import reload
 
             reload.note_start(roots, session, source or "startup", text)
+        except Exception:
+            pass
+    elif reloaded and session:
+        try:  # the reload marked what it built; a cap that cut a rule after that takes the mark back
+            from shapa import reload
+
+            reload.note_final(roots, session, text)
         except Exception:
             pass
 

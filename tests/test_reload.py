@@ -116,15 +116,15 @@ def test_a_reload_over_its_budget_says_the_rest_follows_cuts_none_and_the_pages_
     assert len(built.text) <= reload.BUDGET
     assert "MEMPM CUT" not in built.text
     assert len(built.refs) < 41
-    found = re.search(r"^MEMPM MORE: (\d+) more stage-0 rules follow on your next calls, sent unasked: nothing to call\.$", built.text, re.M)
-    assert found and int(found.group(1)) == 41 - len(built.refs)         # a notice, not a call the agent has to make
-    assert "reload show" not in built.text
+    found = re.search(r"^MEMPM MORE: (\d+) more stage-0 rules follow: the shapa hook sends them .*`reload` \{after: \"(R\d+)\"\}", built.text, re.M)
+    assert found and int(found.group(1)) == 41 - len(built.refs)         # pushed where a hook runs; the pull is named where none does
+    assert found.group(2) == _ids(built.text)[-1]
     pages, last = [built.text], _ids(built.text)[-1]
     for _ in range(10):                          # `shapa reload show --after` still reads a page by hand
         nxt = reload.more(str(world.repo), last, trigger="compact")
         if nxt is None:
             break
-        assert len(nxt.text) <= reload.BUDGET and "MEMPM CUT" not in nxt.text
+        assert len(nxt.text) <= reload.TOOL_BUDGET and "MEMPM CUT" not in nxt.text
         pages.append(nxt.text)
         last = _ids(nxt.text)[-1]
     assert len(pages) > 1 and "MEMPM MORE" not in pages[-1]

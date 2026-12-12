@@ -128,6 +128,10 @@ const COLUMNS: string[] = [
   `ALTER TABLE device_sessions ADD COLUMN scopes TEXT NOT NULL DEFAULT '[]'`,
   // The stage-0 rules (`wiki/id@rev`) a delivery that was cut carried, so the rest is offered without repeating them.
   `ALTER TABLE device_sessions ADD COLUMN carried TEXT NOT NULL DEFAULT '[]'`,
+  // The stage-0 delivery's cursor (sessions.ts): the rule number the last page ended at, and the digest the drain started under. `carried`
+  // above is no longer read (a list of refs cannot be bounded, and a stage 0 of any size has no room for one); the column stays, additive only.
+  `ALTER TABLE device_sessions ADD COLUMN cursor INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE device_sessions ADD COLUMN drain TEXT NOT NULL DEFAULT ''`,
 ];
 /** Meta key: set once the devices stored before verification existed were graded (see `gradeOnce`). */
 export const VERIFY_KEY = "verify_v1";

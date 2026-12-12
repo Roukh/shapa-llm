@@ -27,7 +27,7 @@ async function baseline(name = "grok-bot") {
 /** The tests share one store, so each starts from an empty baseline: every stage-0 rule an earlier test made is deleted. */
 async function clearStageZero(token: string) {
   const left = await sql((s) => s.exec(`SELECT id FROM record_tags WHERE wiki = 'global' AND tag = 'stage:0' AND kind = 'R'`).toArray().map((r) => String(r["id"])));
-  if (left.length) expect((await sync(token, "global", { ops: left.map((id) => del(id, TS, "2026-06-01T00:00:00Z")) })).status).toBe(200);
+  for (let at = 0; at < left.length; at += 200) expect((await sync(token, "global", { ops: left.slice(at, at + 200).map((id) => del(id, TS, "2026-06-01T00:00:00Z")) })).status).toBe(200);
 }
 /** The operator's device and the global wiki holding one stage-0 rule, A. */
 async function world() {
@@ -354,7 +354,7 @@ describe("bot freshness: what the server can and cannot see of a compaction (J34
 // A full baseline: the 6,000-character budget the Reach contract names, as 36 rules of 150 characters. The freshness block has room for
 // all of them, and a delivery that was cut is never marked delivered (B1).
 const FILLER = "keep the stated scope and report each change with its file and line number so the operator can check the work quickly and fully. ";
-const longRule = (k: number, i: number) => `Baseline rule ${k}-${String(i).padStart(2, "0")}: ${FILLER}`.slice(0, 150).trimEnd();
+const longRule = (k: number, i: number) => `Baseline rule ${k}-${String(i).padStart(4, "0")}: ${FILLER}`.slice(0, 150).trimEnd();
 const FULL = 36;
 async function fullWorld(count = FULL) {
   const operator = await mintAll(`operator-${++n}`);
@@ -365,9 +365,9 @@ async function fullWorld(count = FULL) {
   const ops: unknown[] = [];
   for (let i = 0; i < count; i++) {
     texts.push(longRule(k, i));
-    ops.push(put(row(`R${9000 + k * 100 + i}`, texts[i]!, { tags: ["stage:0"] })));
+    ops.push(put(row(`R${9000 + k * 1200 + i}`, texts[i]!, { tags: ["stage:0"] })));
   }
-  expect((await sync(operator.token, "global", { ops })).status).toBe(200);
+  for (let at = 0; at < ops.length; at += 200) expect((await sync(operator.token, "global", { ops: ops.slice(at, at + 200) })).status).toBe(200);
   return { operator, texts, k };
 }
 /** How many times each rule text appears across the given texts. */
@@ -457,6 +457,51 @@ describe("bot freshness: a cut delivery is never marked delivered (B1)", () => {
     const s = await start(bot.token);
     expect(s.text).not.toContain("MEMPM CUT");
     expect(freshOf(await read(bot.token))).toBeUndefined();
+  });
+});
+
+/** Read until a call carries nothing, at most `limit` calls; the blocks each carried. Throws when it is still being handed rules after `limit`. */
+async function drainAll(token: string, limit: number): Promise<string[]> {
+  const got: string[] = [];
+  for (let i = 0; i < limit; i++) {
+    const b = freshOf(await read(token));
+    if (b === undefined) return got;
+    got.push(b);
+  }
+  throw new Error(`still carrying blocks after ${limit} calls (${got.length} blocks)`);
+}
+
+// Review of PR 65, B1: the hand-over of a stage 0 larger than one delivery is a cursor, not a list of refs and not a row limit, so it finishes
+// in as many calls as it has pages, whatever the count, and every rule arrives once.
+describe("bot freshness: a stage 0 of any size is handed over by a cursor in as many calls as it has pages (B1)", () => {
+  for (const count of [200, 400, 1000]) {
+    it(`${count} rules: the start and the calls after it carry every rule once, each block within the cap, in no more calls than pages`, async () => {
+      const { texts } = await fullWorld(count);
+      const bot = await baseline();
+      const s = await start(bot.token);
+      expect(s.text).toContain("MEMPM MORE");
+      const rest = await drainAll(bot.token, 80);
+      for (const b of rest) expect(b.length).toBeLessThanOrEqual(8000);
+      expect(tally(texts, [s.text, ...rest])).toEqual(texts.map(() => 1)); // every rule, none twice, none missing
+      const perPage = Math.floor((8000 - 3600) / (texts[0]!.length + 31)); // a block is the rules and about 3,600 characters of fixed lines
+      expect(rest.length).toBeLessThanOrEqual(Math.ceil(count / perPage) + 1);
+      expect(freshOf(await read(bot.token))).toBeUndefined(); // and it stays finished
+    });
+  }
+
+  it("a stage 0 that changes while it is being handed over starts again from the first rule, and still ends complete", async () => {
+    const { operator, texts, k } = await fullWorld(200);
+    const bot = await baseline();
+    const s = await start(bot.token);
+    const first = freshOf(await read(bot.token))!;
+    expect(first).toMatch(/^RELOAD \(rest\)/);
+    const late = `Late baseline rule ${k}: report each change with its file and line number.`;
+    expect((await sync(operator.token, "global", { ops: [put(row(`R${9000 + k * 1200 + 500}`, late, { tags: ["stage:0"] }))] })).status).toBe(200);
+    const rest = await drainAll(bot.token, 80);
+    expect(rest[0]).toMatch(/^RELOAD \(rules\)/); // the digest changed: the hand-over began again
+    const all = [s.text, first, ...rest];
+    for (const t of [...texts, late]) expect(all.some((b) => b.includes(t)), t).toBe(true);
+    expect(rest.some((b) => b.includes(late))).toBe(true);
   });
 });
 

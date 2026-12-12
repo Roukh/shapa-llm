@@ -62,6 +62,8 @@ interface ActNote {
   composed?: Composed;
   /** A later page of a start that is already open: it is no new session. */
   continued?: boolean;
+  /** The rule number an asked reload page continues after (`after: "R12"` is 12): where that page starts in stage 0. */
+  after?: number;
 }
 
 /** What the first transaction of a code check counted, so the check can take it back. */
@@ -270,15 +272,16 @@ export class ShapaStore extends DurableObject<Env> {
         const now = Date.now();
         if (tool === "session_start" && note.continued) {
           // A later page of a start that is already open: the session, its skill match and its scopes stay. A page of an asked reload carries
-          // more of stage 0, which is added to what the session holds; a page of a full or segment start carries no stage 0.
+          // more of stage 0, which moves the session's cursor on when it continues what the session holds; a page of a full or segment start
+          // carries no stage 0.
           const live = this.sessions.live(d.id, now);
           const s = live ?? this.sessions.open(d.id, now);
           session = s.id;
-          if (note.composed) this.settle(d.id, stageZeroDigest(repo), s.carried, note.composed);
+          if (note.composed) this.settle(d.id, stageZeroDigest(repo), note.composed, note.after ?? 0);
         } else if (tool === "session_start") {
           session = this.sessions.open(d.id, now).id;
-          // The start is the delivery, but only the part of it that was not cut: a cut start leaves the rest owed.
-          if (note.composed) this.settle(d.id, stageZeroDigest(repo), [], note.composed);
+          // The start is the delivery, but only the part of it that was not cut: a cut start leaves the rest owed from its cursor.
+          if (note.composed) this.settle(d.id, stageZeroDigest(repo), note.composed, 0);
         } else {
           if (tool === "skill_match") session = this.sessions.matched(d.id, now).id;
           // Only an MCP call can carry the block (a REST reply has nowhere to put it), so only one may spend it.
@@ -302,14 +305,17 @@ export class ShapaStore extends DurableObject<Env> {
     const live = this.sessions.live(d.id, now);
     const s = live ?? this.sessions.open(d.id, now);
     if (s.stage0 === digest) return undefined;
-    const why = live ? (s.carried.length ? "rest" : "rules") : "start";
-    const r = run(() => composeInstructions(repo, d, { budget: FRESH_BUDGET, reload: why, gate: true, scopes: s.scopes, skip: new Set(s.carried) }));
+    // A hand-over in progress under this very digest continues after its cursor; any other owed call (a new session, stage 0 changed) starts at the first rule.
+    const resuming = live !== null && s.drain === digest && s.cursor > 0;
+    const why = !live ? "start" : resuming ? "rest" : "rules";
+    const past = resuming ? s.cursor : 0;
+    const r = run(() => composeInstructions(repo, d, { budget: FRESH_BUDGET, reload: why, gate: true, scopes: s.scopes, past }));
     if (!r.ok) return undefined; // a device that cannot read is owed nothing it could be shown
-    this.settle(d.id, digest, s.carried, r.value);
+    this.settle(d.id, digest, r.value, past);
     this.logReload(d, meta, why, "", r.value);
     // The delivery is marked now, so a batch of calls carries it once, and handed back with the way to take it back: the MCP layer calls
     // `undoDelivery` when the block does not go out with a successful result, so a tool that fails after its store call spends nothing (J344).
-    const undo = this.sessions.mark(d.id, s.id, { stage0: s.stage0, carried: s.carried });
+    const undo = this.sessions.mark(d.id, s.id, { stage0: s.stage0, cursor: s.cursor, drain: s.drain });
     return undo ? { text: r.value.text, undo } : undefined;
   }
 
@@ -322,10 +328,13 @@ export class ShapaStore extends DurableObject<Env> {
     return { ok: true, value: true };
   }
 
-  /** Account for a delivery: all of stage 0 is held (mark the digest), or part of it is and the carried rules are kept for the rest. */
-  private settle(device: string, digest: string, before: string[], out: Composed): void {
-    if (out.cut === 0) this.sessions.delivered(device, digest);
-    else this.sessions.carriedSome(device, [...before, ...out.loaded]);
+  /** Account for a delivery that started after rule number `from`: all of stage 0 is held (mark the digest), or part of it is and the cursor
+   *  says where the next delivery starts. A delivery that does not start where the session's hand-over stands (an asked page past a gap) moves
+   *  nothing, so no rule is ever marked held that was not carried. */
+  private settle(device: string, digest: string, out: Composed, from: number): void {
+    if (out.cut === 0 && from === 0) this.sessions.delivered(device, digest);
+    else if (out.cut === 0) this.sessions.finish(device, digest, from);
+    else this.sessions.drained(device, digest, out.cursor, from);
   }
 
   /** One reload event for the owner (`shapa remote events`): which device, why, and every rule it carried with its revision. A device that
@@ -798,6 +807,7 @@ export class ShapaStore extends DurableObject<Env> {
         ? composeSegment(repo, d, { ...(opts.wiki ? { wiki: opts.wiki } : {}), ...(opts.role ? { role: opts.role } : {}), ...(opts.service ? { service: opts.service } : {}), budget: opts.budget, page: opts.page ?? 1, gate: gated })
         : composeInstructions(repo, d, { ...opts, gate: gated, ...(scopes ? { scopes } : {}) });
       note.continued = continued;
+      if (opts.after !== undefined) note.after = Number(opts.after.slice(1));
       // Only a start and a later page of an asked reload account for stage 0: the later pages of the others carry none.
       if (!continued || opts.after !== undefined) note.composed = out;
       if (opts.reload || (segment && !continued)) this.logReload(d, cred.meta ?? NO_META, opts.reload ?? "start", opts.wiki ?? "", out);

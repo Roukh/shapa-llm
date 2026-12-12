@@ -117,11 +117,11 @@ def test_the_hook_cap_adds_to_the_note_the_build_wrote_and_keeps_it(central):
     g.close()
     built = ctx(central)                         # the build already kept what fits and said the rest follows
     assert more_of(built) == 60 - len(mempm(built)["P"]) > 0 and bootstrap.MEMPM_CUT not in built
-    capped = hookcap.cap(built, 6500)             # the guarantee, reached only when a build outgrows the cap: it cuts and says so
-    left = bootstrap.parse_cut(note_of(capped))
-    assert len(capped) <= 6500 and left["P"] == len(mempm(built)["P"]) - len(mempm(capped)["P"]) > 0
-    again = hookcap.cap(capped, 6000)                     # a second trim adds to the first one's counts
-    assert bootstrap.parse_cut(note_of(again))["P"] == len(mempm(built)["P"]) - len(mempm(again)["P"]) > left["P"]
+    capped = hookcap.cap(built, 6500)             # the guarantee, reached only when a build outgrows the cap: it cuts, and the MORE line counts the rules
+    assert len(capped) <= 6500 and mempm(capped)["P"] and note_of(capped) == ""   # a stage-0 rule it took out is pushed later, so it is not "left out"
+    assert more_of(capped) == 60 - len(mempm(capped)["P"]) > more_of(built)
+    again = hookcap.cap(capped, 6000)                     # a second trim adds to the first one's count
+    assert more_of(again) == 60 - len(mempm(again)["P"]) > more_of(capped)
 
 
 def test_the_hook_cap_says_so_when_it_drops_the_block_whole_or_cannot_read_it():

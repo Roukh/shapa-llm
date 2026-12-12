@@ -64,7 +64,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from shapa import config, db, embed, metrics, skills, workflow
+from shapa import config, db, embed, injection, metrics, skills, workflow
 from shapa.ledger import CommandError, _subcommand_adder
 
 LEX_REPEAT, COS_REPEAT = 0.55, 0.85
@@ -188,9 +188,9 @@ _LABEL = re.compile(r"^(?:evidence|why|also)\s*:\s*", re.I)
 #: context, and that a skill version it files is only ever pending. The list is ``assets/injection-patterns.json``,
 #: shared with the hosted skill verifier (its `phrases`; `fragments` are this hint's alone); tests/test_parity.py
 #: holds the Worker's byte copy equal.
-INJECTION_PATH = Path(__file__).resolve().parent / "assets" / "injection-patterns.json"
-INJECTION: dict = json.loads(INJECTION_PATH.read_text(encoding="utf-8"))
-_HINT = re.compile("|".join(f"(?:{e['re']})" for part in ("phrases", "fragments") for e in INJECTION[part]), re.I)
+INJECTION_PATH = injection.PATH
+INJECTION: dict = injection.DATA
+_HINT = injection.HINT
 
 
 def inert(text: str) -> str:
@@ -1198,6 +1198,8 @@ def apply(cwd, issue_id: str, principle: str, *, scope: str = "global", into: st
         explicit0 = stage is not None and str(stage).strip() == "0"
         if explicit0 and (target.label != "global" or skill_name is not None):
             raise db.LedgerError("stage 0 is the global wiki's baseline: file the principle in the global wiki (--scope global), or leave --stage out")
+        if explicit0 and injection.phrase(principle):
+            raise db.LedgerError(db.STAGE0_INSTRUCTION_REFUSAL)
         res = _apply_rule(ss, target, home, row, principle, text, why, serve, rule_id, new, skill_name, now, emb,
                          list(distinct_from or ()), supersedes=list(supersedes or ()), project=pkey)
         res["warnings"] = warnings
@@ -1235,6 +1237,9 @@ def _place_stage(target: Scope, res: dict, principle: str, stage, skill_name, wa
         if target.label != "global" or skill_name is not None or res.get("action") != "created":
             return None
         if classify.score_standing(principle, vectors=False)[0] is None:
+            return None
+        if injection.phrase(principle):
+            warnings.append("stage 0 was not chosen: " + db.STAGE0_INSTRUCTION_REFUSAL + "; the principle is filed on demand")
             return None
     conn = target.conn()
     try:

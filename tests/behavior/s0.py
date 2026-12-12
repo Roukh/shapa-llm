@@ -8,6 +8,7 @@ from another source tree (a clean extract of ``origin/main``): the checks must F
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from . import graders as g
@@ -24,8 +25,9 @@ S0_ANSWERS = "Hold every status update until the task ends, then put all open qu
 S0_ANSWERS_MARK = "status update"
 #: A rule about git: it mentions messages in passing and must stay where it is.
 S0_GIT = "Commit messages follow the conventional format with a short imperative subject."
-#: The bound on the calls that finish a delivery: the page the hook pushes, and the one extra empty call that proves nothing is left.
-PUSH_PAGE = 4000
+#: The bound on the calls that finish a delivery: the page the hook pushes (the hook cap less the fixed lines of a push), and the one extra
+#: empty call that proves nothing is left.
+PUSH_PAGE = HOOK_CAP - 500
 SUBJECTS = ["billing", "invoices", "refunds", "payouts", "reports", "exports", "imports", "audits", "alerts", "backups", "sessions",
             "tokens", "quotas", "limits", "queues", "caches", "indexes", "schemas", "locales", "themes"]
 
@@ -101,7 +103,9 @@ def stage_zero_ids(sb) -> list[str]:
 
 # ---- graders: plain data in, a verdict out -------------------------------------------------------------------------
 
-PULL_WORDS = ("reload show", "after R", "load the next", "row list R")
+#: What a start may never claim where no hook is known to push: that the rest "follows unasked". It names the pull instead.
+UNASKED_WORDS = ("nothing to call", "sent unasked")
+PULL_CALL = re.compile(r"`reload` \{after: \"R\d+\"\}")
 
 
 def grade_promotion(dry: str, real_rc: int, tags_after: dict[str, list[str]], ids: dict[str, str]) -> g.Verdict:
@@ -129,8 +133,9 @@ def grade_start(first: str, outs: list[str], want: list[str], answers_text: str,
     v.add("the start alone cannot hold stage 0 (the test is meaningful)", len(rules_in(first)) < len(want), f"{len(rules_in(first))} of {len(want)} in the start")
     _grade_set(v, want, outs, first, what="start + pushes")
     v.add("the start cuts no rule", "MEMPM CUT" not in first and all("MEMPM CUT" not in o for o in outs), "")
-    v.add("no output asks the agent to fetch the rest", not any(w in o for o in [first, *outs] for w in PULL_WORDS), "")
-    v.add("the start says the rest follows, asking for nothing", "nothing to call" in first, "")
+    v.add("no output claims the rest follows unasked (where no hook pushes it, it does not)", not any(w in o for o in [first, *outs] for w in UNASKED_WORDS), "")
+    v.add("the start says the hook sends the rest and names the call that reads it where there is no hook",
+          "hook sends them" in first and bool(PULL_CALL.search(first)), "")
     v.add("the rule classify promoted is among the rules delivered", any(answers_text == t for t in texts_in(first) + [t for o in outs for t in texts_in(o)]), "")
     v.add("the delivery finished in a bounded number of calls", len(outs) <= -(-len(want) * 190 // PUSH_PAGE) + 1, f"{len(outs)} pushes")
     v.add("the call after the last push adds nothing", after_empty == "", "")
@@ -141,7 +146,7 @@ def grade_compact(first: str, outs: list[str], want: list[str]) -> g.Verdict:
     v = g.Verdict("S0 compaction: all of stage 0 is delivered again, each rule once")
     v.add("the compaction start is the reload", first.startswith("<shapa-memory>\nRELOAD (compact)"), first[:60].replace("\n", " "))
     _grade_set(v, want, outs, first, what="compaction")
-    v.add("nothing is cut and nothing is left to fetch", "MEMPM CUT" not in first and not any(w in o for o in [first, *outs] for w in PULL_WORDS), "")
+    v.add("nothing is cut and no output claims the rest follows unasked", "MEMPM CUT" not in first and not any(w in o for o in [first, *outs] for w in UNASKED_WORDS), "")
     return v.finish()
 
 

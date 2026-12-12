@@ -60,7 +60,7 @@ def test_a_stage_zero_rule_is_refused_in_a_repo_wiki_and_with_personal_data_and_
     assert "error" in pii and "jane.roe" not in pii["error"]
     saved = []
     size = 0
-    for i in range(60):
+    for i in range(db.AGENT_STAGE0_PER_HOUR):
         summary = "Fill " + " ".join(f"q{i}z{j}" for j in range(22))
         # Synthetic filler rules are cosine-near under semantic recall, so each one claims it is distinct from the
         # earlier ones (the save tool's contract).
@@ -69,8 +69,11 @@ def test_a_stage_zero_rule_is_refused_in_a_repo_wiki_and_with_personal_data_and_
         assert "error" not in out, out
         saved.append(out["id"])
         size += len(summary)
-    # stage 0 is not limited (operator, 2026-12-12): sixty rules, far over the old 6,000-character baseline, were all stored
-    assert size > 6000 and len(saved) == 60
+    # stage 0 has no size cap (operator, 2026-12-12); an agent's writes to it are bounded by rate, not size: the next rule in the hour is refused
+    assert len(saved) == db.AGENT_STAGE0_PER_HOUR
+    late = call("save", {"scope": "global", "type": "rule", "summary": "Fill " + " ".join(f"q99z{j}" for j in range(22)), "body": "x",
+                         "tags": ["stage:0"], "distinct_from": saved}, wikis)
+    assert "error" in late and "an hour" in late["error"]
     assert "id" in call("save", {"scope": "global", "type": "rule", "summary": "Plain rules cost nothing", "body": "x"}, wikis)
 
 

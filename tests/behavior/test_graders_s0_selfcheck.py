@@ -10,7 +10,8 @@ WANT = [f"R{i}" for i in range(1, 21)]
 
 def block(ids, *, more=0, head="<shapa-memory>"):
     p = json.dumps({"P": [[i, "2026-12-01", f"rule {i}"] for i in ids], "X": [], "M": []}, separators=(",", ":"))
-    note = f"\nMEMPM MORE: {more} more stage-0 rules follow on your next calls, sent unasked: nothing to call." if more else ""
+    note = (f"\nMEMPM MORE: {more} more stage-0 rules follow: the shapa hook sends them with your next prompts and tool calls; where your harness "
+            f"has no such hook, load the next page with the MCP tool `reload` {{after: \"R8\"}} (shapa reload show --after R8).") if more else ""
     return f"{head}\nMEMPM (heading)\n{p}{note}\n</shapa-memory>"
 
 
@@ -24,7 +25,7 @@ def test_start_fails_on_a_missing_rule_a_repeat_a_cut_a_pull_line_or_an_oversize
     assert s0.grade_start(GOOD_FIRST, GOOD_PUSH[:1], WANT, ANSWERS, "").status == "fail"                      # a rule never delivered
     assert s0.grade_start(GOOD_FIRST, [*GOOD_PUSH, block(["R9"])], WANT, ANSWERS, "").status == "fail"         # one delivered twice
     assert s0.grade_start(GOOD_FIRST + "\nMEMPM CUT: left out 3 rules (P)", GOOD_PUSH, WANT, ANSWERS, "").status == "fail"
-    assert s0.grade_start(GOOD_FIRST + "\nload the next: `shapa reload show --after R8`", GOOD_PUSH, WANT, ANSWERS, "").status == "fail"
+    assert s0.grade_start(GOOD_FIRST + "\nMEMPM MORE: 3 more stage-0 rules follow on your next calls, sent unasked: nothing to call.", GOOD_PUSH, WANT, ANSWERS, "").status == "fail"
     assert s0.grade_start(block(WANT[:8], more=0), GOOD_PUSH, WANT, ANSWERS, "").status == "fail"              # no line that says the rest follows
     assert s0.grade_start(GOOD_FIRST, [GOOD_PUSH[0] + "x" * 9000, GOOD_PUSH[1]], WANT, ANSWERS, "").status == "fail"
     assert s0.grade_start(GOOD_FIRST, GOOD_PUSH, WANT, "a rule that never arrived", "").status == "fail"

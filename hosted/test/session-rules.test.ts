@@ -1,6 +1,6 @@
 import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { MEMPM_MAX, SKILL_GATE } from "../src/instructions.js";
+import { SKILL_GATE } from "../src/instructions.js";
 import { OWNER, env, put, rec, row, send, setup, sync, wiki } from "./helpers.js";
 import { mempmIn, sessionText } from "./mcp-helpers.js";
 
@@ -76,11 +76,11 @@ describe("session text: the stage-0 rules, all of them, and no other rule", () =
   it("counts a stage-0 rule the budget or the list's maximum leaves out, never silent", async () => {
     const { token } = await setup();
     await wiki(token, "global", "global");
-    const n = MEMPM_MAX.P + 20;
+    const n = 700; // more than the start's budget can print: what it reads is the rules that could fill it, the rest is counted
     await batches(token, "global", Array.from({ length: n }, (_, i) => ruleRow(`R${19600 + i}`, `Tiny ${i}.`, ["stage:0"])));
     const text = await sessionText(token);
     const shown = mempmIn(text).P.length;
-    expect(shown).toBeLessThanOrEqual(MEMPM_MAX.P);
+    expect(shown).toBeLessThan(n);
     const m = /left out (\d+)(\+?) rules \(P\)/.exec(text.split("\n").find((l) => l.startsWith("MEMPM CUT:")) ?? "");
     expect(m, text.slice(-300)).not.toBeNull();
     expect(Number(m![1]) + shown).toBeGreaterThanOrEqual(n);          // every stage-0 rule is shown or counted

@@ -1275,13 +1275,15 @@ TOOLS: list[dict[str, Any]] = [
             "Load the operator's standing rules again: call this at the start of every new task and after any "
             "compaction or summarising of your context. Returns the northstar and fires, the stage-0 rules, the "
             "principles, this repo's rules and its project's rules, and the names of the skills the `text` "
-            "matches (invoke each). Lean, and every call is logged with the rule revisions it returned."
+            "matches (invoke each). Lean, and every call is logged with the rule revisions it returned. The stage-0 rules "
+            "come in pages: when a page ends with a MEMPM MORE line, call this tool again with `after` set to the rule id "
+            "that line names, until a page has no such line (a harness with the shapa hook is also sent the rest unasked)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {"text": {"type": "string", "description": "the task, in a sentence or two (for the skills)"},
                            "session": {"type": "string", "description": "your session or conversation id, if you know it"},
-                           "after": {"type": "string", "description": "the next page of the stage-0 rules: the rule id a MEMPM MORE line names"},
+                           "after": {"type": "string", "description": "the next page of the stage-0 rules: the rule id the MEMPM MORE line of the page before names"},
                            "root": {"type": "string"}},
         },
     },

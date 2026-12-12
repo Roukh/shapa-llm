@@ -26,6 +26,7 @@ import { Repo, stampAfter, toNormalized, toWire, type Stored } from "./repo.js";
 import { lessonFromRow } from "./skills.js";
 import { workflowLessonFromRow } from "./workflows.js";
 import { agentEditSkill } from "./skilledit.js";
+import { injectionIn } from "./skillverify.js";
 import { OWNER_TAGS, RESEARCH_MARKER_NOTICE, hasBaseline, isResearchNote, projectKeyOf, withoutMarker } from "./tags.js";
 
 /** A memory, rule or issue that names a skill or a workflow files a pending new version of each (never activates; a device that is an agent files none). */
@@ -134,6 +135,13 @@ const SUPERSEDE_REF = /^(?:([^/]{1,64})\/)?(R[1-9]\d{0,8})$/;
  *  three rules into one is four. What it replaced stays in the tombstone (`was`) and in the new rule's evidence. */
 export const MAX_BASELINE_SUPERSEDES = 3;
 export const AGENT_BASELINE_PER_HOUR = 12;
+/** What an agent device is told when the text of a stage-0 rule holds an instruction-like phrase (`injection-patterns.json`, the list the
+ *  skill verifier and the local engine read: `db.STAGE0_INSTRUCTION_REFUSAL`). Stage 0 reaches every session as the operator's standing rules,
+ *  so an agent may not put such text there; the operator's own device token and CLI are exempt. */
+export const STAGE0_INSTRUCTION_REFUSAL = "stage 0 reaches every session as the operator's standing rules, and this text holds an instruction-like phrase (ignore what came before, a system prompt, new instructions): an agent device may not put it there; file it without stage 0, or ask the operator to stage it";
+function agentStageZeroText(d: Device, ...texts: string[]): void {
+  if (isAgent(d) && injectionIn(texts.join("\n")) !== null) fail("invalid", STAGE0_INSTRUCTION_REFUSAL);
+}
 
 /** The rules a write replaces, all checked before anything is written (the local engine's `learn.plan_supersede`): rules of
  *  THIS wiki only (`R<n>` or `<wiki>/R<n>`), at most MAX_SUPERSEDES, each live and about the same subject as the new text
@@ -338,6 +346,7 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
   };
   // A rule an agent device puts at stage 0 is stored there: the agent that files a rule decides its stage, and stage 0 has no size cap.
   if (kind === "R" && hasBaseline(tags)) {
+    agentStageZeroText(d, String(data["summary"] ?? ""), String(data["body"] ?? ""));
     if (isAgent(d) && !olds.some((o) => hasBaseline(o.tags))) agentBaselineBudget(repo, d, 1);   // a supersede of stage 0 counted itself
   }
   const saved = repo.save(wiki, n, d.name, existing);
@@ -522,6 +531,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
     if ((nowSummary !== was || nowBody !== wasBody) && !sameSubject(nowSummary !== was ? nowSummary : nowBody, was, wasBody)) {
       fail("invalid", `${rec.id} is baseline (stage 0): an edit keeps its subject and never turns it around or replaces it with another; the operator rewrites it`);
     }
+    agentStageZeroText(d, nowSummary, nowBody);
     agentBaselineBudget(repo, d, 1);
     if (rec.device === d.name && String(rec.updated) >= hourAgo()) {
       repo.raw.sql.exec(`INSERT INTO device_events (ts, device, event, detail) VALUES (?, ?, ?, ?)`, nowIso(), d.id, BASELINE_EDIT_EVENT, rec.id);

@@ -44,7 +44,7 @@ from pathlib import Path
 
 import threading
 
-from shapa import pii
+from shapa import injection, pii
 from shapa.redact import redact
 
 DB_FILENAME = "shapa.db"
@@ -1232,6 +1232,28 @@ def _identical_text_tags(conn: sqlite3.Connection, record_id: str, tags, privile
     return out
 
 
+#: What an agent writer may put into stage 0 (operator, 2026-12-12: stage 0 has no size cap, so an abuse guard that is not about size):
+#: no instruction-like phrase (``assets/injection-patterns.json``), and at most this many rules an hour, counted from the store like the
+#: Worker's ``AGENT_BASELINE_PER_HOUR`` (``hosted/src/ledger.ts``; tests/test_parity.py). The operator's CLI is exempt from both.
+AGENT_STAGE0_PER_HOUR = 12
+STAGE0_INSTRUCTION_REFUSAL = ("stage 0 reaches every session as the operator's standing rules, and this text holds an instruction-like "
+                              "phrase (ignore what came before, a system prompt, new instructions): an agent may not put it there; "
+                              "file it without stage 0, or ask the operator to stage it (`shapa stage set`)")
+
+
+def check_agent_stage0(conn: sqlite3.Connection, summary: str, body: str = "", *, now: datetime | None = None) -> None:
+    """Raise :class:`LedgerError` when an agent writer may not put this rule into stage 0: it holds an instruction-like phrase, or the
+    agent already put :data:`AGENT_STAGE0_PER_HOUR` rules there in the last hour (every rule an ``agent:`` source wrote, counted from the store)."""
+    if injection.phrase(f"{summary}\n{body}"):
+        raise LedgerError(STAGE0_INSTRUCTION_REFUSAL)
+    since = now_iso((now or datetime.now(timezone.utc)) - timedelta(hours=1))
+    n = conn.execute("SELECT COUNT(*) FROM mri m JOIN tags t ON t.id = m.id WHERE t.tag = ? AND m.kind = 'R' AND m.source LIKE ? AND m.created >= ?",
+                     (f"{STAGE_PREFIX}0", AGENT_SOURCE_PREFIX + "%", since)).fetchone()[0]
+    if n >= AGENT_STAGE0_PER_HOUR:
+        raise LedgerError(f"an agent may put {AGENT_STAGE0_PER_HOUR} rules an hour into stage 0, and {n} went in during the last hour: "
+                          "file this one without stage 0, or wait; the operator's CLI has no such limit")
+
+
 def add_row(conn: sqlite3.Connection, kind: str, summary: str, body: str = "", *,
             tags=(), about=(), alias: str | None = None, source: str = "",
             session: str = "", now: datetime | None = None,
@@ -1240,7 +1262,7 @@ def add_row(conn: sqlite3.Connection, kind: str, summary: str, body: str = "", *
     stored returns that row's id with ``created`` false (its tags and
     *about* links are still added). *privileged* is the local CLI: only it may
     store ``stage:0`` (anything else gets ``stage-proposed:0``), except that a
-    new RULE written with *agent_stage0* (the local MCP ``save``) keeps it, inside the budget."""
+    new RULE written with *agent_stage0* (the local MCP ``save``) keeps it (:func:`check_agent_stage0` bounds it)."""
     kind = kind.upper()
     if kind not in MRI_KINDS:
         raise LedgerError(f"row kind must be one of {MRI_KINDS}, got {kind!r}")
@@ -1264,6 +1286,8 @@ def add_row(conn: sqlite3.Connection, kind: str, summary: str, body: str = "", *
         else:
             if alias and conn.execute("SELECT 1 FROM mri WHERE alias = ?", (alias,)).fetchone():
                 raise LedgerError(f"alias {alias!r} already names a row")
+            if agent_stage0 and not privileged and kind == "R" and f"{STAGE_PREFIX}0" in (" ".join(str(t).split()) for t in tags):
+                check_agent_stage0(conn, summary, body, now=now)   # in the write, so two saves at once cannot both take the last place
             insert, drop = _guard_tags(conn, None, tags, letter=kind, privileged=privileged,
                                        agent_stage0=agent_stage0)
             row_id, created = _next_id(conn, kind), True

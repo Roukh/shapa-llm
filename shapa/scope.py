@@ -956,16 +956,17 @@ def hook(data: dict) -> str:
     out = scope_hook(data)
     if not isinstance(data, dict) or str(data.get("hook_event_name") or "") not in ("PreToolUse", "UserPromptSubmit"):
         return out
-    from shapa import baseline
+    from shapa import baseline, hookcap
 
-    pushed = baseline.push_for(data)
+    env = json.loads(out) if out else None
+    ctx = env["hookSpecificOutput"]["additionalContext"] if env else ""
+    # the push gets what the scoped load leaves of the hook cap, so the one context this call prints is never over it
+    pushed = baseline.push_for(data, hookcap.HOOK_CAP - len(ctx) - 1 if ctx else hookcap.HOOK_CAP)
     if not pushed:
         return out
-    event = str(data["hook_event_name"])
-    if not out:
-        return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": pushed}}) + "\n"
-    env = json.loads(out)
-    env["hookSpecificOutput"]["additionalContext"] = pushed + "\n" + env["hookSpecificOutput"]["additionalContext"]
+    if env is None:
+        return json.dumps({"hookSpecificOutput": {"hookEventName": str(data["hook_event_name"]), "additionalContext": pushed}}) + "\n"
+    env["hookSpecificOutput"]["additionalContext"] = pushed + "\n" + ctx
     return json.dumps(env) + "\n"
 
 

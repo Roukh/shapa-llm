@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import sys
 
 HOOK_CAP = 8000
@@ -62,6 +63,28 @@ def _trim_mempm(lines: list[str], limit: int) -> list[str]:
     others = len("\n".join(rest)) + 1              # the text without the block, one joint kept
     block, note, _ = bootstrap.mempm_section(mem, limit - others)
     return [*rest[:i], *(block.split("\n") if block else []), *([note] if note else []), *rest[i:]]
+
+
+_MORE_COUNT = re.compile(r"^MEMPM MORE: (\d+) more stage-0 rule")
+
+
+def _restate_more(lines: list[str], p_before: int | None, total: dict | None) -> list[str]:
+    """Stage-0 rules the trim took out of the block are not lost: the hook pushes them (``shapa.baseline``). So when the text carries a
+    ``MEMPM MORE`` line, its count and cursor are restated to include them, and they are not also counted as cut."""
+    from shapa import bootstrap
+
+    at = next((i for i, line in enumerate(lines) if _MORE_COUNT.match(line)), -1)
+    i = _mempm_at(lines)
+    if at < 0 or i < 0 or p_before is None:
+        return lines
+    entries = json.loads(lines[i + 1])["P"]
+    gone = p_before - len(entries)
+    if gone > 0:
+        lines = list(lines)
+        lines[at] = bootstrap.more_note(int(_MORE_COUNT.match(lines[at]).group(1)) + gone, entries[-1][0] if entries else "R0")
+    if total is not None:
+        total["P"] = len(entries)                 # the cut note never counts a rule that is pushed
+    return lines
 
 
 def _drop_lines(lines: list[str], limit: int) -> list[str]:
@@ -142,7 +165,10 @@ def cap(text: str, limit: int = HOOK_CAP) -> str:
     lines = text.split("\n")
     total = _totals(lines)
     try:
+        before = _mempm_at(lines)
+        p_before = len(json.loads(lines[before + 1])["P"]) if before >= 0 else None
         lines = _trim_mempm(lines, limit)
+        lines = _restate_more(lines, p_before, total)
     except Exception:
         total = None
         i = _mempm_at(lines)                       # a block that cannot be read goes whole, and says so
