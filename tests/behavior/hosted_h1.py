@@ -72,8 +72,9 @@ class Worker:
     ``XDG_CONFIG_HOME`` and ``HOME`` point into that directory because wrangler writes its logs and a registry
     there, and nothing of the machine's own wrangler login is read."""
 
-    def __init__(self, root: Path | None = None, gate: bool = True):
+    def __init__(self, root: Path | None = None, gate: bool = True, hosted: Path | None = None):
         self.gate = gate
+        self.hosted = Path(hosted) if hosted else HOSTED
         self.root = Path(root) if root else Path(tempfile.mkdtemp(prefix="shapa-h1-"))
         self.port = free_port()
         self.proc: subprocess.Popen | None = None
@@ -84,7 +85,7 @@ class Worker:
         return f"http://127.0.0.1:{self.port}"
 
     def __enter__(self) -> "Worker":
-        wrangler = HOSTED / "node_modules" / ".bin" / "wrangler"
+        wrangler = self.hosted / "node_modules" / ".bin" / "wrangler"
         if not wrangler.exists():
             raise H1Error("hosted/node_modules is missing: run `npm ci` in hosted/")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLOUDFLARE_", "WRANGLER_"))}
@@ -94,7 +95,7 @@ class Worker:
                "--persist-to", str(self.root / "state"), "--var", f"SHAPA_OWNER_KEY:{OWNER}",
                "--var", f"SHAPA_TOTP_KEY:{TOTP_KEY}", *([] if self.gate else ["--var", "SHAPA_SKILL_GATE:0"])]
         with open(self.log, "w", encoding="utf-8") as log:
-            self.proc = subprocess.Popen(cmd, cwd=str(HOSTED), env=env, stdout=log, stderr=subprocess.STDOUT,
+            self.proc = subprocess.Popen(cmd, cwd=str(self.hosted), env=env, stdout=log, stderr=subprocess.STDOUT,
                                          stdin=subprocess.DEVNULL, start_new_session=True)
         deadline = time.time() + 120
         while time.time() < deadline:

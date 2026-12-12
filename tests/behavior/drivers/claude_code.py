@@ -106,8 +106,8 @@ def connect_hooks(s: str, guard: bool) -> dict:
     return hooks
 
 
-def mcp_settings(sb: Sandbox, files_server: bool = False, extra: dict | None = None) -> dict:
-    servers = {"shapa": {"command": str(sb.launcher), "args": ["mcp"]}, **(extra or {})}
+def mcp_settings(sb: Sandbox, files_server: bool = False, extra: dict | None = None, local: bool = True) -> dict:
+    servers = {**({"shapa": {"command": str(sb.launcher), "args": ["mcp"]}} if local else {}), **(extra or {})}
     if files_server:  # the stand-in file tool of the guard test (drivers/fsmcp.py)
         servers["files"] = {"command": sys.executable, "args": [str(Path(__file__).with_name("fsmcp.py"))]}
     return {"mcpServers": servers}
@@ -127,12 +127,13 @@ def build_command(sb: Sandbox, *, prompt: str | None, model: str, max_turns: int
                   hooks: bool, harness_prompt_file: Path | None, stream_input: bool,
                   slash_commands: bool = False, guard: bool = False, extra_hooks: dict[str, list[str]] | None = None,
                   extra_allow: tuple[str, ...] = (), allowed: list[str] | None = None,
-                  disallowed: list[str] | None = None, gates: bool = False, mcp_extra: dict | None = None) -> list[str]:
-    """``mcp_extra`` adds MCP servers by name (the hosted Worker of H1), each allowed whole. ``allowed`` replaces the
+                  disallowed: list[str] | None = None, gates: bool = False, mcp_extra: dict | None = None,
+                  local_mcp: bool = True) -> list[str]:
+    """``local_mcp=False`` leaves the sandbox's own shapa MCP server out (a bot that holds the hosted one alone). ``mcp_extra`` adds MCP servers by name (the hosted Worker of H1), each allowed whole. ``allowed`` replaces the
     default allow list, ``extra_allow`` adds to whichever list is used, ``disallowed`` adds a deny list."""
     root = sb.root
     (root / "settings.json").write_text(json.dumps(hook_settings(sb, hooks, extra_hooks, guard, gates)), encoding="utf-8")
-    (root / "mcp.json").write_text(json.dumps(mcp_settings(sb, files_server=guard, extra=mcp_extra)), encoding="utf-8")
+    (root / "mcp.json").write_text(json.dumps(mcp_settings(sb, files_server=guard, extra=mcp_extra, local=local_mcp)), encoding="utf-8")
     allowed = [*(allowed if allowed is not None else [
         "Read", "Write", "Edit", "Glob", "Grep", "mcp__shapa", *(["mcp__files"] if guard else []),
         *(f"mcp__{n}" for n in (mcp_extra or {})), "Bash(shapa:*)", "Bash(git:*)", "Bash(python3:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(mkdir:*)",
@@ -180,8 +181,10 @@ def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, ou
                 max_budget: float = 1.5, timeout: int = 900, init_only: bool = False,
                 slash_commands: bool = False, guard: bool = False, extra_hooks: dict[str, list[str]] | None = None,
                 extra_allow: tuple[str, ...] = (), allowed: list[str] | None = None,
-                disallowed: list[str] | None = None, gates: bool = False, mcp_extra: dict | None = None) -> Run:
-    """Run one session: the first prompt, then each further prompt after the previous turn's result."""
+                disallowed: list[str] | None = None, gates: bool = False, mcp_extra: dict | None = None,
+                between=None, local_mcp: bool = True) -> Run:
+    """Run one session: the first prompt, then each further prompt after the previous turn's result. *between* is called with the
+    number of turns finished, after each turn's result and before the next prompt is sent (the harness changes the world there)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if init_only:
         model = WIRING_MODEL  # the session starts and its hooks run; the first API call fails, billing nothing
@@ -192,7 +195,7 @@ def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, ou
     cmd = build_command(sb, prompt=prompts[0] if prompts else None, model=model, max_turns=max_turns,
                         max_budget=max_budget, hooks=hooks, harness_prompt_file=hp, stream_input=multi,
                         slash_commands=slash_commands, guard=guard, extra_hooks=extra_hooks, extra_allow=extra_allow,
-                        allowed=allowed, disallowed=disallowed, gates=gates, mcp_extra=mcp_extra)
+                        allowed=allowed, disallowed=disallowed, gates=gates, mcp_extra=mcp_extra, local_mcp=local_mcp)
     started = time.time()
     with open(err_path, "w", encoding="utf-8") as err:
         proc = subprocess.Popen(cmd, cwd=str(sb.project_dir(project)), env=session_env(sb), stdin=subprocess.PIPE,
@@ -223,6 +226,8 @@ def run_session(sb: Sandbox, project: str, prompts: list[str], *, label: str, ou
                         break
                     if ev.get("type") == "result":
                         turns_done += 1
+                        if between is not None:
+                            between(turns_done)
                         if multi and pending:
                             proc.stdin.write(_user_line(pending.pop(0)))
                             proc.stdin.flush()
@@ -262,7 +267,8 @@ def parse_stream(events: list[dict]) -> Run:
         elif t == "assistant":
             for b in (ev.get("message") or {}).get("content") or []:
                 if b.get("type") == "tool_use":
-                    c = Call(seq=seq, id=b.get("id", ""), name=b.get("name", ""), input=b.get("input") or {})
+                    c = Call(seq=seq, id=b.get("id", ""), name=b.get("name", ""), input=b.get("input") or {},
+                             parent=ev.get("parent_tool_use_id") or "")
                     run.calls.append(c)
                     by_id[c.id] = c
                     seq += 1

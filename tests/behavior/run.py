@@ -12,6 +12,10 @@
                                                                       # through the proxy (two blank sessions per run)
     python3 -m tests.behavior.run t7 | replay-t7 [--runs 3 --require-identical] [--code DIR]   # F45: scopes, skills, update
     python3 -m tests.behavior.run replay-s1 [--runs 3 --require-identical] [--code DIR]   # F46: orchestrator and subagent starts, the guard
+    python3 -m tests.behavior.run j276 | replay-j276 [--runs 3 --require-identical] [--code DIR]   # F45: T7 plus a service entry loads its full set
+    python3 -m tests.behavior.run j321 | replay-j321 [--runs 3 --require-identical] [--code DIR]   # F45: orchestrator plus two subagents
+    python3 -m tests.behavior.run j342 | replay-j342 [--runs 3 --require-identical] [--code DIR]   # F45: a hosted bot that compresses
+    python3 -m tests.behavior.run f45-live --runs 3 --require-identical --max-sessions 30         # the three live Claude Code legs
     python3 -m tests.behavior.run c1 | replay-c1 [--runs 3 --require-identical]   # F40: shapa connect (live | command replayed)
     python3 -m tests.behavior.run h1 | replay-h1 [--runs 3 --require-identical]   # F44: hosted gates against a local Worker
     python3 -m tests.behavior.run report                       # parity report over every recorded result (T5)
@@ -235,8 +239,11 @@ def cmd_manual(args) -> int:
     """Grok Bots and Cursor: prepare the sandbox and prompts, then grade the exported evidence. Never runs an agent."""
     from .drivers import manual
     if not args.test or not args.out:
-        sys.exit("--test t1|t2|t3|t4|t7 and --out DIR are required")
+        sys.exit("--test t1|t2|t3|t4|t7|j276|j321|j342 and --out DIR are required")
     out = Path(args.out)
+    if args.cmd == "manual-push":
+        from . import manual_f45
+        return manual_f45.push(args)
     if args.cmd == "manual-prepare":
         manual.prepare(args.test, args.driver, out)
         return 0
@@ -244,7 +251,7 @@ def cmd_manual(args) -> int:
         manual.snapshot_mid(args.test, args.driver, out)
         return 0
     logs = dict(kv.split("=", 1) for kv in args.run_log)
-    for v in manual.grade(args.test, args.driver, out, logs):
+    for n, v in enumerate(manual.grade(args.test, args.driver, out, logs), 1):
         mark = {"pass": "PASS", "fail": "FAIL", "blocked": "BLOCKED"}[v.status]
         print(f"[{mark}] {v.test} ({args.driver})")
         for c in v.checks:
@@ -253,7 +260,7 @@ def cmd_manual(args) -> int:
         res = {"test": v.test, "driver": args.driver, "label": f"{args.driver}-{args.test}", "status": v.status,
                "note": v.note, "degraded": [], "checks": [c.__dict__ for c in v.checks], "evidence": v.evidence,
                "cost_usd": None, "session": "", "model": "", "stream": "", "seconds": 0, "extra": {"manual": True}}
-        (args.results / f"{args.driver}-{v.test.split()[0].lower()}-{v.test.split()[1].lower()}.json").write_text(json.dumps(res, indent=1))
+        (args.results / f"{args.driver}-{args.test}-{n}.json").write_text(json.dumps(res, indent=1))
         if args.log_shapa:
             log_to_shapa(res)
     return 0
@@ -1026,6 +1033,22 @@ def cmd_t7(args) -> int:
     return t7.live(args, new_sandbox, run_one, record)
 
 
+def cmd_f45(args) -> int:
+    """The F45 scenarios (J276, J321, J342): replayed hook, CLI and hosted MCP commands, the live Claude Code legs, and the runner."""
+    from . import f45
+    fns = {"replay-j276": lambda: f45.replay_j276(args, new_sandbox, record), "j276": lambda: f45.live_j276(args, new_sandbox, run_one, record),
+           "replay-j321": lambda: f45.replay_j321(args, new_sandbox, record), "j321": lambda: f45.live_j321(args, new_sandbox, run_one, record),
+           "replay-j342": lambda: f45.replay_j342(args, new_sandbox, record), "j342": lambda: f45.live_j342(args, new_sandbox, run_one, record),
+           "f45-live": lambda: f45.live_all(args, new_sandbox, run_one, record)}
+    return fns[args.cmd]()
+
+
+def cmd_j342_serve(args) -> int:
+    """Cursor: a local Worker for J342 that this command runs in the foreground, pauses between the prompts and grades at the end."""
+    from . import manual_f45
+    return manual_f45.serve_j342(args)
+
+
 def cmd_regrade_t3(args) -> int:
     """Grade a recorded T3 run again: the log from its .run.json, the files from the kept sandbox. Wiki-state
     checks use an empty diff, so the live verdict's own state checks (recorded in its .json) are what count."""
@@ -1085,7 +1108,8 @@ def main(argv=None) -> int:
     ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "t7", "c1", "g1", "p1", "e1", "d1", "f1", "h1",
                                     "report", "regrade-t1", "regrade-t3", "replay-t1", "replay-t6", "replay-t7", "replay-c1",
                                     "replay-g1", "replay-p1", "replay-e1", "replay-f1", "replay-h1", "replay-s1", "manual-prepare",
-                                    "manual-mid", "manual-grade"])
+                                    "manual-mid", "manual-grade", "replay-j276", "j276", "replay-j321", "j321", "replay-j342", "j342",
+                                    "f45-live", "j342-serve", "manual-push"])
     ap.add_argument("--runs", type=int, default=1, help="repeat the test this many times, each in a fresh sandbox")
     ap.add_argument("--require-identical", action="store_true",
                     help="with --runs: exit 1 unless every run has the same verdict and the same checks")
@@ -1106,15 +1130,16 @@ def main(argv=None) -> int:
     ap.add_argument("--log-shapa", action="store_true", help="file each run in this repo's wiki")
     ap.add_argument("--keep", action="store_true", help="keep the sandbox directory")
     ap.add_argument("--suffix", default="", help="appended to every result label (keeps an earlier run's files)")
-    ap.add_argument("--code", help="replay-t7: run every replayed command from this source tree (a clean extract of main)")
+    ap.add_argument("--code", help="replay-t7, replay-s1, replay-j276, replay-j321, replay-j342: run every replayed command from this source tree (a clean extract of a commit)")
+    ap.add_argument("--url", help="manual-grade grok-bots, j342: the hosted Worker URL (default: read from the evidence files)")
     args = ap.parse_args(argv)
     fn = {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "g1": cmd_g1,
           "p1": cmd_p1, "e1": cmd_e1, "d1": cmd_d1, "t7": cmd_t7, "replay-t7": cmd_replay_t7, "replay-s1": cmd_replay_s1, "c1": cmd_c1, "replay-c1": cmd_replay_c1,
           "report": cmd_report, "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
           "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "replay-g1": cmd_replay_g1, "replay-p1": cmd_replay_p1,
           "replay-e1": cmd_replay_e1, "f1": cmd_f1, "replay-f1": cmd_replay_f1, "h1": cmd_h1, "replay-h1": cmd_replay_h1,
-          "manual-prepare": cmd_manual, "manual-mid": cmd_manual,
-          "manual-grade": cmd_manual}[args.cmd]
+          "manual-prepare": cmd_manual, "manual-mid": cmd_manual, "manual-grade": cmd_manual, "manual-push": cmd_manual, "j342-serve": cmd_j342_serve,
+          **{k: cmd_f45 for k in ("replay-j276", "j276", "replay-j321", "j321", "replay-j342", "j342", "f45-live")}}[args.cmd]
     if args.runs <= 1:
         return fn(args)
     return repeat(fn, args)

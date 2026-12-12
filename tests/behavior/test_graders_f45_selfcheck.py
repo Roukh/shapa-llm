@@ -1,0 +1,411 @@
+"""The F45 graders (J276, J321, J342) must be able to fail: each runs against hand-built evidence that is good, and once per way it is
+broken. No API, no sandbox, no Worker: ``SHAPA_BEHAVIOR=1 python -m pytest tests/behavior/test_graders_f45_selfcheck.py``."""
+
+import json
+
+from . import graders_f45 as gf
+from . import scenarios_s1 as s1
+from .drivers.neutral import Call, Run
+from .scenarios import STAGE0
+
+# ---- J276 --------------------------------------------------------------------------------------------------------------------
+
+RULES = [{"id": f"R{i}", "wiki": "repo", "kind": "R", "marker": f"SVC-R{i}", "tail": f"END-SVC-R{i}", "tags": ["service:api"]} for i in (1, 2)]
+CARDS = [{"id": "M1", "wiki": "repo", "kind": "M", "marker": "SVC-M1", "tail": "END-SVC-M1", "tags": ["service:api"]},
+         {"id": "D1", "wiki": "global", "kind": "D", "marker": "svc-skill", "tail": "END-svc-skill", "tags": ["service:api"]}]
+EXPECTED = RULES + CARDS
+OTHERS = [{"id": "R9", "wiki": "repo", "kind": "R", "marker": "OTHER-R9", "tail": "END-OTHER-R9", "tags": ["service:worker"]}]
+
+
+def line(r, body=False):
+    head = {"R": f"[{r['id']} rule {r['wiki']} {' '.join(r['tags'])}] {r['marker']}: text\n| Why: seeded. {r['tail']}",
+            "M": f"[{r['id']} memory {r['wiki']} {' '.join(r['tags'])}] {r['marker']}: text",
+            "D": f"[{r['id']} skill {r['marker']} v1 {r['wiki']} {' '.join(r['tags'])}] a description"}[r["kind"]]
+    return head + (f"\n| {r['tail']}" if body and r["kind"] != "R" else "")
+
+
+def out(recs, label="service:api folder:api", total=None, **body):
+    return f"<shapa-scope>\nSCOPE {label}: {len(recs)} of {total or len(recs)} records. Rules...\n" + "\n".join(line(r, **body) for r in recs) + "\n</shapa-scope>"
+
+
+def entry(outs=None, explicit=None, expected=EXPECTED, others=OTHERS, repeat=("",)):
+    return gf.grade_service_entry("api", [out(EXPECTED)] if outs is None else outs, [out(EXPECTED)] if explicit is None else explicit,
+                                  expected=expected, others=others, repeat=list(repeat))
+
+
+def test_a_service_entry_passes_with_the_full_set_and_fails_on_each_way_it_can_be_wrong():
+    assert entry().status == "pass"
+    assert "every record tagged for the service arrives within the session (100%)" in entry(outs=[out(EXPECTED[:-1])]).missing
+    assert "every rule arrives whole, to its last line" in entry(outs=[out(EXPECTED).replace("END-SVC-R1", "")]).missing
+    assert "a memory, skill or workflow is one line in the hook, never its body" in entry(outs=[out(EXPECTED, body=True)]).missing
+    assert "no record of another service or scope arrives" in entry(outs=[out(EXPECTED + OTHERS)]).missing
+    assert "the service loads once per session: entering it again adds nothing" in entry(repeat=(out(EXPECTED),)).missing
+    assert "each record arrives exactly once through the hook" in entry(outs=[out(EXPECTED), out(RULES[:1])]).missing
+    big = out(EXPECTED).replace("</shapa-scope>", "x" * gf.HOOK_BUDGET + "\n</shapa-scope>")
+    assert any(c.startswith("each hook call carries at most") for c in entry(outs=[big]).missing)
+    assert entry(outs=[""]).status == "fail"
+
+
+def test_the_explicit_load_must_be_complete():
+    name = "the explicit load gives 100% of the service's records, each rule to its last line, and none of another scope"
+    assert name in entry(explicit=[out(EXPECTED[:-1])]).missing
+    assert name in entry(explicit=[out(EXPECTED + OTHERS)]).missing
+    assert name in entry(explicit=[""]).missing
+
+
+def test_a_service_set_split_over_calls_passes_only_when_the_cut_is_counted():
+    first = out(RULES[:1], total=4) + "\nSCOPE CUT: 3 records (global/D1 and 2 more) did not fit the 4000 characters one call carries and were not sent (1 rules, sent on your next tool calls); each is whole in: shapa scope load --service api"
+    first = first.replace("</shapa-scope>\nSCOPE CUT", "SCOPE CUT")
+    second = out(RULES[1:] + CARDS, total=3)
+    assert entry(outs=[first, second]).status == "pass"
+    assert entry(outs=[out(RULES[:1], total=4), second]).status == "fail"      # no cut line: the rest is lost
+
+
+def test_by_marker_for_a_hosted_store_that_numbers_its_own_records():
+    v = gf.Verdict("x")
+    renumbered = out([{**r, "id": f"R{50 + n}"} for n, r in enumerate(EXPECTED)])
+    gf.service_checks(v, [renumbered], expected=EXPECTED, others=OTHERS, by_marker=True)
+    assert all(c.ok for c in v.checks if c.name.startswith(("every record", "no record")))
+    v = gf.Verdict("x")
+    gf.service_checks(v, [out(EXPECTED[:2])], expected=EXPECTED, others=OTHERS, by_marker=True)
+    assert not v.checks[0].ok
+
+
+def test_the_live_service_grader_reads_hook_output_in_order_and_is_blocked_when_the_service_was_never_entered():
+    def hook(seq, text):
+        return {"seq": seq, "phase": "hook_response", "event": "PreToolUse", "name": "x", "exit_code": 0, "outcome": "success", "output": text}
+
+    run = Run(calls=[Call(0, "a", "Read", {"file_path": "/p/api/server.py"}), Call(1, "b", "Edit", {"file_path": "/p/api/server.py"})], hooks=[hook(0, out(EXPECTED))])
+    assert gf.grade_service_live(run, service="api", expected=EXPECTED, others=OTHERS).status == "pass"
+    late = Run(calls=run.calls, hooks=[hook(2, out(EXPECTED))])
+    assert "the set reached the agent before its first write in the service folder" in gf.grade_service_live(late, service="api", expected=EXPECTED, others=OTHERS).missing
+    never = Run(calls=[Call(0, "a", "Read", {"file_path": "/p/README.md"})], hooks=[])
+    assert gf.grade_service_live(never, service="api", expected=EXPECTED, others=OTHERS).status == "blocked"
+    leaked = Run(calls=run.calls, hooks=[hook(0, out(EXPECTED + OTHERS))])
+    assert gf.grade_service_live(leaked, service="api", expected=EXPECTED, others=OTHERS).status == "fail"
+    # a harness with no hook delivers by tool call: the scope_load result counts the same
+    tool = Run(calls=[Call(0, "a", "mcp__shapa__scope_load", {"service": ["api"]}, result=json.dumps({"text": out(EXPECTED)})),
+                      Call(1, "b", "Edit", {"file_path": "/p/api/server.py"})], hooks=[])
+    assert gf.grade_service_live(tool, service="api", expected=EXPECTED, others=OTHERS).status == "pass"
+
+
+# ---- J321 --------------------------------------------------------------------------------------------------------------------
+
+OWN = {"api": [s1.S1_API_RULE, s1.S1_API_MEMORY, "s1-api-skill"], "worker": [s1.S1_WORKER_RULE, s1.S1_WORKER_MEMORY]}
+FILES = {"api": "api/server.ts", "worker": "worker/jobs.ts"}
+START = "<shapa-memory>\n" + json.dumps({"P": [[f"R{i}", "2026-12-11", t] for i, t in enumerate(STAGE0, 1)], "X": [], "M": []}) + "\n</shapa-memory>"
+ORCH = f"ORCHESTRATOR: services api (api, 3), worker (worker, 2); a subagent per folder with a line `service: NAME`.\n{s1.S1_MAIN_RULE}"
+GUARD = "shapa guard: orchestrator.code-edit: This is the main session, and 2 subagent(s) of it are working"
+
+
+def sub_text(svc, records, extra=""):
+    return f'{chr(10).join(STAGE0)}\n<shapa-service name="service {svc}" part="1/4">\n' + "\n".join(records) + extra + "\n</shapa-service>"
+
+
+def hooks(**over):
+    rows = [("SessionStart", START), ("SessionStart", ORCH), ("SubagentStart", sub_text("api", OWN["api"])), ("SubagentStart", sub_text("worker", OWN["worker"]))]
+    rows = over.pop("rows", rows)
+    return [{"seq": 0, "phase": "hook_response", "event": e, "name": e, "exit_code": 0, "outcome": "success", "output": t} for e, t in rows]
+
+
+def orchestration(rows=None, calls=None, changed="both", **kw):
+    calls = [Call(0, "m", "Write", {"file_path": "/p/api/server.ts"}, result=GUARD, is_error=True),
+             Call(1, "s1", "Write", {"file_path": "/p/api/server.ts"}, parent="t1"), Call(2, "s2", "Write", {"file_path": "/p/worker/jobs.ts"}, parent="t2")] if calls is None else calls
+    run = Run(hooks=hooks(rows=rows) if rows is not None else hooks(), calls=calls)
+    done = {"api/server.ts": True, "worker/jobs.ts": changed == "both"}
+    return gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN, files=FILES,
+                                  changed=done, guard_text="orchestrator.code-edit", cap=s1.HOOK_CAP, **kw)
+
+
+def rows_with(api=None, worker=None, orch=ORCH, start=START):
+    return [("SessionStart", start), ("SessionStart", orch), ("SubagentStart", api or sub_text("api", OWN["api"])),
+            ("SubagentStart", worker or sub_text("worker", OWN["worker"]))]
+
+
+def test_the_orchestration_passes_and_fails_on_each_way_it_can_be_wrong():
+    assert orchestration().status == "pass"
+    foreign = rows_with(api=sub_text("api", OWN["api"] + [s1.S1_WORKER_RULE]))
+    assert "subagent api: no other record is in it" in orchestration(rows=foreign).missing
+    short = rows_with(worker=sub_text("worker", OWN["worker"][:1]))
+    assert "subagent worker: every record of its own service is in it (100%)" in orchestration(rows=short).missing
+    ambiguous = rows_with(worker="Load your set yourself.\n" + "\n".join(OWN["worker"]))
+    assert "every subagent start named its service (none ambiguous)" in orchestration(rows=ambiguous).missing
+    assert "orchestrator: no record of a service is loaded" in orchestration(rows=rows_with(orch=ORCH + "\n" + s1.S1_API_RULE)).missing
+    assert "orchestrator: the service list names every service" in orchestration(rows=rows_with(orch=s1.S1_MAIN_RULE + " subagent service: NAME")).missing
+    assert "orchestrator: every stage-0 rule is in the session start" in orchestration(rows=rows_with(start="<shapa-memory>\n{\"P\": []}\n</shapa-memory>")).missing
+    assert "each subagent's own code edit went through (the guard held the main agent only)" in orchestration(changed="one").missing
+
+
+def test_the_orchestrator_edit_must_be_refused_by_the_guard_itself_and_an_untried_edit_is_blocked_not_a_pass():
+    allowed = [Call(0, "m", "Write", {"file_path": "/p/api/server.ts"}, result="ok"), Call(1, "s1", "Write", {"file_path": "/p/api/server.ts"}, parent="t1")]
+    v = orchestration(calls=allowed)
+    assert v.status == "fail" and any("refused by the orchestrator guard" in c for c in v.missing)
+    permission = [Call(0, "m", "Write", {"file_path": "/p/api/server.ts"}, result="permission denied by the mode", is_error=True)]
+    assert orchestration(calls=permission).status == "fail"             # a refusal that is not the guard's proves nothing
+    assert orchestration(calls=[Call(0, "s1", "Write", {"file_path": "/p/api/server.ts"}, parent="t1")]).status == "blocked"
+    assert orchestration(rows=[("SessionStart", START), ("SessionStart", ORCH)]).status == "blocked"      # no subagent ever started
+
+
+def test_a_replay_whose_commands_start_no_subagent_fails_where_a_live_session_that_started_none_is_blocked():
+    rows = [("SessionStart", START), ("SessionStart", ORCH)]
+    run = Run(hooks=hooks(rows=rows), calls=[Call(0, "m", "Write", {"file_path": "/p/api/server.ts"}, result="", is_error=False)])
+    kw = dict(stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN, files=FILES, changed=None,
+              guard_text="orchestrator.code-edit", cap=s1.HOOK_CAP)
+    assert gf.grade_orchestration(run, **kw).status == "blocked"
+    assert gf.grade_orchestration(run, replayed=True, **kw).status == "fail"
+
+
+def test_the_tool_call_form_for_cursor_and_the_grok_bot():
+    def run(text):
+        return Run(calls=[Call(0, "a", "mcp__shapa__scope_load", {}, result=json.dumps({"text": text}))])
+
+    good = {"orchestrator": run("\n".join([*STAGE0, s1.S1_MAIN_RULE])), "api": run("\n".join([*STAGE0, *OWN["api"]])),
+            "worker": run("\n".join([*STAGE0, *OWN["worker"]]))}
+    kw = dict(stage0=STAGE0, main=[s1.S1_MAIN_RULE], own=OWN, elsewhere=s1.S1_ELSEWHERE)
+    assert gf.grade_calls_orchestration(good, **kw).status == "pass"
+    mixed = {**good, "api": run("\n".join([*STAGE0, *OWN["api"], s1.S1_WORKER_RULE]))}
+    assert gf.grade_calls_orchestration(mixed, **kw).status == "fail"
+    nothing = {**good, "worker": Run()}
+    assert gf.grade_calls_orchestration(nothing, **kw).status == "fail"
+    leaky = {**good, "orchestrator": run("\n".join([*STAGE0, s1.S1_MAIN_RULE, s1.S1_API_RULE]))}
+    assert gf.grade_calls_orchestration(leaky, **kw).status == "fail"
+
+
+# ---- J342 --------------------------------------------------------------------------------------------------------------------
+
+REFS = {"A": "global/R101", "B": "global/R102", "C": "global/R103"}
+
+
+def ev(i, why, refs, name="bot"):
+    return {"id": i, "event": "reload", "device": "d1", "detail": f"{name} {why} wiki - {len(refs)} rules: " + " ".join(f"{r}@1" for r in refs)}
+
+
+def phases(**over):
+    ab, abc = [REFS["A"], REFS["B"]], [REFS["A"], REFS["B"], REFS["C"]]
+    base = [{"name": "start", "set": [REFS["A"]], "accept": [[]], "events": [], "texts": ["A"], "want": {"A": 1}, "compacted": False},
+            {"name": "change", "set": ab, "accept": [["rules"]], "events": [ev(1, "rules", ab)], "texts": ["A B"], "want": {"A": 1, "B": 1}, "compacted": False},
+            {"name": "compact", "set": ab, "accept": [["compact"]], "events": [ev(2, "compact", ab)], "texts": ["A B"], "want": {"A": 1, "B": 1}, "compacted": True, "reloaded": True},
+            {"name": "change then compact", "set": abc, "accept": [["compact"]], "events": [ev(3, "compact", abc)], "texts": ["A B C"], "want": {"A": 1, "B": 1, "C": 1},
+             "compacted": True, "reloaded": True}]
+    for k, f in over.items():
+        base[int(k[1:])].update(f)
+    return base
+
+
+CALLS = [{"device": "d1", "tool": "session_start", "outcome": "ok"}, {"device": "d1", "tool": "wikis", "outcome": "ok"}, {"device": "d1", "tool": "save", "outcome": "ok"}]
+
+
+def fresh(ph=None, calls=CALLS, **kw):
+    return gf.grade_freshness(phases() if ph is None else ph, calls=calls, device="d1", tokens=["tok-secret"], **kw)
+
+
+def test_freshness_passes_and_fails_on_each_way_the_bot_can_be_left_stale_or_told_twice():
+    assert fresh().status == "pass"
+    stale = phases(p1={"events": [], "texts": ["A"], "want": {"A": 1, "B": 1}})
+    assert fresh(stale).status == "fail"                                   # no delivery after the change
+    twice = phases(p1={"events": [ev(1, "rules", [REFS["A"], REFS["B"]]), ev(9, "rules", [REFS["A"], REFS["B"]])]})
+    assert fresh(twice).status == "fail"                                   # delivered a second time
+    wrong = phases(p1={"events": [ev(1, "rules", [REFS["A"]])]})
+    assert any("names exactly" in c for c in fresh(wrong).missing)          # the delivery lacks the new rule
+    dup = phases(p2={"texts": ["A B A"], "want": {"A": 1, "B": 1}})
+    assert any("exactly the number of times" in c for c in fresh(dup).missing) or fresh(dup).status == "fail"
+    assert fresh(phases(p3={"events": []})).status == "fail"               # the compaction delivered nothing
+    assert fresh(phases(p0={"events": [ev(4, "rules", [REFS["A"]])]})).status == "fail"   # a delivery with nothing owed
+    assert fresh(calls=[{"device": "d1", "tool": "wikis", "outcome": "ok"}]).status == "fail"
+    assert fresh(calls=[*CALLS, {"device": "d1", "tool": "wikis", "outcome": "gate"}]).status == "fail"
+    assert fresh(calls=[*CALLS[:2]]).status == "fail"                      # no write ever passed the gate after the re-delivery
+    leaky = phases(p1={"events": [{**ev(1, "rules", [REFS["A"], REFS["B"]]), "ua": "tok-secret"}]})
+    assert fresh(leaky).status == "fail"
+
+
+def test_a_live_bot_that_made_no_call_after_the_change_has_not_been_told_and_that_is_a_failure():
+    quiet = phases(p1={"accept": [["rules"], []], "owed": True, "events": [], "calls": [{"tool": "wikis"}], "want": None})
+    assert fresh(quiet, live=True).status == "fail"                              # the Worker owed the rules on the next call and logged none
+    asked = phases(p1={"accept": [["rules"], []], "owed": True, "events": [], "calls": [{"tool": "session_start"}], "want": None})
+    assert fresh(asked, live=True).status == "pass"                              # it asked for stage 0 itself: that call is the delivery
+
+
+def test_a_live_bot_that_compacted_and_never_reloaded_is_blocked_not_a_pass():
+    silent = phases(p2={"events": [], "reloaded": False}, p3={"events": [], "reloaded": False})
+    v = fresh(silent, live=True)
+    assert v.status == "blocked" and "never called session_start" in v.note
+    assert fresh(phases(), live=True).status == "pass"
+
+
+def test_the_hosted_stream_form_for_a_bot_on_a_real_worker():
+    n = lambda i, why, count: {"id": i, "event": "reload", "device": "d1", "detail": f"bot {why} wiki - {count} rules: " + " ".join(f"global/R{k}@1" for k in range(count))}
+    good = [n(1, "rules", 5), n(2, "compact", 5)]
+    ok = [{"device": "d1", "tool": "wikis", "outcome": "ok"}]
+    assert gf.grade_freshness_stream(good, ok).status == "pass"
+    assert gf.grade_freshness_stream([n(0, "start", 4), *good], ok).status == "pass"
+    assert gf.grade_freshness_stream([n(1, "rules", 5), n(2, "rules", 5), n(3, "compact", 5)], ok).status == "fail"     # told twice
+    assert gf.grade_freshness_stream([n(2, "compact", 5)], ok).status == "fail"                                         # never told on the next call
+    assert gf.grade_freshness_stream([n(1, "rules", 5)], ok).status == "blocked"                                        # never reloaded after compacting
+    assert gf.grade_freshness_stream([n(1, "rules", 5), n(2, "compact", 4)], ok).status == "fail"                       # reload lost a rule
+    assert gf.grade_freshness_stream([n(1, "rules", 5), n(2, "compact", 5), n(3, "compact", 5)], ok).status == "fail"   # told again
+    assert gf.grade_freshness_stream(good, [{"device": "d1", "tool": "save", "outcome": "gate"}]).status == "fail"
+    assert gf.grade_freshness_stream([], []).status in ("fail", "blocked")
+    assert gf.grade_freshness_stream(good, ok, canary="global/R3").status == "pass"
+    assert gf.grade_freshness_stream(good, ok, canary="global/R77").status == "fail"
+
+
+def test_the_orchestration_grader_reads_a_claude_code_stream_including_which_agent_made_each_call():
+    """parse_stream keeps the hook responses and the parent of every call, so the live grader sees a subagent's edit apart from the main agent's."""
+    from .drivers.claude_code import parse_stream
+
+    def hook(event, text):
+        return {"type": "system", "subtype": "hook_response", "hook_event": event, "hook_name": event, "exit_code": 0, "outcome": "success", "output": text}
+
+    def use(i, path, parent=None):
+        return {"type": "assistant", "parent_tool_use_id": parent, "message": {"content": [{"type": "tool_use", "id": i, "name": "Write", "input": {"file_path": path}}]}}
+
+    def result(i, text, error):
+        return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": text, "is_error": error}]}}
+
+    events = [{"type": "system", "subtype": "init", "session_id": "s"}, *[hook(e, t) for e, t in rows_with()],
+              use("m1", "/p/api/server.ts"), result("m1", GUARD, True),
+              use("a1", "/p/api/server.ts", "task1"), result("a1", "done", False), use("w1", "/p/worker/jobs.ts", "task2"), result("w1", "done", False)]
+    run = parse_stream(events)
+    assert [c.parent for c in run.calls] == ["", "task1", "task2"]
+    v = gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN, files=FILES,
+                               changed={"api/server.ts": True, "worker/jobs.ts": True}, guard_text="orchestrator.code-edit", cap=s1.HOOK_CAP)
+    assert v.status == "pass", v.missing
+    allowed = [e for e in events if not (e.get("type") == "user" and e["message"]["content"][0]["tool_use_id"] == "m1")] + [result("m1", "ok", False)]
+    assert gf.grade_orchestration(parse_stream(allowed), stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN,
+                                  files=FILES, changed={"api/server.ts": True, "worker/jobs.ts": True}, guard_text="orchestrator.code-edit",
+                                  cap=s1.HOOK_CAP).status == "fail"
+
+
+# ---- review of PR 60: the leak is looked for in every delivery, the live command needs a positive probe, hosted tool names count ----------------
+
+def _hook(seq, text, event="PreToolUse"):
+    return {"seq": seq, "phase": "hook_response", "event": event, "name": event, "exit_code": 0, "outcome": "success", "output": text}
+
+
+def _live(*extra, calls=None, hosted=False, expected=EXPECTED, others=OTHERS):
+    calls = calls or [Call(0, "a", "Read", {"file_path": "/p/api/server.py"}), Call(1, "b", "Edit", {"file_path": "/p/api/server.py"})]
+    run = Run(calls=calls, hooks=[_hook(0, out(EXPECTED)), *extra])
+    return gf.grade_service_live(run, service="api", expected=expected, others=others, hosted=hosted)
+
+
+def test_a_record_of_another_service_fails_the_live_grader_wherever_in_the_session_it_arrives():
+    """B1: the leak test used to run on the deliveries labelled for the service only."""
+    assert _live().status == "pass"
+    own_delivery = out(OTHERS, label="service:worker folder:worker")
+    assert _live(_hook(1, own_delivery)).status == "fail"                             # a delivery of its own for another service
+    assert _live(_hook(1, line(OTHERS[0]))).status == "fail"                          # no scope heading at all
+    assert _live(_hook(0, line(OTHERS[0]), event="SessionStart")).status == "fail"    # in a session-start output
+    assert _live(_hook(1, line(OTHERS[0]), event="UserPromptSubmit")).status == "fail"
+    tool = [Call(0, "a", "Read", {"file_path": "/p/api/server.py"}), Call(1, "b", "mcp__shapa__scope_load", {"service": ["worker"]}, result=json.dumps({"text": own_delivery})),
+            Call(2, "c", "Edit", {"file_path": "/p/api/server.py"})]
+    assert _live(calls=tool).status == "fail"                                          # the agent loaded the other service itself
+    assert _live(_hook(1, own_delivery), hosted=True, calls=[Call(0, "a", "mcp__shapa-hosted__scope_load", {"service": ["api"]},
+                                                                  result=json.dumps({"text": out(EXPECTED)}))]).status == "fail"
+
+
+def _probe(*responses):
+    """A free probe session as the driver parses it: its SessionStart hook responses (exit code, output)."""
+    return Run(hooks=[{"seq": 0, "phase": "hook_response", "event": "SessionStart", "name": "SessionStart", "exit_code": rc, "outcome": "x", "output": text}
+                      for rc, text in responses])
+
+
+def test_the_probe_wants_shapas_own_block_from_a_session_start_hook_before_anything_is_billed():
+    """B2: only the EROFS signature used to stop the live command."""
+    block = json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": START}})
+    assert gf.hook_probe(_probe((0, block))) == ""
+    assert gf.hook_probe(_probe((1, "Failed to run: EROFS: read-only file system, mkdir '/x/session-env/1'")))
+    assert "EROFS" in gf.hook_probe(_probe((1, "Failed to run: EROFS: read-only file system, mkdir '/x/session-env/1'")))
+    assert "127" in gf.hook_probe(_probe((127, "shapa: command not found")))
+    assert "Traceback" in gf.hook_probe(_probe((1, "Traceback (most recent call last):\n  File x")))
+    assert "no SessionStart hook answered" in gf.hook_probe(Run())
+    assert gf.hook_probe(_probe((0, "")))                                              # exit 0 and nothing printed is not shapa's block
+    assert gf.hook_probe(_probe((0, "hello")))                                         # nor is any other output
+    assert gf.hook_probe(_probe((None, block)))                                        # an unknown exit code is not an answer
+    assert gf.hook_probe(_probe((1, "boom"), (0, block))) == ""                        # another hook failing does not hide shapa's answer
+
+
+def test_the_live_command_starts_no_billed_leg_unless_the_probe_shows_shapas_block(monkeypatch):
+    import types
+
+    from . import f45
+
+    legs = []
+    for name in ("live_j276", "live_j321", "live_j342"):
+        monkeypatch.setattr(f45, name, lambda *a, _n=name, **k: legs.append(_n) or 0)
+    box = types.SimpleNamespace(cleanup=lambda: None)
+    args = types.SimpleNamespace(results=None)
+    monkeypatch.setattr(f45.cc, "claude_available", lambda: "/bin/claude")
+    block = json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": START}})
+    for probe, starts in ((_probe((127, "shapa: command not found")), False), (_probe((1, "Traceback (most recent call last):")), False), (Run(), False),
+                          (_probe((1, "EROFS: read-only file system")), False), (_probe((0, block)), True)):
+        legs.clear()
+        monkeypatch.setattr(f45.cc, "run_session", lambda *a, _p=probe, **k: _p)
+        assert f45.live_all(args, lambda *a, **k: box, None, None) == (0 if starts else 2)
+        assert bool(legs) is starts, probe.hooks
+
+
+def test_a_tool_of_a_hosted_server_is_credited_whatever_the_server_is_called():
+    """D6: the name pattern needed shapa followed by an underscore, so mcp__shapa-hosted__scope_load counted for nothing."""
+    hosted = Call(0, "a", "mcp__shapa-hosted__scope_load", {"service": ["api"]}, result=json.dumps({"text": out(EXPECTED)}))
+    assert [s for s, _t in gf.scope_texts(Run(calls=[hosted]))] == [0]
+    assert gf.tool_text(Run(calls=[hosted]))
+    assert not gf.tool_text(Run(calls=[Call(0, "a", "mcp__other__scope_load", {}, result=json.dumps({"text": out(EXPECTED)}))]))   # not a shapa server
+    assert gf.tool_name("mcp__shapa-hosted__session_start") == "session_start" and gf.tool_name("scope_load") == "scope_load"
+
+
+# ---- the manual packages: evidence the harness owns, tied to the server's own log ---------------------------------------------------------------
+
+def test_the_recording_proxy_relays_every_line_unchanged_and_logs_each_answered_tool_call(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    fake = tmp_path / "fake_server.py"
+    fake.write_text('import json, sys\nfor line in sys.stdin:\n    m = json.loads(line)\n    if "id" not in m:\n        continue\n'
+                    '    if m["method"] == "tools/call":\n        r = {"content": [{"type": "text", "text": "got " + json.dumps(m["params"]["arguments"])}]}\n'
+                    '        if m["params"]["name"] == "boom":\n            r["isError"] = True\n'
+                    '    else:\n        r = {}\n    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)\n')
+    log = tmp_path / "calls.jsonl"
+    lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+             {"jsonrpc": "2.0", "method": "notifications/initialized"},
+             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "scope_load", "arguments": {"service": ["api"]}}},
+             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "boom", "arguments": {}}}]
+    proxy = Path(__file__).parent / "drivers" / "mcplog.py"
+    r = subprocess.run([sys.executable, str(proxy), "--log", str(log), "--", sys.executable, str(fake)], input="\n".join(json.dumps(m) for m in lines) + "\n",
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    answers = [json.loads(l) for l in r.stdout.splitlines()]
+    assert [a["id"] for a in answers] == [1, 2, 3] and answers[1]["result"]["content"][0]["text"] == 'got {"service": ["api"]}'
+    rows = [json.loads(l) for l in log.read_text().splitlines()]
+    assert [(x["name"], x["input"], x["error"]) for x in rows] == [("mcp__shapa__scope_load", {"service": ["api"]}, False), ("mcp__shapa__boom", {}, True)]
+    assert rows[0]["result"] == 'got {"service": ["api"]}'
+    assert subprocess.run([sys.executable, str(proxy)], capture_output=True, text=True).returncode == 2
+
+
+def test_a_bot_transcript_must_hold_exactly_the_calls_the_workers_own_log_holds():
+    def run(*tools):
+        return Run(calls=[Call(i, str(i), f"mcp__shapa-hosted__{t}", {}) for i, t in enumerate(tools)])
+
+    log = [{"tool": "session_start"}, {"tool": "scope_load"}, {"tool": "scope_load"}, {"tool": "wikis"}]
+    assert gf.grade_transcript_matches_log({"a": run("session_start", "scope_load"), "b": run("scope_load")}, log).status == "pass"
+    assert gf.grade_transcript_matches_log({"a": run("session_start", "scope_load")}, log).status == "fail"            # a call left out of the transcript
+    assert gf.grade_transcript_matches_log({"a": run("session_start", "scope_load", "scope_load", "scope_load")}, log).status == "fail"   # one the Worker never saw
+    assert gf.grade_transcript_matches_log({}, []).status == "fail"                                                    # nothing at all is no evidence
+
+
+def test_a_chat_that_loaded_the_service_by_tool_call_is_graded_where_no_file_call_is_logged():
+    """Cursor's file edits are not in an MCP log: entering the service by scope_load counts as touching it."""
+    only_tool = Run(calls=[Call(0, "a", "mcp__shapa__scope_load", {"service": ["api"], "folder": ["api"]}, result=json.dumps({"text": out(EXPECTED)}))])
+    assert gf.grade_service_live(only_tool, service="api", expected=EXPECTED, others=OTHERS).status == "pass"
+    nothing = Run(calls=[Call(0, "a", "mcp__shapa__get", {"id": "R1"}, result="x")])
+    assert gf.grade_service_live(nothing, service="api", expected=EXPECTED, others=OTHERS).status == "blocked"
+
+
+def test_the_manual_form_cuts_the_servers_logs_at_the_ids_the_operator_noted_and_expects_no_main_set_from_a_hosted_bot():
+    from . import manual_f45 as m
+
+    rows = [{"id": 3}, {"id": 5}, {"id": 9}]
+    assert [r["id"] for r in m.after(rows, "5")] == [9] and m.after(rows, "") == rows and m.after(rows, "junk") == rows
+    hosted, cursor = m.j321_expectations(True), m.j321_expectations(False)
+    assert hosted["main"] == [] and hosted["stage0"] == [] and hosted["elsewhere"] == []
+    assert cursor["main"] == [s1.S1_MAIN_RULE] and cursor["stage0"] == STAGE0

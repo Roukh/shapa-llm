@@ -30,6 +30,7 @@ class Call:
     input: dict
     result: str = ""
     is_error: bool = False
+    parent: str = ""              # the tool call that started the subagent making this call; empty for the main agent
 
 
 @dataclass
