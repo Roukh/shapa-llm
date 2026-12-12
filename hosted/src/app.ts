@@ -72,12 +72,12 @@ const WikiMerge = z.object({
   dry_run: z.boolean().default(false),
   force: z.boolean().default(false),
 }).strict().openapi("WikiMerge");
-const KindCountsOut = z.object({ copied: z.number().int(), duplicate: z.number().int(), conflict: z.number().int(), tombstoned: z.number().int() });
+const KindCountsOut = z.object({ copied: z.number().int(), duplicate: z.number().int(), replaced: z.number().int(), kept: z.number().int(), tombstoned: z.number().int() });
 const WikiMergeOut = z.object({
   src: z.string(), into: z.string(), dry_run: z.boolean(), status: z.enum(["dry_run", "merged", "not_found", "refused", "error"]),
   counts: z.record(z.string(), KindCountsOut).optional(), totals: KindCountsOut.optional(), relabelled: z.number().int().optional(), demoted: z.number().int().optional(),
   refused: z.array(z.object({ id: z.string(), reason: z.string() })).optional(), refused_total: z.number().int().optional(),
-  conflict_documents: z.array(z.string()).optional(),
+  future_dated: z.number().int().optional(), edited_after_delete: z.number().int().optional(), history: z.array(z.string()).optional(),
   removed: z.object({ records: z.number().int(), node: z.boolean() }).optional(), message: z.string().optional(),
 });
 
@@ -216,12 +216,13 @@ function registerAdmin(app: App): void {
   app.openapi(
     createRoute({
       method: "post", path: "/admin/wikis/merge", tags, security,
-      summary: `Merge up to ${MAX_WIKI_MERGES} hosted wikis into their repos' live wikis, then remove each copy, with ONE owner key and ONE one-time code (header X-Shapa-Totp). By record uid: unique records are copied, equal ones dropped, differing ones kept as the destination's version plus a conflict document; nothing is lost. dry_run=true writes nothing and returns the counts per kind`,
+      summary: `Merge up to ${MAX_WIKI_MERGES} hosted wikis into their repos' live wikis, then remove each copy, with ONE owner key and ONE one-time code (header X-Shapa-Totp). By record uid: unique records are copied, equal ones dropped, and of two differing versions the newest wins (the source's replaces the destination's record in place, or the destination's stays); the losing version is kept whole as a tombstone row of the destination (data.was), never as a live record. Several pairs apply in order. dry_run=true writes nothing and returns the counts per kind`,
       request: { body: { content: { "application/json": { schema: WikiMerge } }, required: true } },
       responses: { 200: j(z.object({ results: z.array(WikiMergeOut) }), "One result per pair, in the order sent"), ...errs },
     }),
     async (c) => {
       const { pairs, dry_run, force } = c.req.valid("json");
+      await unwrap(store(c.env).mergeLoad(pairs.map((p) => p.src))); // a request that cannot fit one invocation uses no code
       await stepUp(c);
       return c.json({ results: await unwrap(store(c.env).mergeWikis(pairs, dry_run, force, currentMeta())) }, 200);
     },

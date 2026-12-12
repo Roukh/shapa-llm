@@ -80,7 +80,12 @@ const FUTURE_SLACK_MS = 5 * 60 * 1000;
 /** A timestamp more than 5 minutes ahead of the server clock becomes the server time: a device with
  *  a fast clock still syncs, but cannot win last-write-wins forever. */
 export function clampFuture(ts: string): string {
-  return Date.parse(ts) > Date.now() + FUTURE_SLACK_MS ? nowIso() : ts;
+  return isFutureStamp(ts) ? nowIso() : ts;
+}
+
+/** A stamp past the clock plus the slack: no write through the API can store one, so a stored one was forged or pre-dates the clamp. */
+export function isFutureStamp(ts: string): boolean {
+  return Date.parse(ts) > Date.now() + FUTURE_SLACK_MS;
 }
 
 export function nowIso(): string {

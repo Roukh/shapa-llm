@@ -15,20 +15,23 @@ def owner_key(monkeypatch):
 
 def wiki(double, key, records=()):
     double.put_wiki(key, {"name": key, "kind": "repo", "origin": "github.com/Roukh/shapa-llm"})
-    for rid, uid, summary in records:
-        double.wikis[key].records[rid] = {"id": rid, "uid": uid, "kind": rid[0], "deleted": False, "data": {"summary": summary}}
+    for rid, uid, summary, *updated in records:
+        double.wikis[key].records[rid] = {"id": rid, "uid": uid, "kind": rid[0], "deleted": False, "data": {"summary": summary},
+                                          "updated": updated[0] if updated else "2026-01-01T00:00:00Z"}
 
 
 def pair_fixture(double):
-    wiki(double, "loop", [("M1", "u-same-0000000001", "same"), ("M2", "u-diff-0000000002", "copy says"), ("M3", "u-only-0000000003", "only here")])
-    wiki(double, "ghobz_projects", [("M1", "u-same-0000000001", "same"), ("M2", "u-diff-0000000002", "live says")])
+    wiki(double, "loop", [("M1", "u-same-0000000001", "same"), ("M2", "u-diff-0000000002", "copy says", "2026-01-02T00:00:00Z"),
+                          ("M3", "u-only-0000000003", "only here"), ("M4", "u-live-0000000004", "copy old", "2026-01-01T00:00:00Z")])
+    wiki(double, "ghobz_projects", [("M1", "u-same-0000000001", "same"), ("M2", "u-diff-0000000002", "live says"),
+                                    ("M4", "u-live-0000000004", "live new", "2026-01-03T00:00:00Z")])
 
 
 def test_a_dry_run_prints_the_counts_per_kind_and_changes_nothing(double, logged_in, capsys):
     pair_fixture(double)
     code, out, err = run(capsys, ["wikis", "--merge", "loop", "--into", "ghobz_projects", "--dry-run"])
     assert code == 0, err
-    assert "would merge loop into ghobz_projects: 1 copied, 1 duplicate, 1 conflict, 0 deleted there" in out
+    assert "would merge loop into ghobz_projects: 1 copied, 1 duplicate, 1 replaced, 1 kept, 0 deleted there" in out
     assert "memory" in out
     assert double.merge_bodies == [{"pairs": [{"src": "loop", "into": "ghobz_projects"}], "dry_run": True, "force": False}]
     assert "loop" in double.wikis and "M3" not in double.wikis["ghobz_projects"].records
@@ -38,7 +41,7 @@ def test_a_real_merge_copies_then_says_the_copy_was_removed(double, logged_in, c
     pair_fixture(double)
     code, out, err = run(capsys, ["wikis", "--merge", "loop", "--into", "ghobz_projects"])
     assert code == 0, err
-    assert "merged loop into ghobz_projects: 1 copied, 1 duplicate, 1 conflict" in out and "removed loop (3 records)" in out
+    assert "merged loop into ghobz_projects: 1 copied, 1 duplicate, 1 replaced, 1 kept" in out and "removed loop (4 records)" in out
     assert "loop" not in double.wikis and "M3" in double.wikis["ghobz_projects"].records
     assert double.merge_bodies[-1]["dry_run"] is False
 
@@ -108,3 +111,13 @@ def test_a_hostile_answer_is_not_trusted(double, logged_in, capsys):
     double.mutate_response = lambda path, payload: {"results": "x"} if path == "/admin/wikis/merge" else payload
     code, _out, err = run(capsys, ["wikis", "--merge", "loop", "--into", "ghobz_projects"])
     assert code == 1 and "unexpected" in err
+
+
+def test_the_legend_says_what_newer_means_that_notes_are_never_replaced_and_counts_edits_after_a_delete(double, logged_in, capsys):
+    pair_fixture(double)
+    double.edited_after_delete = 2
+    code, out, err = run(capsys, ["wikis", "--merge", "loop", "--into", "ghobz_projects"])
+    assert code == 0, err
+    assert "the last time a record was touched (a retag counts), not the last text edit" in out
+    assert "A note is never replaced" in out
+    assert "2 record(s) were edited in the copy after the live wiki deleted them" in out

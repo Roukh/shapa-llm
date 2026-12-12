@@ -38,7 +38,7 @@ import { search, getAcross } from "./search.js";
 import { serialBundle } from "./serial.js";
 import { sync } from "./sync.js";
 import { listWikis, putWiki, removeWiki, type WikiBatchResult, type WikiInfo, type WikiRemoved } from "./wikis.js";
-import { mergeWiki, type MergeSummary } from "./wikimerge.js";
+import { mergeLoadProblem, mergeWiki, type MergeSummary } from "./wikimerge.js";
 
 /** What the Worker knows about a caller: a device id, the hashed token secret for device tokens, and where the request
  *  came from (the audit log, and the new-place check). */
@@ -427,6 +427,12 @@ export class ShapaStore extends DurableObject<Env> {
     return { ok: true, value: results };
   }
 
+  /** Whether the sources of a merge request fit one invocation (`mergeLoadProblem`): asked before the one-time code is used. */
+  mergeLoad(srcs: string[]): Out<true> {
+    const bad = mergeLoadProblem(this.root, srcs);
+    return bad ? { ok: false, code: "invalid", message: bad } : { ok: true, value: true };
+  }
+
   /** Merge hosted wikis into their repos' live wikis after ONE owner check (see `wikimerge.ts`): each pair is its own transaction, so a
    *  refusal or a failure in one rolls that pair back whole and never touches the others. A real merge that commits is logged as a
    *  `merge` event (counts only, never what the records held) and only then is the copy removed, through `removeWiki`. A dry run
@@ -441,7 +447,7 @@ export class ShapaStore extends DurableObject<Env> {
           const r = mergeWiki(this.root, src, into, dryRun, force);
           if (!dryRun) {
             const t = r.totals;
-            this.events.add("merge", "", meta, `wiki ${src} merged into ${into}: ${t.copied} copied, ${t.duplicate} duplicate, ${t.conflict} conflict, ${t.tombstoned} deleted there, ${r.relabelled} relabelled`);
+            this.events.add("merge", "", meta, `wiki ${src} merged into ${into}: ${t.copied} copied, ${t.duplicate} duplicate, ${t.replaced} replaced, ${t.kept} kept, ${t.tombstoned} deleted there, ${r.relabelled} relabelled`);
           }
           return r;
         });

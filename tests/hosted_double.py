@@ -85,6 +85,7 @@ class HostedDouble:
         self.used_codes = set()
         self.batch_bodies = []  # the bodies the batch wiki removal was sent
         self.merge_bodies = []  # the bodies the wiki merge was sent
+        self.edited_after_delete = 0  # what the miniature merge reports as edited after a delete
 
     # -- transport ---------------------------------------------------------------------
     def transport(self, method, url, headers, body, timeout):
@@ -131,13 +132,13 @@ class HostedDouble:
         return 404, self.err("not_found", path)
 
     def merge_pair(self, src, into, dry_run):
-        """The merge of the contract in miniature: by uid, copied / duplicate / conflict; then the copy goes."""
+        """The merge of the contract in miniature: by uid, copied / duplicate / replaced (the copy is newer) / kept; then the copy goes."""
         base = {"src": src, "into": into, "dry_run": dry_run}
         if src == "global" or into == "global":
             return {**base, "status": "refused", "message": "the global wiki is never merged"}
         if src not in self.wikis or into not in self.wikis:
             return {**base, "status": "not_found", "message": f"no wiki {src if src not in self.wikis else into}"}
-        totals = {"copied": 0, "duplicate": 0, "conflict": 0, "tombstoned": 0}
+        totals = {"copied": 0, "duplicate": 0, "replaced": 0, "kept": 0, "tombstoned": 0}
         counts = {}
         dst = self.wikis[into]
         held = {r.get("uid"): r for r in dst.records.values()}
@@ -145,14 +146,21 @@ class HostedDouble:
             if rec.get("deleted"):
                 continue
             there = held.get(rec.get("uid"))
-            verdict = "copied" if there is None else "duplicate" if there.get("data") == rec.get("data") else "conflict"
+            if there is None:
+                verdict = "copied"
+            elif there.get("data") == rec.get("data"):
+                verdict = "duplicate"
+            else:
+                verdict = "replaced" if rec.get("updated", "") > there.get("updated", "") else "kept"
             totals[verdict] += 1
             kind = {"M": "memory", "R": "rule", "J": "job"}.get(rec["id"][0], "record")
-            counts.setdefault(kind, {"copied": 0, "duplicate": 0, "conflict": 0, "tombstoned": 0})[verdict] += 1
+            counts.setdefault(kind, {"copied": 0, "duplicate": 0, "replaced": 0, "kept": 0, "tombstoned": 0})[verdict] += 1
+            if verdict == "replaced" and not dry_run:
+                there.update({"data": rec["data"], "updated": rec["updated"]})
             if verdict == "copied" and not dry_run:
                 dst.records[rec["id"] if rec["id"] not in dst.records else dst.fresh_id(rec["id"][0])] = rec
         out = {**base, "status": "dry_run" if dry_run else "merged", "counts": counts, "totals": totals, "relabelled": 0,
-               "refused": [], "refused_total": 0, "conflict_documents": []}
+               "refused": [], "refused_total": 0, "future_dated": 0, "edited_after_delete": self.edited_after_delete, "history": []}
         if not dry_run:
             gone = self.wikis.pop(src)
             out["removed"] = {"records": sum(1 for r in gone.records.values() if not r.get("deleted")), "node": src in self.node_keys}
