@@ -10,7 +10,7 @@
 import { type Device, needScope, needWiki, randomHex } from "./devices.js";
 import { ApiError, fail } from "./errors.js";
 import { onFeatureClosed } from "./focus.js";
-import { BASELINE_EDIT_REFUSAL, budgetProblem, gateStage, kindProblem, tagProblem } from "./gates.js";
+import { BASELINE_EDIT_REFUSAL, gateStage, kindProblem, tagProblem } from "./gates.js";
 import { checkAtomicRule } from "./atomic.js";
 import { piiGate } from "./piigate.js";
 import { sameSubject } from "./subject.js";
@@ -336,11 +336,8 @@ export function createRecord(repo: Repo, d: Device, wiki: string, body: CreateIn
     id, uid: kind === "N" ? "" : randomHex(16), kind, created: kind === "N" ? "" : ts, updated: existing ? stamp(existing.updated) : ts, deleted: false,
     alias, data: kind === "N" ? { ...data, alias: alias || null } : data, tags, links: key ? projectLinks(repo, wiki, [], key, "") : [],
   };
-  // A rule an agent device puts at stage 0 is stored there, inside the baseline's character budget (every other path
-  // that reaches stage 0 is budgeted too: a sync put, the operator's activation).
+  // A rule an agent device puts at stage 0 is stored there: the agent that files a rule decides its stage, and stage 0 has no size cap.
   if (kind === "R" && hasBaseline(tags)) {
-    const over = budgetProblem(repo, wiki, n, olds.map((o) => o.id));
-    if (over) fail("invalid", over);
     if (isAgent(d) && !olds.some((o) => hasBaseline(o.tags))) agentBaselineBudget(repo, d, 1);   // a supersede of stage 0 counted itself
   }
   const saved = repo.save(wiki, n, d.name, existing);
@@ -517,7 +514,7 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
   if (contentKey({ ...next, updated: rec.updated }) === contentKey(norm(rec)) && alias === rec.alias) return { record: toWire(rec), unchanged: true };
   if (editsBaseline) {
     // The same limits as a stage-0 supersede: the same subject and not the opposite (an inverted rule is a conflict for the
-    // operator), the baseline budget (this rule's old text leaves it) and the hourly count, which counts every edit.
+    // operator) and the hourly count, which counts every edit (stage 0 has no size cap).
     const was = String(rec.data["summary"] ?? "");
     const wasBody = String(rec.data["body"] ?? "");
     const nowSummary = String(next.data["summary"] ?? "");
@@ -526,8 +523,6 @@ export function patchRecord(repo: Repo, d: Device, wiki: string, ref: string, p:
       fail("invalid", `${rec.id} is baseline (stage 0): an edit keeps its subject and never turns it around or replaces it with another; the operator rewrites it`);
     }
     agentBaselineBudget(repo, d, 1);
-    const over = budgetProblem(repo, wiki, next);
-    if (over) fail("invalid", over);
     if (rec.device === d.name && String(rec.updated) >= hourAgo()) {
       repo.raw.sql.exec(`INSERT INTO device_events (ts, device, event, detail) VALUES (?, ?, ?, ?)`, nowIso(), d.id, BASELINE_EDIT_EVENT, rec.id);
     }

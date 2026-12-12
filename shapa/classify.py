@@ -40,6 +40,19 @@ not know (``stale``), and the near-duplicates it finds (``duplicates``, Dice ove
 :data:`DUP_DICE`, a pair that says the opposite excluded; within a wiki, and between the global wiki and a repo's when both are
 classified together). It reports duplicates and never deletes or merges one.
 
+``stage:0`` (J354, operator 2026-12-12: stage 0 has no size cap, and a rule about language, answers or operations belongs in it): a RULE
+(a principle included) of the GLOBAL wiki that carries no stage tag is promoted to stage 0, through the privileged ``db.retag``,
+when its text is about HOW THE AGENT WRITES (``language``), HOW AND WHEN IT ANSWERS THE OPERATOR (``answers``) or HOW IT WORKS
+(``operations``), by the same method as the action: the text is scored by BM25 against the fixed description of each of the three classes
+(:data:`STANDING_TEXT`) AND against the subject-matter topics that would make it a rule about something else (:data:`RIVAL_TEXT`: code,
+git, testing, security, design, deploy, client, finance, research). The best class is assigned only when ALL of these hold: it shares at least
+:data:`STANDING_MIN_WORDS` distinct words with its description, its score is at least :data:`STANDING_FLOOR`, it beats the best rival by
+the factor :data:`STANDING_MARGIN`, it shares at least :data:`STANDING_LEAD` times the distinct words of any rival, and, with vectors, the
+nearest description is a class and not a rival. A rule that is about language only in passing (a commit-message rule is about git) is
+reported UNCLEAR with the rival that took it and left as it is. Never promoted: a rule an agent device wrote (``shapa stage set`` is the
+operator's), one scoped to a service, a folder or a project (it applies there, not everywhere), a guard or policy row, one that already
+has a stage (its owner chose it), and anything outside the global wiki, which is the only one with a stage 0.
+
 Second pass (the model pass): a record the fast pass leaves without an action is put to a headless ``claude -p`` call (hooks
 off, stdin closed), in batches of :data:`MODEL_BATCH` until none is left, at most :data:`MODEL_MAX_CALLS` calls and
 :data:`MODEL_TOTAL_S` seconds a wiki and run (measured: see the constants). Each record is asked once until its text changes: a
@@ -114,6 +127,23 @@ TYPE_TEXT = {
     "shapa": "shapa wiki ledger memory rule rules skill skills hook hooks stage baseline scope classify bootstrap mcp harness "
              "feature job",
 }
+#: What a rule is about when it belongs at stage 0: the three classes (the fixed text a rule is scored against) ...
+STANDING_TEXT = {
+    "language": "language wording words word sentence sentences prose tone style plain concise short terse vocabulary phrasing grammar "
+                "spelling filler flattery emoji jargon naming names written writing text readable paragraph paragraphs capitalization",
+    "answers": "answer answers reply replies respond response message messages chat question questions asking final report summary "
+               "summaries length format timing interim status update updates recap explain brief verbose bullet table lead conclusion "
+               "operator tell",
+    "operations": "dispatch subagent subagents helper helpers delegate parallel verify verification confirm confirmation approval "
+                  "permission scope session goal loop attempts retries defer deferred checklist order stop finish complete slice slices "
+                  "workflow process operator away safe default ask autonomously",
+}
+#: ... and the subject-matter topics that would make a rule about something else (a rule that matches one of these better is not promoted).
+RIVAL_TEXT = {k: TYPE_TEXT[k] for k in ("code", "git", "testing", "security", "design", "deploy", "client", "finance", "research")}
+STANDING_FLOOR = 3.0   # BM25 score the best class must reach
+STANDING_MARGIN = 1.5  # ... and its lead over the best rival topic
+STANDING_MIN_WORDS = 2 # distinct words the text shares with the best class's description
+STANDING_LEAD = 2      # ... and at least this many times the distinct words of any rival topic's description
 TYPE_FLOOR = 3.0   # BM25 score a type must reach
 TYPE_MIN_WORDS = 2 # distinct words the text shares with the type's description
 TYPE_REL = 0.6     # ... and its share of the best type's score
@@ -169,6 +199,7 @@ class Report:
     model: dict = field(default_factory=lambda: {"asked": 0, "assigned": 0, "calls": 0, "remaining": 0, "unplaceable": 0,
                                                  "failed": 0, "unjudged": 0, "remembered": 0, "codes": []})
     untyped: list[Unclear] = field(default_factory=list)        # no type fits (or none yet)
+    unstaged: list[Unclear] = field(default_factory=list)       # a rule that came near stage 0 and was left (why), for the operator
     unattributed: list[Unclear] = field(default_factory=list)   # no action, service, folder or type: no scoped load brings it
     stale: list[Unclear] = field(default_factory=list)          # a service tag the repo's service map does not know
     duplicates: list[dict] = field(default_factory=list)        # {a, b, score, text}
@@ -179,7 +210,7 @@ class Report:
         one = lambda xs: [{"id": u.id, "reason": u.reason, "text": u.text} for u in xs]  # noqa: E731
         return {"wiki": self.wiki, "scanned": self.scanned, "model": self.model, "notes": self.notes,
                 "changes": [{"id": c.id, "added": c.added, "why": c.why, "text": c.text} for c in self.changes],
-                "unclear": one(self.unclear), "refused": self.refused, "untyped": one(self.untyped),
+                "unclear": one(self.unclear), "refused": self.refused, "untyped": one(self.untyped), "unstaged": one(self.unstaged),
                 "levels": self.levels, "unattributed": one(self.unattributed), "stale": one(self.stale),
                 "duplicates": self.duplicates}
 
@@ -188,6 +219,69 @@ class Report:
 
 _DOCS = {a: bm25.words(t) for a, t in ACTION_TEXT.items()}
 _VECTORS: dict[str, list[float]] = {}
+_STANDING_DOCS = {k: bm25.words(t) for k, t in STANDING_TEXT.items()}
+_RIVAL_DOCS = {k: bm25.words(t) for k, t in RIVAL_TEXT.items()}
+_STANDING_VECTORS: dict[str, list[float]] = {}
+
+
+def score_standing(text: str, vectors: bool = True) -> tuple[str | None, str, bool]:
+    """``(class, why, close)`` for *text*: the class (``language``, ``answers`` or ``operations``) when the five conditions of the module
+    text hold, else ``None`` and the reason; *close* says the text came near enough to be worth listing for the operator (it reached the
+    floor with the evidence of a class), so a rule that has nothing to do with the classes is not reported."""
+    text = str(text or "")[:SCAN_MAX]
+    query = bm25.words(text)
+    if not query:
+        return None, "no word that names a class", False
+    docs = {**{f"c:{k}": v for k, v in _STANDING_DOCS.items()}, **{f"r:{k}": v for k, v in _RIVAL_DOCS.items()}}
+    scores = bm25.bm25_scores(text, docs)
+    classes = sorted(((k[2:], s) for k, s in scores.items() if k.startswith("c:")), key=lambda kv: (-kv[1], kv[0]))
+    rivals = sorted(((k[2:], s) for k, s in scores.items() if k.startswith("r:")), key=lambda kv: (-kv[1], kv[0]))
+    (best, s1), (rival, r1) = classes[0], rivals[0]
+    qset = set(query)
+    shared = [w for w in dict.fromkeys(query) if w in set(_STANDING_DOCS[best])]
+    if len(shared) < STANDING_MIN_WORDS:
+        return None, "no word that names a class", False
+    if s1 < STANDING_FLOOR:
+        return None, f"weak: {best} scores {s1:.1f}, under {STANDING_FLOOR}", False
+    rival_words = {k: len(qset & set(d)) for k, d in _RIVAL_DOCS.items()}
+    if r1 > 0 and s1 < r1 * STANDING_MARGIN:
+        return None, f"about {rival}, not {best}: {best} scores {s1:.1f} against {r1:.1f}", True
+    for k, n in rival_words.items():
+        if n and len(shared) < STANDING_LEAD * n:
+            return None, f"mixed: {best} ({len(shared)} words) and {k} ({n} word{'s' if n != 1 else ''})", True
+    if vectors:
+        try:
+            from shapa import embed
+
+            if embed.available():
+                if not _STANDING_VECTORS:
+                    for k, t in {**{f"c:{k}": t for k, t in STANDING_TEXT.items()}, **{f"r:{k}": t for k, t in RIVAL_TEXT.items()}}.items():
+                        _STANDING_VECTORS[k] = embed.embed_one(t)
+                vec = embed.embed_one(text)
+                near = max(_STANDING_VECTORS, key=lambda k: (embed.cosine(vec, _STANDING_VECTORS[k]), k))
+                if near.startswith("r:"):
+                    return None, f"words say {best}, meaning says {near[2:]}", True
+        except Exception:
+            pass
+    return best, f"standing rule about {best}: " + ", ".join(shared[:6]), True
+
+
+def standing(it: "Item", vectors: bool = True) -> tuple[str | None, str, bool]:
+    """``(class, why, report)`` for a global rule: the class that puts it at stage 0, or why not (``report``: list it for the operator)."""
+    cls, why, close = score_standing(it.text, vectors)
+    if cls is None:
+        return None, why, close
+    tags = set(it.tags)
+    if any(t.startswith(db.STAGE_PREFIX) or t.startswith(db.PROPOSED_PREFIX) for t in tags):
+        return None, "", False                              # its owner chose a stage
+    if db.is_guard_row(tags):
+        return None, "", False
+    if str(it.source or "").startswith(db.AGENT_SOURCE_PREFIX):
+        return None, f"{cls}, but an agent device wrote it: `shapa stage set {it.id} 0` is the operator's", True
+    narrow = [t for t in sorted(tags) if t.startswith((db.SERVICE_PREFIX, db.FOLDER_PREFIX, db.PROJECT_PREFIX))]
+    if narrow:
+        return None, f"{cls}, but it is scoped ({narrow[0]}): it applies there, not everywhere", True
+    return cls, why, True
 
 
 def _nearest_by_vector(text: str) -> str | None:
@@ -342,6 +436,7 @@ class Item:
     name: str = ""
     version: int = 0
     need: tuple = ("action",)   # what the model pass is asked to place: "action", "type"
+    source: str = ""            # the row's source (an agent's rule is `agent:NAME`)
 
 
 def _skill_workflow_items(conn: sqlite3.Connection) -> tuple[list[Item], dict[str, list[tuple[int, str, list[str]]]]]:
@@ -400,7 +495,7 @@ def _items(conn: sqlite3.Connection) -> tuple[list[Item], dict]:
     out: list[Item] = []
     for r in db.rows(conn):
         if r.kind in ("R", "M"):
-            out.append(Item(r.id, db.KIND_NAMES[r.kind], f"{r.summary}\n{clean_body(r.body)[:TEXT_MAX]}", list(r.tags)))
+            out.append(Item(r.id, db.KIND_NAMES[r.kind], f"{r.summary}\n{clean_body(r.body)[:TEXT_MAX]}", list(r.tags), source=r.source))
     more, versions = _skill_workflow_items(conn)
     return out + more, versions
 
@@ -510,6 +605,14 @@ def classify_conn(conn: sqlite3.Connection, label: str, checkout: Path | None, *
             for n in svc_now:
                 if smap.by_name(n) is None:
                     rep.stale.append(Unclear(it.id, label, f"service {n!r} is not in this repo's service map", _short(it.text)))
+        # --- stage 0: a rule about language, answers or operations (the global wiki's baseline)
+        if is_global and it.kind == "rule":
+            cls, reason, report = standing(it, vectors)
+            if cls:
+                add.append(f"{db.STAGE_PREFIX}0")
+                why.append(reason)
+            elif report and reason:
+                rep.unstaged.append(Unclear(it.id, label, reason, _short(it.text)))
         add = [t for t in dict.fromkeys(add) if t not in it.tags]
         if not add:
             final[it.id] = set(it.tags)
@@ -916,6 +1019,9 @@ def render(rep: Report, *, unclear_shown: int = 12) -> list[str]:
     if len(rep.unclear) > unclear_shown:
         lines.append(f"{rep.wiki} ... and {len(rep.unclear) - unclear_shown} more unclear (all of them with --json)")
     lines += [f"{rep.wiki}: {n}" for n in rep.notes]
+    promoted = sum(1 for c in rep.changes if f"{db.STAGE_PREFIX}0" in c.added)
+    if promoted:
+        lines.append(f"{rep.wiki}: {promoted} rule(s) about language, answers or operations go to stage 0 (stage 0 has no size cap)")
     summary = model_summary(rep)
     if summary:
         lines.append(f"{rep.wiki}: {summary}")
@@ -923,6 +1029,10 @@ def render(rep: Report, *, unclear_shown: int = 12) -> list[str]:
         lines.append(f"{rep.wiki}: {rep.model['remaining']} record(s) not reached by the model pass: the next run takes them")
     elif rep.model["unplaceable"]:
         lines.append(f"{rep.wiki}: {rep.model['unplaceable']} record(s) the model cannot place stay unscoped (`scope_load --unscoped` lists them)")
+    for u in rep.unstaged[:unclear_shown]:
+        lines.append(f"{u.wiki} {u.id} not at stage 0: {u.reason}  {u.text}")
+    if len(rep.unstaged) > unclear_shown:
+        lines.append(f"{rep.wiki} ... and {len(rep.unstaged) - unclear_shown} more near stage 0 (all of them with --json)")
     for u in rep.untyped[:unclear_shown]:
         lines.append(f"{u.wiki} {u.id} untyped: {u.reason}  {u.text}")
     if len(rep.untyped) > unclear_shown:

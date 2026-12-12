@@ -1084,10 +1084,11 @@ TOOLS: list[dict[str, Any]] = [
                                    "must do it) and agent_task (an agent may take it) are the overall work: "
                                    "tasks standing alone in the global wiki, never one repo's code work (that "
                                    "is a feature, job or task of the repo's own ledger, `shapa ledger`). "
-                                   "stage:0 in `tags` on a rule puts it in the baseline (the "
-                                   "global wiki's 6,000-character budget, the personal-data gate "
-                                   "applies); on any other type it is stored as stage-proposed:0 "
-                                   "(the operator accepts it).",
+                                   "stage:0 in `tags` on a rule puts it in the baseline, which "
+                                   "every session receives in full and which has no size cap: "
+                                   "choose it for a rule about language, answers or how you work "
+                                   "(the personal-data gate applies); on any other type it is "
+                                   "stored as stage-proposed:0 (the operator accepts it).",
                 },
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "id": {

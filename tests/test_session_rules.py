@@ -4,6 +4,7 @@ cut note counts the rest). Every other rule (principles, the repo's, the project
 loads on demand, not at session start. The hosted twin is hosted/test/session-rules.test.ts."""
 
 import json
+import re
 
 import pytest
 
@@ -85,8 +86,14 @@ def test_every_stage_zero_rule_loads_and_no_note_is_printed_while_they_fit_the_h
     assert len(text) <= hookcap.HOOK_CAP
 
 
-def test_a_full_baseline_that_passes_the_hook_cap_is_cut_loudly_with_the_exact_count(central):
-    """The whole 6,000-character baseline plus the fixed lines can pass the hook's 8,000 characters: the cut names every rule left out."""
+def more_of(text: str) -> int:
+    """The count the `MEMPM MORE` line says follows on the next calls (0 when there is no such line)."""
+    found = re.search(r"^MEMPM MORE: (\d+) more stage-0 rules? follow", text, re.M)
+    return int(found.group(1)) if found else 0
+
+
+def test_a_full_baseline_that_passes_the_hook_cap_is_not_cut_and_says_the_rest_follows_with_the_exact_count(central):
+    """The whole baseline plus the fixed lines can pass the hook's 8,000 characters: the rest is pushed, and the line says how many."""
     g = central.conn(central.global_wiki)
     for i in range(37):
         raw_rule(g, i + 1, f"Baseline rule {i:02d} ".ljust(160, "x"), ["stage:0"])
@@ -94,8 +101,7 @@ def test_a_full_baseline_that_passes_the_hook_cap_is_cut_loudly_with_the_exact_c
     text = ctx(central)
     shown = len(mempm(text)["P"])
     assert len(text) <= hookcap.HOOK_CAP and shown >= 30
-    note = next((l for l in text.splitlines() if l.startswith(bootstrap.MEMPM_CUT)), "")
-    assert (bootstrap.parse_cut(note)["P"] if note else 0) == 37 - shown      # shown or counted, never silently dropped
+    assert bootstrap.MEMPM_CUT not in text and more_of(text) == 37 - shown      # shown or counted, never silently dropped
 
 
 def test_more_stage_zero_rules_than_the_list_holds_are_counted_never_silent(central):
@@ -107,8 +113,7 @@ def test_more_stage_zero_rules_than_the_list_holds_are_counted_never_silent(cent
     text = ctx(central)
     shown = len(mempm(text)["P"])
     assert 0 < shown <= bootstrap.MEMPM_MAX["P"]
-    note = next(l for l in text.splitlines() if l.startswith(bootstrap.MEMPM_CUT))
-    assert bootstrap.parse_cut(note)["P"] == n - shown            # exact: every stage-0 rule is shown or counted
+    assert bootstrap.MEMPM_CUT not in text and more_of(text) == n - shown    # exact: every stage-0 rule is shown or counted
     assert bootstrap.SKILL_GATE in text and "WRITE BACK" in text
 
 

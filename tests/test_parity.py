@@ -64,8 +64,9 @@ def _list(name: str, seen=()) -> list[str]:
     return out
 
 
-def test_the_baseline_budget_is_6000_characters_on_both_sides():
-    assert _number("BASELINE_BUDGET") == db.BASELINE_BUDGET == 6000
+def test_stage_zero_has_no_size_cap_on_either_side():
+    assert "BASELINE_BUDGET" not in _ts_files() and not hasattr(db, "BASELINE_BUDGET")
+    assert "budgetProblem" not in _ts_files() and "baselineCost" not in _ts_files()
 
 
 def test_a_project_item_is_at_most_500_characters_on_both_sides():
@@ -162,6 +163,8 @@ def test_the_reload_sentences_and_budget_are_the_same():
     assert consts["RELOAD_SKILLS"] == bootstrap.RELOAD_SKILLS
     # a reload never cuts its stage-0 rules: what does not fit goes on the next page, and both sides say so with the same words
     assert consts["MEMPM_MORE"] == bootstrap.MEMPM_MORE == "MEMPM MORE: "
+    # ... and what they say is that the rest is pushed unasked: the same sentence on both sides, asking the agent for nothing
+    assert consts["MORE_FOLLOWS"] == bootstrap.MORE_FOLLOWS and "nothing to call" in bootstrap.MORE_FOLLOWS
     budget = re.search(r"export const RELOAD_BUDGET = (\d+);", _ts_files())
     assert budget and int(budget.group(1)) == reload.BUDGET
     # a delivery the server pushes (J319) has room for the whole baseline, and no more than the hook cap the engine's session start keeps to

@@ -240,53 +240,28 @@ def test_global_principles_and_memories_are_staged_and_the_mempm_shows_their_dat
     assert [e[1:] for e in mem["M"]] == [["2026-10-06", "The deploy host is called atlas."]]
 
 
-def test_the_stage_budget_is_never_raised_the_newest_principles_are_staged_first(wikis, tmp_path):
-    budget = db.BASELINE_BUDGET
+def test_every_principle_and_memory_is_staged_whatever_the_size_of_the_baseline(wikis, tmp_path):
     pad = " and say so in the review notes before the change is merged into the shared branch for good."
     many = [entry(f"Keep area number {i:02d} aligned with the written plan before any change of kind {i * 7}{pad}"[:150],
                   date=f"2026-11-{1 + i % 28:02d}", sources=("src/R%d" % i, "other/I%d" % i)) for i in range(55)]
     mems = [memory(f"Fact number {i:02d} about the setup of the shared tooling.") for i in range(5)]
+    c = wikis.conn(wikis.global_wiki)
+    try:
+        for i in range(31):        # 31 standing rules of 160 characters are there already: far past the old 6,000 with the rest
+            db.add_row(c, "R", f"Standing rule {i:02d} " + "f" * 144, "a body that costs nothing", tags=["stage:0"], privileged=True)
+    finally:
+        c.close()
     res = run(wikis, dump(tmp_path, "global", principles=many, memories=mems))
-    assert db.BASELINE_BUDGET == budget
     c = wikis.conn(wikis.global_wiki)
     try:
         used = stages.baseline_size(c)
-        staged = [r for r in db.rows(c, "R") if "stage:0" in r.tags]
         rest = [r for r in db.rows(c, "R") if "stage:0" not in r.tags]
     finally:
         c.close()
-    assert used <= budget and res["baseline"] == {"used": used, "budget": budget}
-    assert res["staged"]["principle"] == len(staged) and res["not_staged"]["principle"] == len(rest) > 0
-    assert min(learn.date_of(r) for r in staged) >= max(learn.date_of(r) for r in rest)
-    assert res["staged"]["memory"] == 0 and res["not_staged"]["memory"] == 5     # no memory beside a principle left out
-    ov = res["overflow"]
-    assert ov["over"] == ov["needed"] - ov["available"] > 0 and ov["budget"] == budget
-
-
-def test_memories_are_staged_most_recent_first_while_the_budget_holds(wikis, tmp_path):
-    base = "x" * 400
-    mems = [memory(f"Fact {i:02d} {base}"[:150], date=f"2026-10-{10 + i:02d}") for i in range(12)]
-    # 12 memories of 150 characters plus their evidence line do not all fit once a principle is there
-    p = entry("Keep each change small and reviewed before it merges.")
-    c = wikis.conn(wikis.global_wiki)
-    try:
-        # the budget counts one-line summaries only: 31 standing rules of 160 characters fill most of it
-        for i in range(31):
-            db.add_row(c, "R", f"Standing rule {i:02d} " + "f" * 144, "a body that costs nothing", tags=["stage:0"],
-                       privileged=True)
-    finally:
-        c.close()
-    res = run(wikis, dump(tmp_path, "global", principles=[p], memories=mems))
-    assert res["staged"]["principle"] == 1
-    assert 0 < res["staged"]["memory"] < 12 and res["not_staged"]["memory"] == 12 - res["staged"]["memory"]
-    c = wikis.conn(wikis.global_wiki)
-    try:
-        staged = sorted(r.created[:10] for r in db.rows(c, "M") if "stage:0" in r.tags)
-        left = sorted(r.created[:10] for r in db.rows(c, "M") if "stage:0" not in r.tags)
-        assert stages.baseline_size(c) <= db.BASELINE_BUDGET
-    finally:
-        c.close()
-    assert staged[0] >= left[-1]
+    assert used > 12000 and not rest
+    assert res["staged"]["principle"] == 55 and res["staged"]["memory"] == 5
+    assert res["not_staged"] == {"principle": 0, "memory": 0} and res["baseline"] == {"used": used}
+    assert "overflow" not in res
 
 
 def test_a_repo_wiki_import_stages_nothing(wikis, tmp_path):

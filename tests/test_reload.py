@@ -107,24 +107,26 @@ def _ids(text):
     return [e[0] for e in json.loads(next(l for l in text.split("\n") if l.startswith('{"P":')))["P"]]
 
 
-def test_a_reload_over_its_budget_pages_its_stage_zero_rules_and_cuts_none(world):
+def test_a_reload_over_its_budget_says_the_rest_follows_cuts_none_and_the_pages_read_by_hand_cover_every_rule(world):
     g = world.conn(world.global_wiki)
-    for i in range(40):     # stage-0 rules fill the 6,000-character baseline, more than a reload leaves room for
+    for i in range(40):     # stage-0 rules past what a reload leaves room for
         db.add_row(g, "R", f"Stage zero rule number {i:02d}: " + "x" * 100, "", privileged=True, tags=["stage:0"])
     g.close()
     built = reload.build(str(world.repo), "compact")
     assert len(built.text) <= reload.BUDGET
     assert "MEMPM CUT" not in built.text
     assert len(built.refs) < 41
-    pages, text = [built.text], built.text
-    for _ in range(10):
-        found = re.search(r"^MEMPM MORE: (\d+) more rules? \(P\) of the stage-0 rules; load the next: `shapa reload show --after (R\d+)`", text, re.M)
-        if not found:
+    found = re.search(r"^MEMPM MORE: (\d+) more stage-0 rules follow on your next calls, sent unasked: nothing to call\.$", built.text, re.M)
+    assert found and int(found.group(1)) == 41 - len(built.refs)         # a notice, not a call the agent has to make
+    assert "reload show" not in built.text
+    pages, last = [built.text], _ids(built.text)[-1]
+    for _ in range(10):                          # `shapa reload show --after` still reads a page by hand
+        nxt = reload.more(str(world.repo), last, trigger="compact")
+        if nxt is None:
             break
-        nxt = reload.more(str(world.repo), found.group(2), trigger="compact")
-        assert nxt is not None and len(nxt.text) <= reload.BUDGET and "MEMPM CUT" not in nxt.text
+        assert len(nxt.text) <= reload.BUDGET and "MEMPM CUT" not in nxt.text
         pages.append(nxt.text)
-        text = nxt.text
+        last = _ids(nxt.text)[-1]
     assert len(pages) > 1 and "MEMPM MORE" not in pages[-1]
     seen = [i for page in pages for i in _ids(page)]
     assert sorted(seen, key=lambda r: int(r[1:])) == seen and len(seen) == len(set(seen)) == 41   # every stage-0 rule, once, in order

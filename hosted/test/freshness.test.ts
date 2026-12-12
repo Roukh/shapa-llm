@@ -356,14 +356,14 @@ describe("bot freshness: what the server can and cannot see of a compaction (J34
 const FILLER = "keep the stated scope and report each change with its file and line number so the operator can check the work quickly and fully. ";
 const longRule = (k: number, i: number) => `Baseline rule ${k}-${String(i).padStart(2, "0")}: ${FILLER}`.slice(0, 150).trimEnd();
 const FULL = 36;
-async function fullWorld() {
+async function fullWorld(count = FULL) {
   const operator = await mintAll(`operator-${++n}`);
   await wiki(operator.token, "global", "global");
   await clearStageZero(operator.token);
   const k = n;
   const texts: string[] = [];
   const ops: unknown[] = [];
-  for (let i = 0; i < FULL; i++) {
+  for (let i = 0; i < count; i++) {
     texts.push(longRule(k, i));
     ops.push(put(row(`R${9000 + k * 100 + i}`, texts[i]!, { tags: ["stage:0"] })));
   }
@@ -398,11 +398,28 @@ describe("bot freshness: a cut delivery is never marked delivered (B1)", () => {
     expect(freshOf(await read(bot.token))).toBeUndefined();
   });
 
+  it("a stage 0 far over the old 6,000 characters (90 rules, 13,500) is accepted and delivered whole across the first calls, each rule once, the start asking for nothing", async () => {
+    const { texts } = await fullWorld(90);
+    const bot = await baseline();
+    const s = await start(bot.token);
+    expect(s.text).toContain("MEMPM MORE");
+    expect(s.text).toContain("nothing to call");
+    expect(s.text).not.toContain("MEMPM CUT");
+    expect(s.text).not.toMatch(/load the next|after: "R/);
+    const rest = await drain(bot.token);
+    expect(rest.length).toBeGreaterThan(0);
+    for (const b of rest) expect(b.length).toBeLessThanOrEqual(8000);   // a pushed block keeps the hook cap; the start has its own budget
+    expect(tally(texts, [s.text, ...rest])).toEqual(texts.map(() => 1));
+    expect(freshOf(await read(bot.token))).toBeUndefined();
+  });
+
   it("a session_start with a small budget is cut, stays owed, and the next call carries every rule once", async () => {
     const { texts } = await fullWorld();
     const bot = await baseline();
     const s = await start(bot.token, { budget: 2000 });
-    expect(s.text).toContain("MEMPM CUT");
+    expect(s.text).toContain("MEMPM MORE");
+    expect(s.text).toContain("nothing to call");   // the rest is pushed: the line asks the bot for nothing
+    expect(s.text).not.toContain("MEMPM CUT");
     const rest = await drain(bot.token);
     expect(rest.length).toBeGreaterThan(0);
     expect(tally(texts, [s.text, ...rest])).toEqual(texts.map(() => 1));
@@ -424,7 +441,8 @@ describe("bot freshness: a cut delivery is never marked delivered (B1)", () => {
     const { texts } = await fullWorld();
     const bot = await baseline();
     const s = await start(bot.token, { budget: 4500 });
-    expect(s.text).toContain("MEMPM CUT");
+    expect(s.text).toContain("MEMPM MORE");
+    expect(s.text).not.toContain("MEMPM CUT");
     const carried = texts.filter((t) => s.text.includes(t));
     expect(carried.length).toBeGreaterThan(0);
     expect(carried.length).toBeLessThan(texts.length);

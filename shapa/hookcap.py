@@ -26,7 +26,7 @@ import sys
 
 HOOK_CAP = 8000
 #: The lines a cut never takes: from the start through PRECEDENCE, and these from the gate on.
-KEEP_PREFIXES = ("PRECEDENCE:", "SKILL GATE:", "WRITE BACK:", "MEMPM CUT:", "SYNC:", "</shapa-memory>")
+KEEP_PREFIXES = ("PRECEDENCE:", "SKILL GATE:", "WRITE BACK:", "MEMPM CUT:", "MEMPM MORE:", "SYNC:", "</shapa-memory>")
 _UNREADABLE = ("MEMPM CUT: left out the principles, mistakes and memories (the block could not be read); "
                "load them: `shapa row list R`, `shapa row list I`, `shapa row list M`, or `shapa bootstrap --full`.")
 _FALLBACK = ("<shapa-memory>\nshapa session start could not be built; run `shapa bootstrap` by hand to see why.\n"

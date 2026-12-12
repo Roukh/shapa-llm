@@ -64,12 +64,17 @@ export const RELOAD_KEEP = "AFTER A SUMMARY OF YOUR CONTEXT (a compaction, /comp
 export const COMPACT_HINT = "After a summary of your context, first call `session_start` {reload: true, trigger: \"compact\"}.";
 /** The most characters of one reload: lean, so it is cheap to ask for at every task. */
 export const RELOAD_BUDGET = 5000;
-/** The most characters of a delivery the server pushes (J319): room for the whole stage-0 baseline (6,000 characters of rule text, one JSON entry
- *  each) and the fixed lines, under the hook cap the engine's session start shares (`hookcap.HOOK_CAP`; tests/test_parity.py). */
+/** The most characters of ONE delivery the server pushes (J319), under the hook cap the engine's session start shares (`hookcap.HOOK_CAP`;
+ *  tests/test_parity.py). Stage 0 has no size cap (operator, 2026-12-12): what one delivery cannot hold stays owed to the session and the
+ *  next call carries it, so a stage 0 of any size reaches a device in as many calls as it needs. */
 export const FRESH_BUDGET = 8000;
 /** What a start says when more of it follows (J319): a reload's stage-0 rules past its lean budget (`after` names the last rule delivered), and
  *  a `full` start's rules and live features past the room it has (`page`). Nothing is cut: the next call loads the rest. */
 export const MEMPM_MORE = "MEMPM MORE: ";
+/** What a delivery to a device with a session says when stage-0 rules did not fit it: the rest is pushed on the next calls, so the line asks for
+ *  nothing. The local engine prints the same (`bootstrap.MORE_FOLLOWS`; tests/test_parity.py). */
+export const MORE_FOLLOWS = "{n} more stage-0 rule{s} follow on your next calls, sent unasked: nothing to call.";
+const moreFollows = (n: number): string => MEMPM_MORE + MORE_FOLLOWS.replace("{n}", String(n)).replace("{s}", n !== 1 ? "s" : "");
 export const FULL_MORE = "FULL START MORE: ";
 /** The room of a later page of a `full` start: the scoped load's own page (`scopeload.SCOPE_PAGE_CHARS`). */
 const FULL_PAGE_CHARS = 6000;
@@ -150,7 +155,8 @@ const MEMPM_SHARE = 0.9;
 
 const WRITE_FULL =
   "WRITE BACK: call `save` {wiki, type, summary, body?, tags?}; type memory|rule|issue|decision|idea|human_task|agent_task|document|note; " +
-  'wiki is "global" or a repo key (`wikis`). Save every decision, idea and task. Never put secrets in.';
+  'wiki is "global" or a repo key (`wikis`). Save every decision, idea and task. A rule about language, answers or how you work gets tags ["stage:0"]: ' +
+  'every session receives it. Never put secrets in.';
 // A baseline device (the consent page's box, or a token minted so) is shown only what it may write.
 const WRITE_BASELINE =
   "WRITE BACK: call `save` {wiki, type, summary, body?, tags?}; type decision|idea|human_task|agent_task|document|note; " +
@@ -268,8 +274,8 @@ function stageZeroRules(repo: Repo): { rows: ReturnType<typeof stagedRows>; tota
 }
 
 /** The rules and memories for the wikis in scope. A session start carries the stage-0 rules, ALL of them, and the stage-0 memories
- *  (operator, 2026-12-11, shapa M68, job J275): the 6,000-character baseline budget keeps them small, and one the list's maximum
- *  or the read bound leaves out is counted, so the cut note names it. Every other rule (principles, the repo's, the project's,
+ *  (operator, 2026-12-11, shapa M68, job J275): stage 0 has no size cap, and one the list's maximum
+ *  or the read bound leaves out stays owed to the session and the next calls push it (a device without a session is told by a cut note). Every other rule (principles, the repo's, the project's,
  *  staged, the rest of the global wiki) and every mistake loads on demand, not here. X stays empty. The `stage` argument widens the
  *  memories alone. The stage-0 rows are the operator's standing text for every authenticated device, so `baselineOn` (the global
  *  wiki exists) prints them even for a device whose wiki list leaves out `global` (`from.global` false). A baseline view reads no
@@ -444,7 +450,9 @@ export function composeInstructions(
       used += n;
     }
     const rest = left.length - take.length;
-    const more = rest ? `${MEMPM_MORE}${rest} more rule${rest !== 1 ? "s" : ""} (P); load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), reload }, `after: "${take[take.length - 1]![0]}"`)}.` : "";
+    const more = !rest ? "" : opts.gate
+      ? moreFollows(rest) // a device with a session is pushed the rest on its next calls
+      : `${MEMPM_MORE}${rest} more rule${rest !== 1 ? "s" : ""} (P); load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), reload }, `after: "${take[take.length - 1]![0]}"`)}.`;
     const over = mem.cut?.P ?? 0;
     return {
       text: [lead, `${MEMPM_HEAD}\n${mempmJson({ P: take, X: [], M: [] })}`, more, over ? cutNote({ P: over, X: 0, M: 0 }) : ""].filter(Boolean).join("\n\n"),
@@ -504,8 +512,10 @@ export function composeInstructions(
   let loaded: string[] = [];
   let cut = mem.cut?.P ?? 0;
   if (mem.P.length || mem.X.length || mem.M.length) {
-    // An asked reload keeps room for its MORE line, so a baseline that does not fit the lean budget goes on the next call, never cut.
-    const cap = Math.min(room, Math.floor(total * MEMPM_SHARE)) - (pagedReload ? MORE_ROOM : 0);
+    // A delivery keeps room for its MORE line, so a baseline that does not fit goes on the next call, never cut: a device with a session is
+    // pushed it, any other asks for the next page of an asked reload.
+    const pushesRest = opts.gate === true;
+    const cap = Math.min(room, Math.floor(total * MEMPM_SHARE)) - (pagedReload || pushesRest ? MORE_ROOM : 0);
     const fitted = mempmSection(mem, Math.max(0, cap));
     const { block, kept } = fitted;
     let note = fitted.note;
@@ -515,7 +525,11 @@ export function composeInstructions(
     }
     cut = mem.P.length - kept.P + (mem.cut?.P ?? 0);
     const rest = mem.P.length - kept.P;
-    if (pagedReload && rest > 0) {
+    if (pushesRest && cut > 0) {
+      // stage-0 rules left out stay owed to the session (`cut` counts the ones a maximum refused too): say they follow; mistakes and memories are still cut and counted
+      const xm = cutNote({ P: 0, X: mem.X.length - kept.X + (mem.cut?.X ?? 0), M: mem.M.length - kept.M + (mem.cut?.M ?? 0) });
+      note = [xm, moreFollows(cut)].filter(Boolean).join("\n");
+    } else if (pagedReload && rest > 0) {
       const last = kept.P > 0 ? mem.P[kept.P - 1]![0] : "R0";
       note = [mem.cut?.P ? cutNote({ P: mem.cut.P, X: 0, M: 0 }) : "", `${MEMPM_MORE}${rest} more rule${rest !== 1 ? "s" : ""} (P) of the stage-0 rules; load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), reload }, `after: "${last}"`)}.`].filter(Boolean).join("\n");
     }

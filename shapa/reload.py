@@ -12,10 +12,10 @@ the start, so the rules have to be handed back by the harness's own events:
   pending, or a rule changed). ``shapa reload hooks cursor`` prints the ``hooks.json`` to merge by hand.
 * Any MCP client: the tool ``reload``; the hosted store has ``session_start`` with ``reload: true``.
 
-The reload is lean: the northstar and fires, then only the rules a task needs (stage 0, the learned principles,
-this repo's rules, the global rules tagged for this project), the names of the skills the prompt matches, the
-skill gate and the write-back line, in at most :data:`BUDGET` characters. The stage-0 rules that do not fit are never cut: the reload ends with a
-``MEMPM MORE`` line that names the next page (``shapa reload show --after R12``, the MCP tool ``reload`` with ``after``: :func:`more`).
+The reload is lean: the northstar and fires, then only the stage-0 rules, the names of the skills the prompt matches, the
+skill gate and the write-back line, in at most :data:`BUDGET` characters. The stage-0 rules that do not fit are never cut and never
+left to be asked for: the reload says in one ``MEMPM MORE`` line that the rest follows, and ``shapa.baseline`` pushes it on the next
+hook calls (the MCP tool ``reload`` carries all of them, :data:`TOOL_BUDGET`; ``shapa reload show --after R12`` reads a page by hand: :func:`more`).
 It is deduplicated against what the session already holds: each session keeps a digest of the rules it was last
 given (derived index table ``s_reload``) and a prompt prints nothing while the digest holds and the rule
 databases did not change.
@@ -49,6 +49,10 @@ from shapa import config, db, metrics
 
 #: Characters of one reload: far under the hook cap (``hookcap.HOOK_CAP``), so a reload is cheap to carry each time.
 BUDGET = 5000
+#: Characters of the reload an MCP client asks for (the ``reload`` tool): a tool result is no hook output and no hook pushes into it, so it
+#: carries every stage-0 rule. An MCP client reads far more than a hook cap in a result (Claude Code's own tool-result limit is 25,000
+#: tokens); 40,000 characters is about 10,000 tokens, a stage 0 of about 250 rules.
+TOOL_BUDGET = 40_000
 #: Idle seconds after which the next prompt is a new task (``$SHAPA_RELOAD_GAP_S`` overrides).
 TASK_GAP_S = 1800
 KIND = "reload"
@@ -118,19 +122,19 @@ def skill_names(start, text: str) -> list[str]:
 
 
 def build(start, trigger: str, *, prompt: str = "", fallback_skills: list[str] | None = None,
-          budget: int = BUDGET, roots=None) -> Built | None:
+          budget: int = BUDGET, roots=None, hook_cap: int | None = None) -> Built | None:
     """The reload text for the wikis around *start*, and what it loaded. None when there is nothing to say."""
     from shapa import bootstrap
 
     roots = roots if roots is not None else config.wiki_roots(start)
     names = skill_names(start, prompt) or list(fallback_skills or [])
-    text = bootstrap.build_focused(roots, budget, reload=trigger, skills=names)
+    text = bootstrap.build_focused(roots, budget, reload=trigger, skills=names, hook_cap=hook_cap)
     if not text:
         return None
     refs = refs_of(bootstrap._LOADED["p"][:bootstrap._LOADED["head"]])
-    # The digest is the stage-0 rules' alone: they are what a session start carried, so a change of one of those is what a
-    # later prompt must tell apart (the principles and the repo's rules are the reload's extra, and load on demand).
-    return Built(text, refs, digest_of(refs[:bootstrap._LOADED["base"]]), names)
+    # The digest is every stage-0 rule's, the printed ones and the ones the hook pushes after them: a change of any of those is what
+    # a later prompt must tell apart (the principles and the repo's rules load on demand).
+    return Built(text, refs, digest_of(refs_of(bootstrap._LOADED["all"])), names)
 
 
 def more(start, after: str, *, trigger: str = "task", roots=None) -> Built | None:
@@ -180,8 +184,10 @@ def _put_state(conn, session: str, *, digest: str, fp: str, pending: int = 0, sk
 
 
 def record(home, session: str, trigger: str, built: Built, *, harness: str, roots, agent: str = "", source: str = "",
-           keep_state: bool = True) -> bool:
-    """Log one delivery (the event) and remember what the session now holds (the state). Never raises."""
+           keep_state: bool = True, key: str = "") -> bool:
+    """Log one delivery (the event) and remember what the session now holds (the state). The session (or, with *key*, the subagent
+    inside it) now holds exactly the stage-0 rules this text printed, and the hook pushes it the rest (``shapa.baseline``).
+    Never raises."""
     try:
         if home is None or not db.exists(home):
             return False
@@ -205,6 +211,10 @@ def record(home, session: str, trigger: str, built: Built, *, harness: str, root
                          (metrics._iso(metrics._utc()), KIND, str(session or "")[:8], trigger, float(len(refs)), blob))
             if keep_state and session:
                 _put_state(conn, session, digest=built.digest, fp=fingerprint(roots), skills=built.skills)
+            if key != "-" and (key or session):
+                from shapa import baseline
+
+                baseline.mark(conn, key or session[:120], built.refs)
             conn.commit()
         finally:
             conn.close()
@@ -251,10 +261,10 @@ def note_start(roots, session: str, source: str, text: str, *, harness: str = "c
 
         home = metrics.home_of(roots)
         loaded = bootstrap._LOADED
-        if home is None or not session or not loaded["p"]:
+        if home is None or not session or not (loaded["p"] or loaded["all"]):
             return
         refs = refs_of(loaded["p"][:loaded["head"]])
-        record(home, session, "start", Built(text, refs, digest_of(refs)), harness=harness, roots=roots, source=source)
+        record(home, session, "start", Built(text, refs, digest_of(refs_of(loaded["all"]))), harness=harness, roots=roots, source=source)
     except Exception:
         pass
 
@@ -337,8 +347,11 @@ def hook(data: dict) -> str:
         built = build(cwd, "subagent", roots=roots)
         if built is None:
             return ""
+        from shapa import baseline
+
         record(home, session, "subagent", built, harness="claude-code", roots=roots,
-               agent=str(data.get("agent_type") or data.get("agent_id") or ""), keep_state=False)
+               agent=str(data.get("agent_type") or data.get("agent_id") or ""), keep_state=False,
+               key=baseline.session_key(data) if data.get("agent_id") else "-")   # no agent id: never reset the parent's marks
         return _envelope("SubagentStart", built.text)
     if event != "UserPromptSubmit" or not session:
         return ""
@@ -382,7 +395,10 @@ def _cursor(data: dict, event: str) -> str:
         return json.dumps({"additional_context": built.text}) + "\n"
     trigger = _decide(home, roots, session)
     if not trigger:
-        return ""
+        from shapa import baseline
+
+        pushed = baseline.push(home, roots, session[:120])   # the stage-0 rules the start could not hold
+        return json.dumps({"additional_context": pushed}) + "\n" if pushed else ""
     built = _deliver(cwd, roots, home, session, trigger, prompt="", harness="cursor")
     return json.dumps({"additional_context": built.text}) + "\n" if built else ""
 
@@ -399,7 +415,7 @@ def tool(cwd, text: str = "", session: str = "", after: str = "") -> dict:
         except ValueError as exc:
             return {"text": f"invalid: {exc}", "rules": 0, "error": True}
         return {"text": page.text if page else "", "rules": len(page.refs) if page else 0}
-    built = build(cwd, "tool", prompt=text, roots=roots)
+    built = build(cwd, "tool", prompt=text, roots=roots, budget=TOOL_BUDGET, hook_cap=TOOL_BUDGET + 200)
     if built is None:
         return {"text": "", "rules": 0}
     record(metrics.home_of(roots), session, "tool", built, harness="mcp", roots=roots, keep_state=bool(session))

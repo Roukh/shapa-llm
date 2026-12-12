@@ -5,12 +5,12 @@ A stage is the tag ``stage:N`` (one digit, 0-9) on a rule, a memory or a skill v
 stages load on demand through search, and a lower stage ranks first on a tie. A record with no
 stage is on demand too.
 
-``stage:0`` is the operator's, like skill activation: only the local CLI sets it (this module's
-commands, ``shapa row add|tag``, ``shapa save``). From anything else (the MCP tools, a hook, a
-pulled record) it is stored as ``stage-proposed:0``, which no session start ever serves, and the
-operator lists those with ``shapa stage pending`` and accepts one with ``shapa stage set ID 0``.
-The baseline of a wiki is capped at :data:`db.BASELINE_BUDGET` characters (a rule or memory counts
-its one-line summary, the only text a session start prints; a skill its description), so a session start cannot be flooded.
+The local CLI sets ``stage:0`` (this module's commands, ``shapa row add|tag``, ``shapa save``, ``shapa classify``). The agent
+that files a RULE decides its stage (operator, 2026-12-12): ``shapa learn apply`` with a stage choice and the local MCP ``save`` of a
+rule keep ``stage:0``; for any other record, from a hook or a pulled record it is stored as ``stage-proposed:0``, which no session
+start ever serves, and the operator lists those with ``shapa stage pending`` and accepts one with ``shapa stage set ID 0``.
+Stage 0 has no size cap (R198: a count or size is capped only where a measured limit forces it): the session start and every
+reload deliver all of it, and a hook pushes what one output cannot hold on the next calls (``shapa.baseline``).
 
 CLI::
 
@@ -50,14 +50,6 @@ def _resolve(conn: sqlite3.Connection, ident: str) -> str:
     raise db.LedgerError(f"no rule, memory or skill version {ident!r}")
 
 
-def description_size(body: str) -> int:
-    """What a skill version's ``SKILL.md`` *body* counts against the baseline: its description."""
-    from shapa import skills
-
-    fields, _ = skills._split(body or "")
-    return len(skills._description(fields.get("description", "")))
-
-
 def _skill_size(conn: sqlite3.Connection, doc_id: str) -> int:
     from shapa import skills
 
@@ -67,7 +59,7 @@ def _skill_size(conn: sqlite3.Connection, doc_id: str) -> int:
 
 
 def record_size(conn: sqlite3.Connection, record_id: str) -> int:
-    """What a record counts against the baseline budget."""
+    """What a record adds to the baseline listing: the characters a session start prints for it."""
     if record_id[:1] == db.DOC_KIND:
         if db.WORKFLOW_TAG in db._tags_of(conn, record_id):
             d = db.get_doc(conn, record_id)  # a workflow counts its title, like a rule its summary
@@ -97,21 +89,6 @@ def baseline_ids(conn: sqlite3.Connection, *, threshold: int = 0) -> list[str]:
 
 def baseline_size(conn: sqlite3.Connection, *, exclude: str | None = None) -> int:
     return sum(record_size(conn, i) for i in baseline_ids(conn) if i != exclude)
-
-
-def check_budget(conn: sqlite3.Connection, record_id: str | None, size: int | None) -> None:
-    """Refuse a stage-0 record that would take the baseline past the cap. *size* is the record's
-    (new) size, or ``None`` to measure the stored one; the record's own current size is not
-    counted twice."""
-    if record_id and record_id[:1] == db.DOC_KIND and "status:active" not in db._tags_of(conn, record_id):
-        return  # a skill or workflow version that is not in use is not served: activation checks the cap
-    own = size if size is not None else (record_size(conn, record_id) if record_id else 0)
-    now = baseline_size(conn)
-    total = baseline_size(conn, exclude=record_id) + own
-    if total > db.BASELINE_BUDGET:
-        raise db.LedgerError(f"the baseline holds {now} of {db.BASELINE_BUDGET} characters; this record "
-                             f"would make it {total}. Shorten it, or move another record off stage 0 "
-                             "(`shapa stage list`)")
 
 
 def set_stage(conn: sqlite3.Connection, ident: str, stage: int) -> str:
@@ -156,7 +133,7 @@ def listing(conn: sqlite3.Connection) -> dict:
     records = sorted(({"stage": int(t[-1]), "id": i, "size": record_size(conn, i), "summary": _summary(conn, i)}
                       for t, i in found),
                      key=lambda r: (r["stage"], "RMD".find(r["id"][:1]), int(r["id"][1:] or 0)))
-    return {"records": records, "baseline_used": baseline_size(conn), "baseline_budget": db.BASELINE_BUDGET}
+    return {"records": records, "baseline_used": baseline_size(conn)}
 
 
 def pending(conn: sqlite3.Connection) -> list[dict]:
@@ -179,7 +156,7 @@ def run_stage(argv: list[str]) -> int:
     cl = add("clear", help="take a record off every stage (on demand again)")
     cl.add_argument("id")
     cl.add_argument("--scope", **scope_kw)
-    ls = add("list", help="staged records, lowest first, and the baseline budget used")
+    ls = add("list", help="staged records, lowest first, and the baseline size")
     ls.add_argument("--scope", **scope_kw)
     ls.add_argument("--json", action="store_true")
     pe = add("pending", help="records proposed for the baseline (stage-proposed:0), "
@@ -210,7 +187,7 @@ def run_stage(argv: list[str]) -> int:
             else:
                 for r in data["records"]:
                     print(f"stage {r['stage']} {r['id']} ({r['size']} chars) {r['summary']}")
-                print(f"baseline: {data['baseline_used']} of {data['baseline_budget']} characters")
+                print(f"baseline: {data['baseline_used']} characters (no cap)")
     finally:
         conn.close()
     return 0

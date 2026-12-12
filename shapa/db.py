@@ -126,7 +126,6 @@ MAX_TAGS = 100  # tags on one record, as the wire format (syncrec) allows
 #: sets it, and the session start and a scoped load label a record that carries it as agent-written.
 AGENT_SOURCE_PREFIX = "agent:"
 AGENT_SOURCE = AGENT_SOURCE_PREFIX + "mcp"
-BASELINE_BUDGET = 6000  # characters of the global wiki's stage-0 set; the Worker holds the same constant
 _STAGE_RE = re.compile(r"^stage:[0-9]$")
 #: A note under this folder never carries the hosted store's access marker ``stage:0`` (operator, 2026-12-10).
 RESEARCH_PREFIX = "research/"
@@ -1090,14 +1089,8 @@ def check_stage_tags(tags, letter: str, note_id=None) -> None:
         raise LedgerError("a stage applies to rules, memories, skill versions and workflows only")
 
 
-def _stage_budget_check(conn: sqlite3.Connection, record_id: str | None, size: int | None) -> None:
-    from shapa import stages
-
-    stages.check_budget(conn, record_id, size)
-
-
 def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: str, privileged: bool,
-                size: int | None = None, have=None, agent_stage0: bool = False) -> tuple[list[str], list[str]]:
+                have=None, agent_stage0: bool = False) -> tuple[list[str], list[str]]:
     """Validate *new* tags for record *target* (``None`` when it is not stored yet) and return
     ``(tags to insert, tags to delete)``. Raises :class:`LedgerError`; call inside a write.
 
@@ -1105,7 +1098,7 @@ def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: st
     is not *privileged* (the local CLI is; an agent tool, a hook, a sync is not) it is stored as
     ``stage-proposed:0`` instead, and no tag changes at all on a record that already holds it.
     The one exception is *agent_stage0*: the local MCP ``save`` of a RULE (the operator's own agent,
-    T123) keeps ``stage:0`` as written, inside the baseline's character budget."""
+    T123) keeps ``stage:0`` as written (stage 0 has no size cap: the agent that files a rule decides its stage)."""
     raw = [" ".join(str(x).split()) for x in new if str(x).strip()]
     check_project_tags(raw)                                   # on the tag as sent, before the cut
     check_repo_tags(raw)
@@ -1134,14 +1127,10 @@ def _guard_tags(conn: sqlite3.Connection, target: str | None, new, *, letter: st
         if f"{STAGE_PREFIX}0" in have and (insert or drop):
             raise LedgerError(f"{target} is baseline (stage 0): its text and tags change only from "
                               "the local CLI")
-        if f"{STAGE_PREFIX}0" in insert and agent_stage0 and letter == "R":
-            _stage_budget_check(conn, target, size)
-        elif f"{STAGE_PREFIX}0" in insert:
+        if f"{STAGE_PREFIX}0" in insert and not (agent_stage0 and letter == "R"):
             insert = [STAGE_PROPOSED if t == f"{STAGE_PREFIX}0" else t for t in insert]
             if STAGE_PROPOSED in have:
                 insert.remove(STAGE_PROPOSED)
-    elif f"{STAGE_PREFIX}0" in insert:
-        _stage_budget_check(conn, target, size)
     return insert, drop
 
 
@@ -1271,12 +1260,12 @@ def add_row(conn: sqlite3.Connection, kind: str, summary: str, body: str = "", *
         if existing:
             row_id, created = existing[0], False
             insert, drop = _guard_tags(conn, row_id, _identical_text_tags(conn, row_id, tags, privileged),
-                                       letter=kind, privileged=privileged, size=len(summary))
+                                       letter=kind, privileged=privileged)
         else:
             if alias and conn.execute("SELECT 1 FROM mri WHERE alias = ?", (alias,)).fetchone():
                 raise LedgerError(f"alias {alias!r} already names a row")
             insert, drop = _guard_tags(conn, None, tags, letter=kind, privileged=privileged,
-                                       size=len(summary), agent_stage0=agent_stage0)
+                                       agent_stage0=agent_stage0)
             row_id, created = _next_id(conn, kind), True
             conn.execute("INSERT INTO mri(id, kind, alias, summary, body, source, session, hash, "
                          "created, updated) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -1326,7 +1315,6 @@ def update_row(conn: sqlite3.Connection, row_id: str, *, summary: str | None = N
             if not privileged:
                 raise LedgerError(f"{row['id']} is baseline (stage 0): its text changes only from the "
                                   "local CLI")
-            _stage_budget_check(conn, row["id"], len(s))
         conn.execute("UPDATE mri SET summary=?, body=?, hash=?, alias=COALESCE(?, alias), "
                      "updated=? WHERE id=?",
                      (s, b, content_hash(s, b), alias, now_iso(), row["id"]))
@@ -1599,11 +1587,6 @@ def update_doc(conn: sqlite3.Connection, doc_id: str, *, title: str | None = Non
             raise LedgerError("title is required")
         b = redact(str(body).strip()) if body is not None else r["body"]
         m = _clean_mime(mime) if mime is not None else r["mime"]
-        if f"{STAGE_PREFIX}0" in have and SKILL_TAG in have and body is not None:
-            from shapa import stages
-
-            # an active baseline skill counts its description: an edit may not take it past the cap
-            stages.check_budget(conn, r["id"], stages.description_size(b))
         conn.execute("UPDATE docs SET title=?, body=?, mime=?, hash=?, alias=COALESCE(?, alias), "
                      "updated=? WHERE id=?", (t, b, m, content_hash(t, b), alias, now_iso(), r["id"]))
     return get_doc(conn, r["id"])

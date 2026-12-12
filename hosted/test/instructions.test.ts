@@ -63,7 +63,7 @@ describe("session start (MCP session_start)", () => {
     const text = await sessionText(token);
     for (const gone of ["LEAN-TASK-MARKER", "lean-project", "TOPICS", "PROJECTS", "BASELINE", "HOW TO WRITE BACK", "GET /", "POST /"]) expect(text, gone).not.toContain(gone);
     for (const tool of ["`tasks`", "`search`", "`get`", "`projects`", "`project`", "`skills`", "`skill`"]) expect(text, tool).toContain(tool);
-    expect(text.length).toBeLessThan(2600);
+    expect(text.length).toBeLessThan(2700);   // 2,600 before the WRITE BACK line told an agent to put a rule about language, answers or operations at stage 0
   });
 
   it("has no REST flavor: the one-line write-back points at the save tool and the old HTTP routes are gone", async () => {

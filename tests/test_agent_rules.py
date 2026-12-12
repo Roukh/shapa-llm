@@ -1,5 +1,5 @@
 """T123 on the local engine: the MCP `save` of a RULE with stage:0 is stored at stage 0 (the operator's own agent), inside the
-baseline budget and the full personal-data gate; every other type still proposes. An agent may supersede a near rule of the same
+full personal-data gate and with no size limit; every other type still proposes. An agent may supersede a near rule of the same
 wiki (tests/test_supersede_mcp.py), never a stage-0 one."""
 
 import json
@@ -51,7 +51,7 @@ def test_every_other_type_and_a_plain_rule_keep_their_old_behaviour(wikis, g):
     g.close()
 
 
-def test_a_stage_zero_rule_is_refused_past_the_budget_in_a_repo_wiki_and_with_personal_data(wikis, g):
+def test_a_stage_zero_rule_is_refused_in_a_repo_wiki_and_with_personal_data_and_never_for_size(wikis, g):
     g.close()
     refused = call("save", {"scope": "repo", "type": "rule", "summary": "A repo wiki has no stage zero", "body": "x", "tags": ["stage:0"]}, wikis)
     assert "error" in refused and "global wiki" in refused["error"]
@@ -59,19 +59,18 @@ def test_a_stage_zero_rule_is_refused_past_the_budget_in_a_repo_wiki_and_with_pe
     pii = call("save", {"scope": "global", "type": "rule", "summary": f"Mail the notes to {address}", "body": "x", "tags": ["stage:0"]}, wikis)
     assert "error" in pii and "jane.roe" not in pii["error"]
     saved = []
+    size = 0
     for i in range(60):
-        words = " ".join(f"q{i}z{j}" for j in range(22))
+        summary = "Fill " + " ".join(f"q{i}z{j}" for j in range(22))
         # Synthetic filler rules are cosine-near under semantic recall, so each one claims it is distinct from the
-        # earlier ones (the save tool's contract); the budget must refuse, not the near-duplicate guard.
-        out = call("save", {"scope": "global", "type": "rule", "summary": f"Fill {words}", "body": "x", "tags": ["stage:0"],
+        # earlier ones (the save tool's contract).
+        out = call("save", {"scope": "global", "type": "rule", "summary": summary, "body": "x", "tags": ["stage:0"],
                             "distinct_from": saved}, wikis)
-        if "error" in out:
-            assert "the baseline holds" in out["error"]
-            break
+        assert "error" not in out, out
         saved.append(out["id"])
-    else:
-        pytest.fail("the budget never refused")
-    # what was refused stored nothing, and a plain rule is no cost to the baseline
+        size += len(summary)
+    # stage 0 is not limited (operator, 2026-12-12): sixty rules, far over the old 6,000-character baseline, were all stored
+    assert size > 6000 and len(saved) == 60
     assert "id" in call("save", {"scope": "global", "type": "rule", "summary": "Plain rules cost nothing", "body": "x"}, wikis)
 
 

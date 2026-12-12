@@ -141,8 +141,8 @@ def classify(local: dict[str, dict], hashes: dict[str, str], base: dict[str, dic
 
 def _still_refused(state: dict, local: dict, hashes: dict) -> dict:
     """The refusals still standing: a record the server refused is not resent until it changes, except a
-    stage-0 one, which the server may have refused only because the baseline budget was full at the time
-    (a later delete can make room), so it is offered again on every sync."""
+    stage-0 one, which a Worker that still enforced the old baseline cap (removed 2026-12-12) may have
+    refused for size alone, so it is offered again on every sync and a deployed Worker takes it."""
     return {i: h for i, h in state["refused"].items()
             if hashes.get(i) == h and "stage:0" not in (local.get(i) or {}).get("tags", ())}
 
