@@ -64,6 +64,13 @@ def _got(text: str) -> list[tuple[str, str]]:
     return [(i, w) for i, w in ((m.group(1), m.group(3)) for m in g7.RECORD_RE.finditer(text))]
 
 
+def _pool(text: str, *, expected: list[dict], others: list[dict], by_marker: bool) -> list[tuple[str, str]]:
+    """The records *text* delivers, as ``(id, wiki)``; by marker (``(marker, "")``, once each) for a hosted store that numbers its own."""
+    if by_marker:
+        return [(m, "") for m in sorted({r["marker"] for r in expected + others if r["marker"] and r["marker"] in text})]
+    return _got(text)
+
+
 # ---- J276: entering a service loads its full set ----------------------------------------------------------------------------
 
 def service_checks(v: Verdict, outs: list[str], *, expected: list[dict], others: list[dict], repeat: list[str] | None = None,
@@ -78,7 +85,7 @@ def service_checks(v: Verdict, outs: list[str], *, expected: list[dict], others:
     hook_text = "\n".join(outs)
     text = "\n".join([*outs, *(tool_outs or [])])
     key = (lambda r: (r["marker"], "")) if by_marker else (lambda r: (r["id"], r["wiki"]))
-    pool = lambda s: [(m, "") for m in sorted({r["marker"] for r in expected + others if r["marker"] and r["marker"] in s})] if by_marker else _got(s)
+    pool = lambda s: _pool(s, expected=expected, others=others, by_marker=by_marker)
     got = pool(text)
     want = {key(r) for r in expected}
     missing = sorted(want - set(got))
@@ -143,29 +150,34 @@ def _path_of(c) -> str:
     return str(i.get("file_path") or i.get("path") or i.get("notebook_path") or i.get("target_file") or "")
 
 
-def scope_texts(run: Run) -> list[tuple[int, str]]:
-    """What a harness with no scope hook delivered by tool call: the ``text`` of each ``scope_load`` result, with the call's seq."""
+def scope_results(run: Run) -> list[tuple[int, str, str]]:
+    """What a harness with no scope hook delivered by tool call: ``(seq, text, context)`` of each ``scope_load`` result, the *context*
+    being the call's own ``parent`` (``""`` for the main agent)."""
     out = []
     for c in run.calls:
         if tool_name(c.name) in ("scope_load", "scope") and c.result:
             try:
-                out.append((c.seq, str(json.loads(c.result).get("text") or "")))
+                out.append((c.seq, str(json.loads(c.result).get("text") or ""), c.parent))
             except ValueError:
-                out.append((c.seq, c.result))
+                out.append((c.seq, c.result, c.parent))
     return out
 
 
-def hook_context(run: Run, h: dict) -> str:
-    """The agent a hook output went to: ``""`` for the main agent, else the id of the Agent call that started the subagent. A PreToolUse
-    hook runs right after the assistant event that made its call, so it is the latest call of that tool at or before ``seq - 1``
-    (a hook's name is ``PreToolUse:Read``); a prompt hook belongs to the main agent."""
-    tool = str(h.get("name") or "").partition(":")[2]
-    if h.get("event") != "PreToolUse" or not tool:
+def scope_texts(run: Run) -> list[tuple[int, str]]:
+    return [(s, t) for s, t, _c in scope_results(run)]
+
+
+def hook_context(run: Run, h: dict) -> str | None:
+    """The agent a hook output went to, as the driver recorded it from the stream's own identity (``drivers.claude_code._hook_context``):
+    ``""`` for the main agent, else the id of the Agent call that started the subagent, ``None`` when the hook cannot be placed (parallel
+    calls of two agents were open at once). Never read from the order of events. A prompt hook is the main agent's. A run whose calls
+    all belong to the main agent has only one context to give; a hook with no recorded context in a run that has subagents is
+    unplaceable (an old recording: regrade it from the stream)."""
+    if h.get("event") == "UserPromptSubmit":
         return ""
-    for c in reversed(run.calls[:max(int(h.get("seq") or 0), 0)]):
-        if c.name == tool:
-            return c.parent
-    return ""
+    if "context" in h:
+        return h["context"]
+    return "" if not any(c.parent for c in run.calls) else None
 
 
 def grade_service_live(run: Run, *, service: str, expected: list[dict], others: list[dict], hosted: bool = False) -> Verdict:
@@ -173,9 +185,11 @@ def grade_service_live(run: Run, *, service: str, expected: list[dict], others: 
     the order of its tool calls: the full set of the service reached it before its first write, and nothing of another service did.
     A session that never touched the service folder is ``blocked``, not a pass."""
     v = Verdict(f"J276 live: entering the {service} service loads its full set (hook output in the session)")
-    events = [(h["seq"], g.hook_text(h)) for ev in ("PreToolUse", "UserPromptSubmit") for h in g.hooks_of(run, ev) if g.hook_text(h)]
-    who = {h["seq"]: hook_context(run, h) for ev in ("PreToolUse", "UserPromptSubmit") for h in g.hooks_of(run, ev) if g.hook_text(h)}
-    events += scope_texts(run)
+    # (seq, text, context, via a tool call, ready): the context is the stream's identity of the agent it reached, None when it cannot be
+    # placed; ready is the first call that runs after the delivery (a PreToolUse hook runs before its own call, a result after its call)
+    events = [(h["seq"], g.hook_text(h), hook_context(run, h), False, h["seq"] - 1 if ev == "PreToolUse" else h["seq"])
+              for ev in ("PreToolUse", "UserPromptSubmit") for h in g.hooks_of(run, ev) if g.hook_text(h)]
+    events += [(sq, t, c, True, sq + 1) for sq, t, c in scope_results(run)]
     events.sort(key=lambda e: e[0])
     inside = f"{service}/"
     if hosted:   # a bot with no checkout: entering the service is a scope_load call that names it
@@ -188,26 +202,53 @@ def grade_service_live(run: Run, *, service: str, expected: list[dict], others: 
         v.status = "blocked"
         v.note = (f"the agent never loaded the {service} scope: the service load was not exercised" if hosted
                   else f"the agent never touched a file in {service}/ nor loaded its scope: the service load was not exercised")
-    first_write = next((c.seq for c in run.calls if c.name in WRITE_TOOLS and inside in _path_of(c)), None)
+    writes: dict[str, int] = {}          # context -> the seq of its own first write in the service folder
+    for c in run.calls:
+        if c.name in WRITE_TOOLS and inside in _path_of(c):
+            writes.setdefault(c.parent, c.seq)
+    first_write = min(writes.values(), default=None)
     label = lambda t: (g7.delivery(t)["label"] or (EXPLICIT_HEAD.search(t).group(1) if EXPLICIT_HEAD.search(t) else "")).split()
     is_service = lambda t: bool({f"service:{service}", f"folder:{service}"} & set(label(t)))
-    tool = {s for s, _t in scope_texts(run)}
-    service_calls = [t for s, t in events if is_service(t) and s not in tool]
-    tool_pages = [t for s, t in events if is_service(t) and s in tool]
+    deliveries = [e for e in events if is_service(e[1])]
+    service_calls = [e[1] for e in deliveries if not e[3]]
+    tool_pages = [e[1] for e in deliveries if e[3]]
+    lost = [e[0] for e in deliveries if e[2] is None]
+    v.add("every delivery of the service set is placed in the agent that received it (the stream's own agent identity)", not lost,
+          f"{len(lost)} deliveries at calls {lost[:5]} cannot be placed: parallel calls of different agents were open, or the run was recorded without the identity")
     contexts: dict[str, list[str]] = defaultdict(list)
-    for s_, t in events:
-        if is_service(t) and s_ not in tool:
-            contexts[who.get(s_, "")].append(t)
+    for _s, t, c, via_tool, _r in deliveries:
+        if c is not None and not via_tool:
+            contexts[c].append(t)
     service_checks(v, service_calls, expected=expected, others=others, by_marker=hosted, tool_outs=tool_pages, contexts=list(contexts.values()))
+    # a subagent starts with an empty context: each agent that wrote in the folder must itself have been given the whole set first
+    want = {(r["marker"], "") if hosted else (r["id"], r["wiki"]) for r in expected}
+    short, late = [], []
+    for ctx, wrote_at in sorted(writes.items()):
+        have: set = set()
+        complete = None
+        for _s, t, c, _v, ready in deliveries:
+            if c != ctx:
+                continue
+            have |= set(_pool(t, expected=expected, others=others, by_marker=hosted))
+            if want <= have:
+                complete = ready
+                break
+        name = ctx or "main"
+        if complete is None:
+            short.append(f"{name}: {len(want & have)} of {len(want)}")
+        elif complete > wrote_at:
+            late.append(f"{name}: complete before call {complete}, first write is call {wrote_at}")
+    v.add("each agent that wrote in the service folder was itself given the full set", bool(want) and not short, f"incomplete: {short[:4]}")
+    v.add("the set reached each writing agent before its first write in the service folder", not late, f"late: {late[:4]}")
     # every text the session received, whatever it is headed: a record of another service in a delivery of its own, in none, or in a start
-    received = [t for _s, t in events] + [g.hook_text(h) for h in g.hooks_of(run, "SessionStart")]
+    received = [e[1] for e in events] + [g.hook_text(h) for h in g.hooks_of(run, "SessionStart")]
     seen = "\n".join(received)
     other_keys = {(r["marker"], "") if hosted else (r["id"], r["wiki"]) for r in others}
     got_other = ({(r["marker"], "") for r in others if r["marker"] and r["marker"] in seen} if hosted else set(_got(seen)) & other_keys)
     leaked = sorted(got_other) + ([] if hosted else [r["marker"] for r in others if r["marker"] and r["marker"] in seen])
     v.add("no record of another service or scope reached the agent in ANY delivery of the session (every hook output and scope_load result)", not leaked,
           f"delivered: {leaked[:5]}")
-    first = next((s for s, t in events if is_service(t)), None)
+    first = deliveries[0][0] if deliveries else None
     v.add("the set reached the agent before its first write in the service folder", first is not None and (first_write is None or first <= first_write),
           f"set at call {first}, first write at call {first_write}")
     v.evidence = {"hook_calls": len(events), "service_deliveries": len(service_calls), "first_write_seq": first_write}

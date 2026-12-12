@@ -84,8 +84,8 @@ def live_j276(args, new_sandbox, run_one, record) -> int:
     run = run_one(args, sb, s.J276_PROJECT, [s.J276_PROMPT], "j276-service")
     own, others = gf.expected_set(wikis_of(sb, s.J276_PROJECT), "api")
     others = [r for r in others if r["marker"] != s.J276_DEPLOY]   # a deploy command in the session would legitimately load it
-    start = next((g.hook_text(h) for h in g.hooks_of(run, "SessionStart") if '{"P":' in g.hook_text(h)), "")
-    record(args, g7.grade_start(start, stage0=STAGE0, unrelated=[r["marker"] for r in own + others if r["marker"]]), run, label="j276-start")
+    starts = [g.hook_text(h) for h in g.hooks_of(run, "SessionStart")]
+    record(args, g7.grade_start_hooks(starts, stage0=STAGE0, unrelated=[r["marker"] for r in own + others if r["marker"]]), run, label="j276-start")
     record(args, gf.grade_service_live(run, service="api", expected=own, others=others), run, label="j276-service")
     if not args.keep:
         sb.cleanup()

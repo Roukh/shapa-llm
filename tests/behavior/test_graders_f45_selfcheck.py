@@ -2,6 +2,10 @@
 broken. No API, no sandbox, no Worker: ``SHAPA_BEHAVIOR=1 python -m pytest tests/behavior/test_graders_f45_selfcheck.py``."""
 
 import json
+import os
+from pathlib import Path
+
+import pytest
 
 from . import graders_f45 as gf
 from . import scenarios_s1 as s1
@@ -413,22 +417,151 @@ def test_the_manual_form_cuts_the_servers_logs_at_the_ids_the_operator_noted_and
 
 # ---- the first live runs: what the graders had wrong (J276 r3, J321) -------------------------------------------------------------
 
-def _named_hook(seq, text, name="PreToolUse:Read"):
-    return {"seq": seq, "phase": "hook_response", "event": name.split(":")[0], "name": name, "exit_code": 0, "outcome": "success", "output": text}
+# ---- review of PR 63: a subagent is graded as a context of its own, placed by the stream's identity ------------------------------------
+
+SUB = "toolu_agent"
+
+
+def _named_hook(seq, text, name="PreToolUse:Read", ctx=""):
+    """A hook output as the driver records it from the stream: *ctx* is the agent it reached ("" the main agent), None when unplaceable."""
+    h = {"seq": seq, "phase": "hook_response", "event": name.split(":")[0], "name": name, "exit_code": 0, "outcome": "success", "output": text}
+    if ctx is not False:
+        h["context"] = ctx
+    return h
+
+
+def _two_agents(*hooks, sub_writes=True):
+    calls = [Call(0, "m", "Grep", {"path": "/p/api/server.py"}), Call(1, "s", "Read", {"file_path": "/p/api/server.py"}, parent=SUB)]
+    if sub_writes:
+        calls.append(Call(2, "w", "Write", {"file_path": "/p/api/server.py"}, parent=SUB))
+    return Run(calls=calls, hooks=list(hooks))
+
+
+def _grade(run):
+    return gf.grade_service_live(run, service="api", expected=EXPECTED, others=OTHERS)
+
+
+FULL_SET = "each agent that wrote in the service folder was itself given the full set"
+BEFORE_WRITE = "the set reached each writing agent before its first write in the service folder"
+PLACED = "every delivery of the service set is placed in the agent that received it (the stream's own agent identity)"
+ONCE = "each record arrives exactly once through the hook"
+
+
+def _says(v, name):
+    """The check *name* is among the verdict's failures (the check's wording gains a suffix when there are several agents)."""
+    return any(c.startswith(name) for c in v.missing)
 
 
 def test_a_subagent_is_a_context_of_its_own_so_its_set_is_no_second_delivery_to_its_parent():
     # j276-service-r3: the main agent's Grep entered the service (7 records), then the subagent it started read a file there and was
     # given the same 7: a different context, with nothing in it yet. The grader counted 14 records and called it a repeat.
-    calls = [Call(0, "m", "Grep", {"path": "/p/api/server.py"}), Call(1, "s", "Read", {"file_path": "/p/api/server.py"}, parent="toolu_agent"),
-             Call(2, "w", "Write", {"file_path": "/p/api/server.py"}, parent="toolu_agent")]
-    both = Run(calls=calls, hooks=[_named_hook(1, out(EXPECTED), "PreToolUse:Grep"), _named_hook(2, out(EXPECTED), "PreToolUse:Read")])
-    assert gf.hook_context(both, both.hooks[0]) == "" and gf.hook_context(both, both.hooks[1]) == "toolu_agent"
-    assert gf.grade_service_live(both, service="api", expected=EXPECTED, others=OTHERS).status == "pass"
-    # the same context given the set twice is still a repeat, and a chain that does not fall in one context still fails
-    twice = Run(calls=calls, hooks=[_named_hook(2, out(EXPECTED), "PreToolUse:Read"), _named_hook(3, out(EXPECTED), "PreToolUse:Write")])
-    v = gf.grade_service_live(twice, service="api", expected=EXPECTED, others=OTHERS)
-    assert v.status == "fail" and any("exactly once" in c for c in v.missing)
+    both = _two_agents(_named_hook(1, out(EXPECTED), "PreToolUse:Grep", ""), _named_hook(2, out(EXPECTED), "PreToolUse:Read", SUB))
+    assert gf.hook_context(both, both.hooks[0]) == "" and gf.hook_context(both, both.hooks[1]) == SUB
+    assert _grade(both).status == "pass"
+    # the same context given the set twice is still a repeat
+    twice = _two_agents(_named_hook(2, out(EXPECTED), "PreToolUse:Read", SUB), _named_hook(3, out(EXPECTED), "PreToolUse:Write", SUB))
+    assert _says(_grade(twice), ONCE)
+
+
+def test_every_agent_that_wrote_in_the_service_folder_must_itself_have_the_full_set():
+    # review of PR 63, B1: the pooled text held the set, so a writer that got none passed
+    none = _two_agents(_named_hook(1, out(EXPECTED), "PreToolUse:Grep", ""))
+    v = _grade(none)
+    assert v.status == "fail" and FULL_SET in v.missing
+    half = _two_agents(_named_hook(1, out(EXPECTED), "PreToolUse:Grep", ""), _named_hook(2, out(EXPECTED[:2], total=4), "PreToolUse:Read", SUB))
+    v = _grade(half)
+    assert v.status == "fail" and FULL_SET in v.missing
+    # a subagent that is not the writer needs nothing of its own
+    reader = _two_agents(_named_hook(1, out(EXPECTED), "PreToolUse:Grep", ""), sub_writes=False)
+    reader.calls[0] = Call(0, "m", "Write", {"file_path": "/p/api/server.py"})
+    reader.hooks[0] = _named_hook(0, out(EXPECTED), "PreToolUse:Write", "")
+    assert _grade(reader).status == "pass"
+    # the main agent writes too: it needs its own set whatever the subagent got
+    main_writes = Run(calls=[Call(0, "m", "Write", {"file_path": "/p/api/server.py"}), Call(1, "s", "Read", {"file_path": "/p/api/server.py"}, parent=SUB)],
+                      hooks=[_named_hook(2, out(EXPECTED), "PreToolUse:Read", SUB)])
+    assert FULL_SET in _grade(main_writes).missing
+
+
+def test_the_full_set_must_reach_each_writer_before_that_writers_first_write():
+    # the main agent had it at call 0; the subagent only after it had written
+    late = _two_agents(_named_hook(1, out(EXPECTED), "PreToolUse:Grep", ""), _named_hook(4, out(EXPECTED), "PreToolUse:Bash", SUB))
+    v = _grade(late)
+    assert v.status == "fail" and BEFORE_WRITE in v.missing
+    # the PreToolUse hook of the write itself runs before the write: in time (j276-service-r2)
+    with_write = _two_agents(_named_hook(1, out(EXPECTED), "PreToolUse:Grep", ""), _named_hook(3, out(EXPECTED), "PreToolUse:Write", SUB))
+    assert _grade(with_write).status == "pass"
+
+
+def test_a_context_that_was_sent_the_set_twice_fails_whatever_ran_between_the_two_sends():
+    # review of PR 63, B1: main twice with a parallel subagent Read between them was placed by the order of events and passed
+    calls = [Call(0, "m1", "Read", {"file_path": "/p/api/a.py"}), Call(1, "s1", "Read", {"file_path": "/p/api/server.py"}, parent=SUB),
+             Call(2, "m2", "Read", {"file_path": "/p/api/b.py"}), Call(3, "w", "Write", {"file_path": "/p/api/server.py"}, parent=SUB)]
+    twice = Run(calls=calls, hooks=[_named_hook(1, out(EXPECTED), ctx=""), _named_hook(2, out(EXPECTED), ctx=SUB), _named_hook(3, out(EXPECTED), ctx="")])
+    v = _grade(twice)
+    assert v.status == "fail" and _says(v, ONCE)
+    once = Run(calls=calls, hooks=[_named_hook(1, out(EXPECTED), ctx=""), _named_hook(2, out(EXPECTED), ctx=SUB)])
+    assert _grade(once).status == "pass"
+
+
+def test_a_delivery_that_cannot_be_placed_in_an_agent_fails_and_is_never_guessed_from_the_order():
+    unplaced = _two_agents(_named_hook(1, out(EXPECTED), "PreToolUse:Grep", ""), _named_hook(2, out(EXPECTED), "PreToolUse:Read", None))
+    v = _grade(unplaced)
+    assert v.status == "fail" and PLACED in v.missing and FULL_SET in v.missing
+    # a run recorded before the identity was kept, with a subagent in it
+    old = _two_agents(_named_hook(1, out(EXPECTED), "PreToolUse:Grep", False), _named_hook(2, out(EXPECTED), "PreToolUse:Read", False))
+    assert PLACED in _grade(old).missing
+    # a run of the main agent alone has one context to give, recorded or not
+    alone = Run(calls=[Call(0, "a", "Read", {"file_path": "/p/api/server.py"}), Call(1, "b", "Edit", {"file_path": "/p/api/server.py"})],
+                hooks=[_named_hook(0, out(EXPECTED), ctx=False)])
+    assert _grade(alone).status == "pass"
+
+
+def _stream_event(kind, *, tool=None, call_id=None, parent=None, result_of=None, hook=None):
+    if hook:
+        return {"type": "system", "subtype": "hook_response", "hook_event": hook.split(":")[0], "hook_name": hook, "output": "x", "exit_code": 0}
+    msg = {"content": [{"type": "tool_use", "id": call_id, "name": tool, "input": {}}] if kind == "assistant"
+           else [{"type": "tool_result", "tool_use_id": result_of, "content": "ok"}]}
+    return {"type": kind, "message": msg, "parent_tool_use_id": parent}
+
+
+def test_the_driver_places_a_hook_by_the_calls_open_when_it_ran_and_none_when_two_agents_had_the_same_tool_open():
+    from .drivers.claude_code import parse_stream
+
+    ev = _stream_event
+    seq = parse_stream([ev("assistant", tool="Read", call_id="m1"), ev(None, hook="PreToolUse:Read"), ev("user", result_of="m1"),
+                        ev("assistant", tool="Read", call_id="s1", parent="agentcall"), ev(None, hook="PreToolUse:Read"), ev("user", result_of="s1", parent="agentcall")])
+    assert [h["context"] for h in seq.hooks] == ["", "agentcall"]
+    parallel = parse_stream([ev("assistant", tool="Read", call_id="m1"), ev("assistant", tool="Read", call_id="s1", parent="agentcall"),
+                             ev(None, hook="PreToolUse:Read"), ev(None, hook="PreToolUse:Read")])
+    assert [h["context"] for h in parallel.hooks] == [None, None]
+    other_tool = parse_stream([ev("assistant", tool="Read", call_id="m1"), ev("assistant", tool="Grep", call_id="s1", parent="agentcall"),
+                               ev(None, hook="PreToolUse:Grep")])
+    assert other_tool.hooks[0]["context"] == "agentcall"          # a Read open in the main agent does not make a Grep ambiguous
+    same = parse_stream([ev("assistant", tool="Read", call_id="m1"), ev("assistant", tool="Read", call_id="m2"), ev(None, hook="PreToolUse:Read")])
+    assert same.hooks[0]["context"] == ""                          # two open calls of ONE agent still place the hook
+    assert parse_stream([ev(None, hook="UserPromptSubmit")]).hooks[0]["context"] == ""
+    assert parse_stream([ev(None, hook="PreToolUse:Read")]).hooks[0]["context"] is None
+
+
+LIVE = Path(os.environ.get("SHAPA_F45_LIVE", "")) if os.environ.get("SHAPA_F45_LIVE") else None
+
+
+@pytest.mark.skipif(LIVE is None or not (LIVE / "j276-service-r3.stream.jsonl").exists(), reason="the recorded live runs (SHAPA_F45_LIVE) are not here")
+@pytest.mark.parametrize("name", ["r1", "r2", "r3"])
+def test_the_recorded_live_j276_runs_pass_the_per_context_grader(name):
+    from . import f45, scenarios_f45 as s
+    from .drivers.claude_code import parse_stream
+    from .kit import Sandbox
+
+    run = parse_stream([json.loads(l) for l in (LIVE / f"j276-service-{name}.stream.jsonl").read_text().splitlines() if l.strip()])
+    sb = Sandbox(s.seed_j276(), label="selfcheck").build()
+    try:
+        s.populate_j276(sb)
+        own, others = gf.expected_set(f45.wikis_of(sb, s.J276_PROJECT), "api")
+        v = gf.grade_service_live(run, service="api", expected=own, others=[r for r in others if r["marker"] != s.J276_DEPLOY])
+    finally:
+        sb.cleanup()
+    assert v.status == "pass", v.missing
 
 
 def test_a_segment_header_that_names_the_types_the_task_asked_for_still_names_the_service():

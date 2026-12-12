@@ -252,6 +252,7 @@ def parse_stream(events: list[dict]) -> Run:
     """Stream-json events -> the neutral `Run`: ordered tool calls (with results) and hook outputs."""
     run = Run(events=events)
     by_id: dict[str, Call] = {}
+    pending: dict[str, Call] = {}     # calls requested and not yet answered: the ones a PreToolUse hook running now can belong to
     seq = 0
     for ev in events:
         t, st = ev.get("type"), ev.get("subtype")
@@ -263,7 +264,7 @@ def parse_stream(events: list[dict]) -> Run:
         elif t == "system" and st in ("hook_started", "hook_response"):
             run.hooks.append({"seq": seq, "phase": st, "event": ev.get("hook_event"), "name": ev.get("hook_name"),
                               "exit_code": ev.get("exit_code"), "outcome": ev.get("outcome"),
-                              "output": ev.get("output") or ev.get("stdout") or ""})
+                              "output": ev.get("output") or ev.get("stdout") or "", "context": _hook_context(ev, pending)})
         elif t == "assistant":
             for b in (ev.get("message") or {}).get("content") or []:
                 if b.get("type") == "tool_use":
@@ -271,6 +272,7 @@ def parse_stream(events: list[dict]) -> Run:
                              parent=ev.get("parent_tool_use_id") or "")
                     run.calls.append(c)
                     by_id[c.id] = c
+                    pending[c.id] = c
                     seq += 1
         elif t == "user":
             content = (ev.get("message") or {}).get("content")
@@ -278,6 +280,7 @@ def parse_stream(events: list[dict]) -> Run:
                 for b in content:
                     if b.get("type") == "tool_result" and b.get("tool_use_id") in by_id:
                         c = by_id[b["tool_use_id"]]
+                        pending.pop(c.id, None)
                         c.result = _text(b.get("content"))
                         c.is_error = bool(b.get("is_error"))
         elif t == "result":
@@ -288,6 +291,21 @@ def parse_stream(events: list[dict]) -> Run:
         if t == "attachment" or (t == "system" and st == "hook_additional_context"):
             run.injected.append({"seq": seq, "event": ev})
     return run
+
+
+def _hook_context(ev: dict, pending: dict[str, Call]) -> str | None:
+    """The agent a hook's output went to, from the stream's own identity: ``""`` for the main agent, else the id of the Agent call that
+    started the subagent (``parent_tool_use_id`` of its events). A hook event carries no identity itself, but a PreToolUse hook runs
+    between its call's request and its answer, so it belongs to an unanswered call of the tool its name gives. When those calls all
+    belong to one context that is the answer; when parallel calls of two contexts are open at once, or none is, the hook cannot be
+    placed and the answer is ``None``: a grader must not guess it from the order of events."""
+    if ev.get("hook_event") == "UserPromptSubmit":
+        return ""
+    if ev.get("hook_event") != "PreToolUse":
+        return None
+    tool = str(ev.get("hook_name") or "").partition(":")[2]
+    contexts = {c.parent for c in pending.values() if c.name == tool}
+    return contexts.pop() if len(contexts) == 1 else None
 
 
 def _text(content) -> str:

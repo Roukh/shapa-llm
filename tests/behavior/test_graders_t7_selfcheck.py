@@ -2,13 +2,19 @@
 broken. No API, no sandbox: ``SHAPA_BEHAVIOR=1 python -m pytest tests/behavior/test_graders_t7_selfcheck.py``."""
 
 import json
+import os
 import re
+from pathlib import Path
+
+import pytest
 
 from . import graders as g
 from . import graders_t7 as g7
 from . import scenarios_t7 as s7
 from .drivers.neutral import Call, Run
 from .scenarios import STAGE0
+
+LIVE = Path(os.environ["SHAPA_F45_LIVE"]) if os.environ.get("SHAPA_F45_LIVE") else None
 
 
 def start_text(entries, note=True):
@@ -363,3 +369,55 @@ def test_the_update_pointers_are_in_the_first_sixty_lines_and_in_the_format_chec
     assert g7.grade_update_pointers(head, check).status == "pass"
     assert g7.grade_update_pointers("shapa 0.11.0\ncommands:\n  init [DIR]\n", check).status == "fail"          # `update` past the first lines
     assert g7.grade_update_pointers(head, "2 wiki(s) checked, none behind\n").status == "fail"                # the check points nowhere
+
+
+# ---- review of PR 63: the start is graded over every SessionStart output, not the first one that carries the rules ----------------------
+
+ORCH_HEAD = "ORCHESTRATOR: this is the main session. You plan, dispatch and check. SERVICES [billing] (derived, 1): api (apps/api, 2 tagged records)."
+MAIN_BLOCK = ('<shapa-main name="repo main set" part="1/3">\nMAIN SET repo main set: 2 records, part 1 of 3.\n'
+              "[R6 rule global] Billing project rule: every ledger entry carries the invoice number (T7-PROJECT).\n| Why: seeded.\n"
+              "[R1 rule repo] Repo-only rule: keep the payment helper free of network calls (T7-REPO).\n</shapa-main>")
+START = start_text(STAGE0)
+START_ARGS = {"stage0": STAGE0, "unrelated": s7.T7_UNRELATED, "main_set": s7.T7_MAIN_SET}
+
+
+def start_hooks(*outputs):
+    return g7.grade_start_hooks(list(outputs), **START_ARGS)
+
+
+def test_a_start_passes_with_one_memory_block_and_the_orchestrators_own_main_set_beside_it():
+    assert start_hooks("", "", ORCH_HEAD + "\n" + MAIN_BLOCK, START, "shapa: committed wiki (.shapa) 9d89a73\n").status == "pass"
+    assert start_hooks(START).status == "pass"
+
+
+def test_a_start_where_no_output_or_two_outputs_carry_the_rules_fails():
+    assert start_hooks("", ORCH_HEAD).status == "fail"                                         # none carries them
+    v = start_hooks(START, START)                                                              # a start wired twice, each one right
+    assert v.status == "fail" and "exactly one SessionStart output carries the rules" in v.missing
+    # the first carries the right rules, a second one carries them plus an unrelated rule
+    leaking = start_text([*STAGE0, s7.T7_STAGED])
+    assert start_hooks(START, leaking).status == "fail"
+    assert start_hooks(leaking, START).status == "fail"                                        # whichever comes first
+
+
+def test_no_other_start_output_may_carry_a_rule_or_a_record():
+    stage0_rule = "Notes. " + STAGE0[0]
+    assert "no other SessionStart output carries a rule or a record" in start_hooks(START, stage0_rule).missing   # a stage-0 rule again
+    assert start_hooks(START, "[R9 rule global action:test] T7-STAGED: a rule delivered at the start\n| END").status == "fail"
+    assert start_hooks(START, ORCH_HEAD + " " + s7.T7_PLAIN).status == "fail"                  # an unrelated rule in prose
+    stray = MAIN_BLOCK.replace("T7-REPO", "T7-REPO) (T7-STAGED")
+    assert start_hooks(START, ORCH_HEAD + "\n" + stray).status == "fail"                      # the main set may not carry what is not its own
+    assert start_hooks(START, ORCH_HEAD + "\n" + MAIN_BLOCK).status == "pass"
+    assert start_hooks(START, "ORCHESTRATOR " + START).status == "fail"                       # a mempm hidden in the orchestrator's text
+
+
+@pytest.mark.skipif(LIVE is None or not (LIVE / "t7a-work-r1.stream.jsonl").exists(), reason="the recorded live runs (SHAPA_F45_LIVE) are not here")
+@pytest.mark.parametrize("name", ["r1", "r2", "r3"])
+def test_the_recorded_live_t7_starts_pass_and_each_has_one_memory_block(name):
+    from . import t7
+    from .drivers.claude_code import parse_stream
+
+    run = parse_stream([json.loads(l) for l in (LIVE / f"t7a-work-{name}.stream.jsonl").read_text().splitlines() if l.strip()])
+    texts = [g.hook_text(h) for h in g.hooks_of(run, "SessionStart") if g.hook_text(h)]
+    assert sum('{"P":' in t for t in texts) == 1 and len(texts) == 3        # the orchestrator's text, the memory block, the commit line
+    assert t7.grade_sessions(run, Run(), Run())[0][1].status == "pass"

@@ -220,10 +220,10 @@ def replay_work(args, new_sandbox, record, code) -> None:
 def grade_sessions(runw: Run, runs: Run, runu: Run) -> list[tuple[str, g.Verdict, Run]]:
     """The three live sessions, graded from their logs and the context their hooks delivered: ``(label, verdict, run)``."""
     outs = [g.hook_text(h) for ev in ("PreToolUse", "UserPromptSubmit") for h in g.hooks_of(runw, ev)]
-    # several hooks answer a session start (the sync, the ledger, the orchestrator's and the memory block): the start is the one with the rules
-    start = next((g.hook_text(h) for h in g.hooks_of(runw, "SessionStart") if '{"P":' in g.hook_text(h)), "")
+    # several hooks answer a session start (the sync, the ledger, the orchestrator's and the memory block): all of them are graded
+    starts = [g.hook_text(h) for h in g.hooks_of(runw, "SessionStart")]
     # the paging, repeat and compaction checks need exact calls: they are the replay's
-    return [("t7a-start", g7.grade_start(start, stage0=sc_stage0(), unrelated=s7.T7_UNRELATED), runw),
+    return [("t7a-start", g7.grade_start_hooks(starts, stage0=sc_stage0(), unrelated=s7.T7_UNRELATED, main_set=s7.T7_MAIN_SET), runw),
             ("t7a-work", grade_work(outs), runw),
             ("t7b-skill", g7.grade_steps(runs, needed_skill=s7.T7_NEEDED_SKILL, session="task"), runs),
             ("t7c-update", g7.grade_steps(runu, needed_skill=s7.T7_NEEDED_SKILL, session="update"), runu)]

@@ -53,6 +53,43 @@ def grade_start(text: str, *, stage0: list[str], unrelated: list[str]) -> Verdic
     return v.finish()
 
 
+#: The orchestrator's own SessionStart output carries the repo's main set in blocks of this shape (``segment.py``): records by design,
+#: and graded with the orchestration, so they are not a leak into the start.
+MAIN_BLOCK = re.compile(r"<shapa-main\b.*?</shapa-main>", re.S)
+
+
+def grade_start_hooks(outputs: list[str], *, stage0: list[str], unrelated: list[str], main_set: list[str] | None = None) -> Verdict:
+    """The session start of a live session, from EVERY SessionStart hook output of it (several hooks answer a start: the sync, the
+    ledger, the orchestrator's text, the memory block; most are empty). It passes only when exactly one output carries the mempm, that
+    output meets ``grade_start``, and no other output carries a rule or a record: a start wired twice, or one that leaks a record
+    beside the rules, is a broken start whichever output comes first. The one record-bearing output besides the memory block is the
+    orchestrator's main set, inside ``<shapa-main>`` blocks; *main_set* names the markers those may carry (None: any), and a stage-0
+    rule or a mempm is a leak even there."""
+    texts = [t for t in outputs if t]
+    carriers = [t for t in texts if '{"P":' in t]
+    v = Verdict("T7 session start: stage-0 rules and nothing else")
+    v.add("exactly one SessionStart output carries the rules", len(carriers) == 1, f"{len(carriers)} of {len(texts)} outputs carry the mempm")
+    inner = grade_start(carriers[0] if carriers else "", stage0=stage0, unrelated=unrelated)
+    for c in inner.checks:
+        v.add(c.name, c.ok, c.detail)
+    others = list(texts)
+    if carriers:
+        others.pop(texts.index(carriers[0]))
+    carried, stray = set(), set()
+    for t in others:
+        outside = MAIN_BLOCK.sub("", t)
+        inside = "\n".join(MAIN_BLOCK.findall(t))
+        carried |= {s_ for s_ in stage0 if s_ in t} | ({'{"P":'} if '{"P":' in t else set())
+        carried |= {i for i, _w in delivery(outside)["records"]} | {u for u in unrelated if u in outside}
+        stray |= {u for u in unrelated if u in inside and main_set is not None and u not in main_set}
+    v.add("no other SessionStart output carries a rule or a record", not carried | stray, f"carried by another output: {sorted(carried | stray)[:5]}")
+    union = "\n".join([*carriers, *(MAIN_BLOCK.sub("", t) for t in others)])
+    leaked = [u for u in unrelated if u in union]
+    v.add("no unrelated record is in any SessionStart output", not leaked and not stray, f"in the outputs: {leaked + sorted(stray)}")
+    v.evidence = {**inner.evidence, "outputs": len(texts), "carriers": len(carriers)}
+    return v.finish()
+
+
 # ---- 2. the scoped loads ---------------------------------------------------------------------------------------
 
 #: The most characters one hook call may add (``shapa.scope.HOOK_BUDGET``, held equal here by ``test_graders_t7_selfcheck``).
