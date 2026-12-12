@@ -102,16 +102,42 @@ def test_the_skills_the_task_matches_are_named(world):
     assert "SKILLS FOR THIS TASK" not in reload.build(str(world.repo), "task", prompt="zzz qqq").text
 
 
-def test_a_reload_over_its_budget_is_cut_whole_and_says_so(world):
+def _ids(text):
+    """The rule ids of the mempm JSON line of a reload page."""
+    return [e[0] for e in json.loads(next(l for l in text.split("\n") if l.startswith('{"P":')))["P"]]
+
+
+def test_a_reload_over_its_budget_pages_its_stage_zero_rules_and_cuts_none(world):
     g = world.conn(world.global_wiki)
     for i in range(40):     # stage-0 rules fill the 6,000-character baseline, more than a reload leaves room for
         db.add_row(g, "R", f"Stage zero rule number {i:02d}: " + "x" * 100, "", privileged=True, tags=["stage:0"])
     g.close()
     built = reload.build(str(world.repo), "compact")
     assert len(built.text) <= reload.BUDGET
-    assert "MEMPM CUT: left out" in built.text
-    json.loads(next(l for l in built.text.split("\n") if l.startswith('{"P":')))     # still valid JSON, never a cut string
+    assert "MEMPM CUT" not in built.text
     assert len(built.refs) < 41
+    pages, text = [built.text], built.text
+    for _ in range(10):
+        found = re.search(r"^MEMPM MORE: (\d+) more rules? \(P\) of the stage-0 rules; load the next: `shapa reload show --after (R\d+)`", text, re.M)
+        if not found:
+            break
+        nxt = reload.more(str(world.repo), found.group(2), trigger="compact")
+        assert nxt is not None and len(nxt.text) <= reload.BUDGET and "MEMPM CUT" not in nxt.text
+        pages.append(nxt.text)
+        text = nxt.text
+    assert len(pages) > 1 and "MEMPM MORE" not in pages[-1]
+    seen = [i for page in pages for i in _ids(page)]
+    assert sorted(seen, key=lambda r: int(r[1:])) == seen and len(seen) == len(set(seen)) == 41   # every stage-0 rule, once, in order
+
+
+def test_a_reload_that_fits_has_no_more_line_and_the_next_page_of_a_complete_one_is_empty(world):
+    built = reload.build(str(world.repo), "task")
+    assert "MEMPM MORE" not in built.text and "MEMPM CUT" not in built.text
+    assert reload.more(str(world.repo), "R999", trigger="task") is None
+    with pytest.raises(ValueError):
+        reload.more(str(world.repo), "R1; rm", trigger="task")
+    assert reload.tool(str(world.repo), after="x1")["error"] is True
+    assert reload.tool(str(world.repo), after="R1")["rules"] == 0
 
 
 # --- Claude Code: SessionStart compact, UserPromptSubmit, SubagentStart ------------------------------------------

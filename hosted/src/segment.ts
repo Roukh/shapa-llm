@@ -28,7 +28,6 @@ export const SEGMENT_HEADING =
 const OVERHEAD = 900;
 /** Below this the first page carries no part of the set: the core filled it, and the set starts on the next page. */
 const MIN_ROOM = 400;
-const MAX_RECORDS = 2000;
 export const SEGMENT_ROLES = ["orchestrator", "subagent"] as const;
 export type SegmentRole = (typeof SEGMENT_ROLES)[number];
 const KIND_ORDER: Record<RecordType, number> = { rule: 0, skill: 1, workflow: 2, memory: 3 };
@@ -72,19 +71,20 @@ export function segmentRecords(repo: Repo, d: Device, wiki: string, role: Segmen
     .sort((a, b) => Number(a.wiki !== "global") - Number(b.wiki !== "global") || KIND_ORDER[a.type] - KIND_ORDER[b.type] || Number(a.id.slice(1)) - Number(b.id.slice(1)));
 }
 
-/** Ids of the wiki tagged `tag`, through the device's view. */
+/** Ids of the wiki tagged `tag`, through the device's view. No count caps a set: a start pages whatever the segment holds (a cap is for a
+ *  measured limit only, R198, and 5,000 rules cost 150 ms a call here), so a record is never dropped without a word. */
 function tagged(repo: Repo, wiki: string, tag: string): string[] {
   return repo.sql
-    .exec(`SELECT DISTINCT id FROM record_tags WHERE wiki = ? AND tag = ? AND kind IN ('R','M','E','C','S','D')${repo.vis("vis")} LIMIT ?`, wiki, tag, MAX_RECORDS)
+    .exec(`SELECT DISTINCT id FROM record_tags WHERE wiki = ? AND tag = ? AND kind IN ('R','M','E','C','S','D')${repo.vis("vis")}`, wiki, tag)
     .toArray().map((r) => r["id"] as string);
 }
 
 /** `segment._main_ids` for a repo wiki: every rule, memory and ACTIVE skill or workflow version (the caller drops those that name a service). */
 function mainIds(repo: Repo, wiki: string): string[] {
-  const rm = repo.sql.exec(`SELECT id FROM records WHERE wiki = ? AND deleted = 0 AND kind IN ('R','M')${repo.vis()} LIMIT ?`, wiki, MAX_RECORDS).toArray().map((r) => r["id"] as string);
+  const rm = repo.sql.exec(`SELECT id FROM records WHERE wiki = ? AND deleted = 0 AND kind IN ('R','M')${repo.vis()}`, wiki).toArray().map((r) => r["id"] as string);
   const docs = repo.sql
     .exec(`SELECT DISTINCT a.id AS id FROM record_tags a JOIN record_tags b ON a.wiki = b.wiki AND a.id = b.id
-            WHERE a.wiki = ? AND a.tag = 'status:active' AND b.tag IN ('skill', 'workflow') AND a.kind IN ('S','D')${repo.vis("a.vis")} LIMIT ?`, wiki, MAX_RECORDS)
+            WHERE a.wiki = ? AND a.tag = 'status:active' AND b.tag IN ('skill', 'workflow') AND a.kind IN ('S','D')${repo.vis("a.vis")}`, wiki)
     .toArray().map((r) => r["id"] as string);
   return [...rm, ...docs];
 }

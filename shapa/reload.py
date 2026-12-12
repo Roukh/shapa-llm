@@ -14,7 +14,8 @@ the start, so the rules have to be handed back by the harness's own events:
 
 The reload is lean: the northstar and fires, then only the rules a task needs (stage 0, the learned principles,
 this repo's rules, the global rules tagged for this project), the names of the skills the prompt matches, the
-skill gate and the write-back line, in at most :data:`BUDGET` characters; a cut is said by the ``MEMPM CUT`` line.
+skill gate and the write-back line, in at most :data:`BUDGET` characters. The stage-0 rules that do not fit are never cut: the reload ends with a
+``MEMPM MORE`` line that names the next page (``shapa reload show --after R12``, the MCP tool ``reload`` with ``after``: :func:`more`).
 It is deduplicated against what the session already holds: each session keeps a digest of the rules it was last
 given (derived index table ``s_reload``) and a prompt prints nothing while the digest holds and the rule
 databases did not change.
@@ -27,6 +28,7 @@ CLI::
 
     shapa reload --hook                  the hook command (stdin JSON; Claude Code and Cursor payloads)
     shapa reload show [--trigger T]      print the reload text a session would get now (records nothing)
+    shapa reload show --after R12        the next page of the stage-0 rules, after rule R12
     shapa reload log [--last N] [--json] the last reloads and the rules each one loaded
     shapa reload hooks cursor            the Cursor hooks.json that wires the reload
 """
@@ -129,6 +131,19 @@ def build(start, trigger: str, *, prompt: str = "", fallback_skills: list[str] |
     # The digest is the stage-0 rules' alone: they are what a session start carried, so a change of one of those is what a
     # later prompt must tell apart (the principles and the repo's rules are the reload's extra, and load on demand).
     return Built(text, refs, digest_of(refs[:bootstrap._LOADED["base"]]), names)
+
+
+def more(start, after: str, *, trigger: str = "task", roots=None) -> Built | None:
+    """The next page of a reload: the stage-0 rules after rule *after*, in at most :data:`BUDGET` characters, ended by its own MORE line
+    when more follow. Read only (the first page is the delivery that is logged). None when nothing follows."""
+    from shapa import bootstrap
+
+    roots = roots if roots is not None else config.wiki_roots(start)
+    text, shown = bootstrap.build_reload_more(roots, after, trigger, BUDGET)
+    if not text:
+        return None
+    refs = refs_of(shown)
+    return Built(text, refs, digest_of(refs))
 
 
 # ---- state and log -----------------------------------------------------------------------------------------
@@ -374,9 +389,16 @@ def _cursor(data: dict, event: str) -> str:
 
 # ---- the MCP tool and the CLI ----------------------------------------------------------------------------------
 
-def tool(cwd, text: str = "", session: str = "") -> dict:
-    """The local MCP tool ``reload``: the lean reload for the task *text*, logged with trigger ``tool``."""
+def tool(cwd, text: str = "", session: str = "", after: str = "") -> dict:
+    """The local MCP tool ``reload``: the lean reload for the task *text*, logged with trigger ``tool``. With *after* (a rule id a MORE
+    line names) the next page of the stage-0 rules instead."""
     roots = config.wiki_roots(cwd)
+    if after:
+        try:
+            page = more(cwd, after, trigger="tool", roots=roots)
+        except ValueError as exc:
+            return {"text": f"invalid: {exc}", "rules": 0, "error": True}
+        return {"text": page.text if page else "", "rules": len(page.refs) if page else 0}
     built = build(cwd, "tool", prompt=text, roots=roots)
     if built is None:
         return {"text": "", "rules": 0}
@@ -426,6 +448,7 @@ def main(argv: list[str] | None = None) -> None:
     s_show = sub.add_parser("show", help="print the reload text a session would get now (records nothing)")
     s_show.add_argument("--trigger", default="task", choices=TRIGGERS)
     s_show.add_argument("--prompt", default="", help="the task text, for the skills line")
+    s_show.add_argument("--after", default="", help="the next page of the stage-0 rules, after this rule (a MEMPM MORE line names it)")
     s_log = sub.add_parser("log", help="the last reloads and the rules each loaded")
     s_log.add_argument("--last", type=int, default=10)
     s_log.add_argument("--json", action="store_true")
@@ -451,7 +474,13 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"{r['ts']} {r['trigger']:<8} {r['harness'] or '-':<11} session {r['session'] or '-':<8} "
                       f"{r['n']} rules {r['chars']} chars: {' '.join(refs[:8])}{more}")
             return 0
-        built = build(args.cwd, getattr(args, "trigger", "task"), prompt=getattr(args, "prompt", ""))
+        if getattr(args, "after", ""):
+            try:
+                built = more(args.cwd, args.after, trigger=args.trigger)
+            except ValueError as exc:
+                raise CommandError(str(exc))
+        else:
+            built = build(args.cwd, getattr(args, "trigger", "task"), prompt=getattr(args, "prompt", ""))
         print(built.text if built else "")
         return 0
 
