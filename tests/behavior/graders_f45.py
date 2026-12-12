@@ -314,6 +314,10 @@ def subagents_running(run: Run, call) -> bool:
             return True
     anon_stops = [h["seq"] for h in stops if not h.get("agent")]
     if any(h["seq"] <= call.seq for h in starts if not h.get("agent")):
+        # Hook entries that name no agent cannot say WHICH subagent stopped (each event fires one entry per wired hook), so without the
+        # harness's task events nothing proves every subagent ended: the window stays open to the end of the run (fail closed).
+        if not any(e.get("type") == "system" and e.get("subtype") == "task_started" for e in run.events):
+            return True
         return not (anon_stops and max(anon_stops) <= call.seq)
     return False
 

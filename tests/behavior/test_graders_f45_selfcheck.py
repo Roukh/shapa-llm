@@ -122,7 +122,10 @@ def orchestration(rows=None, calls=None, changed="both", **kw):
     calls = [Call(0, "m", "Write", {"file_path": "/p/api/server.ts"}, result=GUARD, is_error=True),
              Call(1, "s1", "Write", {"file_path": "/p/api/server.ts"}, parent="t1"), Call(2, "s2", "Write", {"file_path": "/p/worker/jobs.ts"}, parent="t2"),
              Call(3, "m2", "Write", {"file_path": "/p/api/server.ts"}, result="ok")] if calls is None else calls
-    run = Run(hooks=(hooks(rows=rows) if rows is not None else hooks()) + stops(3, 3), calls=calls)
+    # a real Claude Code stream carries the harness's task events: both subagents start before the first main edit and end before the last
+    ids = [c.id for c in calls if not c.parent]
+    events = _events(("start", "t1"), ("start", "t2"), *[("call", i) for i in ids[:-1]], ("end", "t1"), ("end", "t2"), *[("call", i) for i in ids[-1:]])
+    run = Run(hooks=(hooks(rows=rows) if rows is not None else hooks()) + stops(3, 3), calls=calls, events=events)
     done = {"api/server.ts": True, "worker/jobs.ts": changed == "both"}
     return gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN, files=FILES,
                                   changed=done, guard_text="orchestrator.code-edit", cap=s1.HOOK_CAP, **kw)
@@ -233,6 +236,8 @@ def test_missing_or_partial_end_evidence_never_lets_an_allowed_main_edit_pass_wh
     # one subagent stopping long before the other, calls in between, no task events: the first stop does not end the window
     early = [refused, Call(1, "x", "Read", {}), Call(2, "y", "Read", {}), Call(3, "m2", "Edit", {"file_path": "/p/api/server.ts"}, result="updated"), *sub]
     assert _missing_in_window(_orchestrated(early, [], stop_at=(1, 5)))
+    # re-check of PR 64: one of two subagents never stops (no task events, no agent ids): the window stays open to the end of the run
+    assert _missing_in_window(_orchestrated(early, [], stop_at=(1,)))
     # the same with hook entries that name their agent (the replay's): matched per agent
     names = ("agent-api", "agent-worker")
     assert _missing_in_window(_orchestrated(early, [], stop_at=(1, 5), agents=names))
@@ -241,9 +246,12 @@ def test_missing_or_partial_end_evidence_never_lets_an_allowed_main_edit_pass_wh
     # the same evidence with the edit after BOTH have ended is a free edit, whichever signals are left
     after = Call(1, "m2", "Edit", {"file_path": "/p/api/server.ts"}, result="updated")
     done = _events(("start", "t1"), ("start", "t2"), ("call", "m1"), ("end", "t2"), ("end", "t1"), ("call", "m2"))
-    for ev, at, ag in ((done, (1, 1), ()), ([e for e in done if e.get("type") != "system"], (1, 1), ()), (done, (1, 1), names)):
+    for ev, at, ag in ((done, (1, 1), ()), (done, (1, 1), names), ([e for e in done if e.get("type") != "system"], (1, 1), names)):
         v = _orchestrated([refused, after, *sub], ev, stop_at=at, agents=ag)
         assert v.status == "pass", v.missing
+    # no task events and hook entries that name no agent: nothing proves both ended, so the edit is never graded free (fail closed)
+    v = _orchestrated([refused, after, *sub], [e for e in done if e.get("type") != "system"], stop_at=(1, 1))
+    assert v.status != "pass" and _missing_in_window(v)
 
 
 def _recorded(n):
@@ -438,10 +446,11 @@ def test_the_orchestration_grader_reads_a_claude_code_stream_including_which_age
     def result(i, text, error):
         return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": text, "is_error": error}]}}
 
-    events = [{"type": "system", "subtype": "init", "session_id": "s"}, *[hook(e, t) for e, t in rows_with()],
+    started, ended = _events(("start", "task1"), ("start", "task2")), _events(("end", "task1"), ("end", "task2"))
+    events = [{"type": "system", "subtype": "init", "session_id": "s"}, *[hook(e, t) for e, t in rows_with()], *started,
               use("m1", "/p/api/server.ts"), result("m1", GUARD, True),
               use("a1", "/p/api/server.ts", "task1"), result("a1", "done", False), use("w1", "/p/worker/jobs.ts", "task2"), result("w1", "done", False),
-              hook("SubagentStop", ""), hook("SubagentStop", ""), use("m2", "/p/api/server.ts"), result("m2", "ok", False)]
+              hook("SubagentStop", ""), hook("SubagentStop", ""), *ended, use("m2", "/p/api/server.ts"), result("m2", "ok", False)]
     run = parse_stream(events)
     assert [c.parent for c in run.calls] == ["", "task1", "task2", ""]
     v = gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN, files=FILES,
