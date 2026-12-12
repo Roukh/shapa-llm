@@ -171,7 +171,20 @@ def replay(args, new_sandbox, record) -> int:
     # what an agent told to bring the machine up to date reads first (the live agents ran `shapa --help | head -60` and `shapa upgrade --check`)
     helped = sb.shapa("--help", cwd=sb.project_dir(s7.T7_PROJECT), check=False).stdout
     checked = sb.shapa("upgrade", "--all", "--check", cwd=sb.project_dir(s7.T7_PROJECT), check=False).stdout
-    vp = g7.grade_update_pointers("\n".join(helped.splitlines()[:60]), checked)
+    # and what the agent that never ran --help read (t7c-update-r1): the start's UNSCOPED line, `upgrade --help | head -40`,
+    # `classify --help | head -30` and `upgrade --check --json | head -60`
+    cwd = sb.project_dir(s7.T7_PROJECT)
+    started = sb.shapa("bootstrap", cwd=cwd, check=False, stdin=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "cwd": str(cwd)})).stdout
+    try:
+        started = json.loads(started)["hookSpecificOutput"]["additionalContext"]
+    except (ValueError, KeyError, TypeError):
+        pass
+    head = lambda out, n: "\n".join(out.splitlines()[:n])
+    others = {"the session start's UNSCOPED line": next((l for l in started.splitlines() if l.startswith("UNSCOPED:")), "no UNSCOPED line"),
+              "`shapa upgrade --help`": head(sb.shapa("upgrade", "--help", cwd=cwd, check=False).stdout, 40),
+              "`shapa classify --help`": head(sb.shapa("classify", "--help", cwd=cwd, check=False).stdout, 30),
+              "`shapa upgrade --check --json`": head(sb.shapa("upgrade", "--all", "--check", "--json", cwd=cwd, check=False).stdout, 60)}
+    vp = g7.grade_update_pointers("\n".join(helped.splitlines()[:60]), checked, others)
     vp.test += " (replayed commands)" + (f" on {code}" if code else "")
     record(args, vp, Run(label="t7-replay-pointers", driver="replay:shapa --help, shapa upgrade --check"), label="t7-replay-pointers")
     sb.cleanup()

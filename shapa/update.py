@@ -762,6 +762,9 @@ def step_harness(ctx: Ctx) -> StepResult:
             details += [f"  {ctx.clean(n)}" for n in r.notes[:5]]
     if not reports or (len(reports) == 1 and reports[0].action == "skipped"):
         return _skip("harness", "no agent harness detected")
+    if failed and agent:  # only a plan gets here in an agent session: the real run skips the step, so the plan must not fail where it does not
+        details += [f"connect would refuse in the operator's own terminal: {line}" for line in failed]
+        return StepResult("harness", "planned", details=details)
     if failed:
         return StepResult("harness", "failed", "; ".join(failed), details)
     return StepResult("harness", "planned" if plan else "done", details=details)
@@ -1296,6 +1299,8 @@ def main(argv: list[str] | None = None, *, ctx: Ctx | None = None) -> None:
         if not opts.dry_run:      # the report above is what each step said; the state itself is read from the commands
             print("shapa update: read the result from the state, not from this report: `shapa status` (wikis and harnesses), "
                   "`shapa classify --dry-run` (records still without a scope)")
+        if failed:   # the last line is the one an agent reads through `| tail` or `| head`: it must say the run failed and how it ends
+            print("shapa update: FAILED (exit status 1): " + ", ".join(r.name for r in failed) + " - the [failed] lines above say why")
     sys.exit(1 if failed else 0)
 
 
