@@ -122,7 +122,7 @@ describe("segment starts: what each role is given", () => {
 });
 
 describe("segment starts: no record is dropped past any count (J319)", () => {
-  const COUNT = 2100; // past the 2,000 a read once stopped at, with no MORE line and no note
+  const COUNT = 2300; // past the 2,000 a read once stopped at, with no MORE line and no note
   const huge = (i: number) => `HUGE-${String(i).padStart(4, "0")} keep each change small and name its file.`;
 
   /** Every page of a segment start, following the MORE lines, with the number of times each HUGE rule was seen. */
@@ -137,13 +137,14 @@ describe("segment starts: no record is dropped past any count (J319)", () => {
     throw new Error("more than 80 pages");
   }
   async function fill(token: string, w: string, tags: string[]) {
+    const base = ++n * 10000; // ids no earlier fill used: a put over a stored id is a conflict, not a new record
     for (let from = 0; from < COUNT; from += 100) {
-      const ops = Array.from({ length: Math.min(100, COUNT - from) }, (_, k) => put(row(`R${200000 + from + k}`, huge(from + k), { tags })));
+      const ops = Array.from({ length: Math.min(100, COUNT - from) }, (_, k) => put(row(`R${200000 + base + from + k}`, huge(from + k), { tags })));
       expect((await sync(token, w, { ops })).status).toBe(200);
     }
   }
 
-  it("a subagent set of 2,100 rules is delivered whole across its pages", async () => {
+  it("a subagent set of 2,300 rules is delivered whole across its pages", async () => {
     const { operator, key } = await shared();
     const service = `huge${++n}`;
     await fill(operator.token, key, [`service:${service}`]);
@@ -151,7 +152,39 @@ describe("segment starts: no record is dropped past any count (J319)", () => {
     expect(counts.filter((c) => c !== 1).length, "rules not delivered exactly once").toBe(0);
   }, 120_000);
 
-  it("an orchestrator main set of 2,100 rules is delivered whole across its pages", async () => {
+  /** Every page of `scope_load`, following its `pages`, with the number of times each HUGE rule was seen. */
+  async function scoped(token: string, args: Record<string, unknown>): Promise<number[]> {
+    const counts = new Array<number>(COUNT).fill(0);
+    let pages = 1;
+    for (let page = 1; page <= pages; page++) {
+      const r = await tool(token, "scope_load", { ...args, page });
+      expect(r.isError, r.text).toBe(false);
+      const out = JSON.parse(r.text) as { pages: number; text: string };
+      pages = out.pages;
+      expect(pages, "an absurd page count").toBeLessThan(200);
+      for (const m of out.text.matchAll(/\bHUGE-(\d{4})\b/g)) counts[Number(m[1])]!++;
+    }
+    return counts;
+  }
+
+  it("scope_load of a service of 2,300 rules, the call a segment note names, pages to the last rule", async () => {
+    const { operator, key } = await shared();
+    const service = `huge${++n}`;
+    await fill(operator.token, key, [`service:${service}`]);
+    const counts = await scoped(operator.token, { wiki: key, service: [service] });
+    expect(counts.filter((c) => c !== 1).length, "rules not delivered exactly once").toBe(0);
+  }, 120_000);
+
+  it("scope_load unscoped lists all 2,300 rules that carry no scope tag", async () => {
+    const { operator } = await shared();
+    const w = `huge${freshKey().replace(/[^a-z0-9]/g, "")}`;
+    await wiki(operator.token, w);
+    await fill(operator.token, w, []);
+    const counts = await scoped(operator.token, { wiki: w, unscoped: true });
+    expect(counts.filter((c) => c !== 1).length, "rules not delivered exactly once").toBe(0);
+  }, 120_000);
+
+  it("an orchestrator main set of 2,300 rules is delivered whole across its pages", async () => {
     const { operator } = await shared();
     const w = `huge${freshKey().replace(/[^a-z0-9]/g, "")}`;
     await wiki(operator.token, w);
