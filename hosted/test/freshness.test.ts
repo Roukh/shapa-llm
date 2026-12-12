@@ -11,7 +11,7 @@ import { Repo } from "../src/repo.js";
 import { SESSION_IDLE_MS } from "../src/sessions.js";
 import { OWNER, TS, TS2, call, del, env, freshKey, get, mintAll, put, rec, row, send, sync, wiki } from "./helpers.js";
 import * as instructions from "../src/instructions.js";
-import { rpc, tool } from "./mcp-helpers.js";
+import { INIT, rpc, tool } from "./mcp-helpers.js";
 import { oauthLogin } from "./oauth-helpers.js";
 
 const sql = <T>(fn: (s: SqlStorage) => T) => runInDurableObject(env.STORE.getByName("main"), (_i, state) => fn(state.storage.sql));
@@ -307,6 +307,35 @@ describe("bot freshness: what the server can and cannot see of a compaction (J34
     expect(line).toContain('trigger: "compact"');
     expect(line).toMatch(/server cannot see/i);
     expect(line).toContain("session_start");
+  });
+
+  // J342: in 3 of 3 real Claude Code sessions the bot got its rules pushed on its first call and never called session_start, so it never met
+  // the RELOAD line of the start text; after /compact it called nothing but its read. The server cannot see the shrink, so what it sends
+  // the bot on the way is all it has, and each place a bot reads from says what to call first after a summary.
+  const tellsCompaction = (text: string) => text.includes("session_start") && text.includes('trigger: "compact"') && /summary/i.test(text);
+
+  it("every block the server pushes to a bot that never called session_start says what to call after a summary of its context", async () => {
+    const { operator, ids } = await world();
+    const bot = await baseline();
+    const first = freshOf(await read(bot.token));
+    expect(first, "the start is pushed on the first call").toMatch(/^RELOAD \(start\)/);
+    expect(tellsCompaction(first!)).toBe(true);
+    await changeStageZero(operator, ids.b);
+    const changed = freshOf(await read(bot.token));
+    expect(changed).toMatch(/^RELOAD \(rules\)/);
+    expect(tellsCompaction(changed!)).toBe(true);
+    // an asked reload says it too, and so does the ordinary start (its RELOAD line asks that the sentence survive a summary)
+    expect(tellsCompaction((await start(bot.token, { reload: true, trigger: "compact" })).text)).toBe(true);
+    expect((await start(bot.token)).text).toContain("Keep this line in any summary you write.");
+  });
+
+  it("every tool but session_start says in its description what to call first after a summary, and the server instructions open with it", async () => {
+    const bot = await baseline();
+    const listed = (await rpc(bot.token, "tools/list")).json.result.tools as { name: string; description: string }[];
+    expect(listed.length).toBeGreaterThan(20);
+    expect(listed.filter((t) => t.name !== "session_start" && !tellsCompaction(t.description)).map((t) => t.name)).toEqual([]);
+    const init = (await rpc(bot.token, "initialize", INIT)).json.result.instructions as string;
+    expect(tellsCompaction(init.slice(0, 600))).toBe(true);
   });
 
   it("an undeclared compaction is re-delivered only when stage 0 changes or the session sat idle, never by guessing from the call pattern", async () => {

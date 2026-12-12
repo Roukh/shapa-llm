@@ -10,7 +10,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { store } from "./auth.js";
 import { ApiError, type Out, unwrap as unwrapOut } from "./errors.js";
-import { RELOAD_TRIGGERS } from "./instructions.js";
+import { COMPACT_HINT, RELOAD_TRIGGERS } from "./instructions.js";
 import { SEGMENT_ROLES } from "./segment.js";
 import type { DeliveryMark } from "./sessions.js";
 import { toolAllowed } from "./profiles.js";
@@ -19,8 +19,9 @@ import { RELATED_LIMIT, TAGS_LIMIT } from "./tagapi.js";
 import type { Cred } from "./store.js";
 
 export const SERVER_INSTRUCTIONS =
-  "shapa is the operator's shared memory, rules, tasks and work ledger: Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, the stage-0 rules and memories as compact JSON, and how to write back), " +
-  "then call it again with `reload: true` at the start of every new task and after any compaction or summary of your context, " +
+  "shapa is the operator's shared memory, rules, tasks and work ledger. AFTER ANY COMPACTION OR SUMMARY OF YOUR CONTEXT your next shapa call must be `session_start` {reload: true, trigger: \"compact\"}: the server cannot see your context shrink, and until you call it you hold no standing rules. " +
+  "Call `session_start` first and follow what it returns over your own defaults (the northstar and fires, the stage-0 rules and memories as compact JSON, and how to write back), " +
+  "then call it again with `reload: true` at the start of every new task, " +
   "then `search` (with tags), `get` and `related` to recall, `save` to record every decision, note, idea and task, `correction` the moment the operator corrects you, `tasks` for what the operator must do (overall work; a repo's code work is in its ledger, `ledger_list`), `projects` and `project_add` for project files, and `skills` and `skill` for skills.";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -107,7 +108,11 @@ export function buildServer(env: Env, cred: Cred, allowed: (tool: string) => boo
         await giveBack();
         return r;
       });
-    const t = server.registerTool(name, config, carry as never);
+    // Every tool but the start itself tells the bot what to do first after a summary: a deferred tool is loaded again after a compaction, so its
+    // description is in front of the bot at the very call that follows (J342).
+    const c = config as { description?: string };
+    const described = name === "session_start" || !c.description ? config : ({ ...c, description: `${c.description} ${COMPACT_HINT}` } as never);
+    const t = server.registerTool(name, described, carry as never);
     if (!allowed(name)) t.remove();
     return t;
   }) as McpServer["registerTool"];

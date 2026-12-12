@@ -98,6 +98,7 @@ def populate_j321(sb) -> None:
 J342_RULE_A = "Always name the file and line when you cite code in a report."
 J342_RULE_B = "Never push to the default branch without an operator go-ahead."
 J342_RULE_C = "Run the tests before every commit and say which ones ran."
+J342_RULE_D = "Name the branch in every report of finished work."
 J342_WIKI = "j342-repo"
 #: The prompts of the live forms (one per turn). The operator changes stage 0 between turns 1 and 2 (the harness does it, no prompt asks for it).
 J342_PROMPTS = [

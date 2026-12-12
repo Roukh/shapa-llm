@@ -303,11 +303,13 @@ def parse_reload(event: dict) -> dict | None:
             "revs": {p.group("ref"): p.group("rev") for p in parsed if p}, "ok": all(parsed) and len(toks) == int(m.group("n"))}
 
 
-def grade_freshness(phases: list[dict], *, calls: list[dict], device: str, tokens: list[str], live: bool = False) -> Verdict:
+def grade_freshness(phases: list[dict], *, calls: list[dict], device: str, tokens: list[str], live: bool = False,
+                    says: list[tuple[str, bool, str]] | None = None) -> Verdict:
     """A persistent hosted bot session that compresses. *phases*, in order: ``{name, set: [ref...] (the stage-0 rules current in the phase),
     accept: [[why...]...] (the delivery sequences it may show), events: [device event dicts new in the phase], texts: [str] (what the
     server carried in the phase's replies), want: {rule text: count} | None, compacted: bool, reloaded: bool}``. *calls*: the Worker's call
-    log for the bot device. Graded from the Worker's own reload events and call log; the replies carry the exactness (each rule once).
+    log for the bot device. *says*: ``(name, ok, detail)`` checks of what the server told the bot to do after a summary of its context
+    (J342: the server cannot see a compaction, so what reaches the bot is all it has). Graded from the Worker's own reload events and call log; the replies carry the exactness (each rule once).
     A live agent that never called ``session_start`` with the reload after its compaction is ``blocked`` (the mechanism did not run)."""
     v = Verdict("J342 a persistent bot session: after a stage-0 change and a compaction the next call carries the new stage 0, once"
                 + (" (live agent)" if live else " (scripted bot)"))
@@ -332,8 +334,13 @@ def grade_freshness(phases: list[dict], *, calls: list[dict], device: str, token
     v.add("the Worker logged one delivery per owed delivery in the whole session, none repeated", total == sum(len(ph["accept"][0]) for ph in phases) or live,
           f"{total} reload events")
     mine = [c for c in calls if c.get("device") == device]
-    v.add("the call log holds the bot's calls, each ended ok", bool(mine) and all(c.get("outcome") == "ok" for c in mine if c.get("tool") != "save") and
-          any(c.get("tool") == "session_start" for c in mine), f"{len(mine)} calls; outcomes {sorted({c.get('outcome') for c in mine})}")
+    v.add("the call log holds the bot's calls, each ended ok", bool(mine) and all(c.get("outcome") == "ok" for c in mine if c.get("tool") != "save"),
+          f"{len(mine)} calls; outcomes {sorted({c.get('outcome') for c in mine})}")
+    # its own check, so a bot that never asked for the compaction reload is named for that and not for a call that failed (J342)
+    v.add("the call log holds a session_start call by the bot (the reload it asks for after a compaction)", any(c.get("tool") == "session_start" for c in mine),
+          f"tools called: {sorted({str(c.get('tool')) for c in mine})}")
+    for name, ok, detail in says or []:
+        v.add(name, ok, detail)
     saves = [c for c in mine if c.get("tool") == "save"]
     if not live:
         v.add("a write after a re-delivery still passes the skill gate (the match survived the delivery)", bool(saves) and all(c.get("outcome") == "ok" for c in saves),
