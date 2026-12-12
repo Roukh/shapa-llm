@@ -118,6 +118,18 @@ def grade_service_entry(name: str, outs: list[str], explicit: list[str], *, expe
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
 
+_MCP_TOOL = re.compile(r"^mcp__(?P<server>.+?)__(?P<tool>[^_].*)$")
+
+
+def tool_name(name: str) -> str:
+    """The tool a call names, with the server stripped when it is a shapa server (``mcp__shapa__scope_load`` and
+    ``mcp__shapa-hosted__scope_load`` are ``scope_load``); a tool of any other server keeps its whole name and is credited for nothing."""
+    m = _MCP_TOOL.match(name or "")
+    if m and "shapa" in m.group("server").lower():
+        return m.group("tool")
+    return g.base_name(name)
+
+
 def _path_of(c) -> str:
     i = c.input or {}
     return str(i.get("file_path") or i.get("path") or i.get("notebook_path") or i.get("target_file") or "")
@@ -127,7 +139,7 @@ def scope_texts(run: Run) -> list[tuple[int, str]]:
     """What a harness with no scope hook delivered by tool call: the ``text`` of each ``scope_load`` result, with the call's seq."""
     out = []
     for c in run.calls:
-        if g.base_name(c.name) in ("scope_load", "scope") and c.result:
+        if tool_name(c.name) in ("scope_load", "scope") and c.result:
             try:
                 out.append((c.seq, str(json.loads(c.result).get("text") or "")))
             except ValueError:
@@ -145,10 +157,11 @@ def grade_service_live(run: Run, *, service: str, expected: list[dict], others: 
     events.sort(key=lambda e: e[0])
     inside = f"{service}/"
     if hosted:   # a bot with no checkout: entering the service is a scope_load call that names it
-        touched = [c for c in run.calls if g.base_name(c.name) == "scope_load"
+        touched = [c for c in run.calls if tool_name(c.name) == "scope_load"
                    and service in [*((c.input or {}).get("service") or []), *((c.input or {}).get("folder") or [])]]
     else:
-        touched = [c for c in run.calls if inside in _path_of(c) or f" {inside}" in str((c.input or {}).get("command") or "")]
+        named = lambda c: tool_name(c.name) == "scope_load" and service in [*((c.input or {}).get("service") or []), *((c.input or {}).get("folder") or [])]
+        touched = [c for c in run.calls if inside in _path_of(c) or f" {inside}" in str((c.input or {}).get("command") or "") or named(c)]
     if not touched:
         v.status = "blocked"
         v.note = (f"the agent never loaded the {service} scope: the service load was not exercised" if hosted
@@ -160,6 +173,14 @@ def grade_service_live(run: Run, *, service: str, expected: list[dict], others: 
     service_calls = [t for s, t in events if is_service(t) and s not in tool]
     tool_pages = [t for s, t in events if is_service(t) and s in tool]
     service_checks(v, service_calls, expected=expected, others=others, by_marker=hosted, tool_outs=tool_pages)
+    # every text the session received, whatever it is headed: a record of another service in a delivery of its own, in none, or in a start
+    received = [t for _s, t in events] + [g.hook_text(h) for h in g.hooks_of(run, "SessionStart")]
+    seen = "\n".join(received)
+    other_keys = {(r["marker"], "") if hosted else (r["id"], r["wiki"]) for r in others}
+    got_other = ({(r["marker"], "") for r in others if r["marker"] and r["marker"] in seen} if hosted else set(_got(seen)) & other_keys)
+    leaked = sorted(got_other) + ([] if hosted else [r["marker"] for r in others if r["marker"] and r["marker"] in seen])
+    v.add("no record of another service or scope reached the agent in ANY delivery of the session (every hook output and scope_load result)", not leaked,
+          f"delivered: {leaked[:5]}")
     first = next((s for s, t in events if is_service(t)), None)
     v.add("the set reached the agent before its first write in the service folder", first is not None and (first_write is None or first <= first_write),
           f"set at call {first}, first write at call {first_write}")
@@ -235,7 +256,7 @@ def grade_orchestration(run: Run, *, stage0: list[str], services: list[str], mai
 
 def tool_text(run: Run) -> str:
     """What reached an agent through shapa's tools in a session (session start, scope loads, gets) plus any text a harness injected."""
-    parts = [t for _s, src, t in run.context_texts() if src.startswith("hook:") or g.base_name(src[5:]) in ("session_start", "scope_load", "scope", "reload", "get")]
+    parts = [t for _s, src, t in run.context_texts() if src.startswith("hook:") or tool_name(src[5:]) in ("session_start", "scope_load", "scope", "reload", "get")]
     return "\n".join(parts)
 
 
@@ -359,4 +380,34 @@ def grade_freshness_stream(events: list[dict], calls: list[dict], *, canary: str
         v.status = "blocked"
         v.note = "the bot never called session_start with the compact reload after compacting: the compaction path was not exercised"
     v.evidence = {"events": [d["why"] for d in seq], "calls": len(calls)}
+    return v.finish()
+
+
+def hook_probe(probe: Run) -> str:
+    """Why a free probe session (a SessionStart that makes no model call) shows that shapa's hooks do NOT run here, or '' when they do.
+    Positive evidence only: some SessionStart hook answered with exit 0 and shapa's memory block. Exit 127, a traceback, any other output,
+    an unknown exit code and no answer at all each stop a billed run, with the reason."""
+    answers = g.hooks_of(probe, "SessionStart")
+    if not answers:
+        return "no SessionStart hook answered"
+    if any(h.get("exit_code") == 0 and '{"P":' in g.hook_text(h) for h in answers):
+        return ""
+    bad = next((h for h in answers if h.get("exit_code") != 0), answers[0])
+    text = (bad.get("output") or "").strip()
+    if bad.get("exit_code") == 0:
+        return f"a SessionStart hook exited 0 but printed no shapa memory block: {text[:160]!r}"
+    kind = " (the harness cannot write its session-env directory)" if any(sig in text for sig in g.INFRA_SIGNATURES) else ""
+    return f"a SessionStart hook exited {bad.get('exit_code')}{kind}: {text[:160]}"
+
+
+def grade_transcript_matches_log(runs: dict[str, Run], calls: list[dict]) -> Verdict:
+    """A hosted bot's exported transcript is its own account of its calls. The Worker's call log (``shapa remote events --calls --json``,
+    this bot's device, from the id the operator noted before the first prompt) is not: the transcript must hold exactly the
+    ``session_start`` and ``scope_load`` calls the Worker logged, none missing and none the Worker never saw."""
+    v = Verdict("hosted bot transcript agrees with the Worker's call log")
+    for tool in ("session_start", "scope_load"):
+        mine = sum(1 for r in runs.values() for c in r.calls if tool_name(c.name) == tool)
+        theirs = sum(1 for c in calls if c.get("tool") == tool)
+        v.add(f"the transcripts hold every {tool} call the Worker logged, and none it did not", mine == theirs and theirs > 0, f"transcripts {mine}, Worker log {theirs}")
+    v.evidence = {"transcript_calls": sum(len(r.calls) for r in runs.values()), "logged_calls": len(calls)}
     return v.finish()

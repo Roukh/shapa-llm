@@ -274,3 +274,138 @@ def test_the_orchestration_grader_reads_a_claude_code_stream_including_which_age
     assert gf.grade_orchestration(parse_stream(allowed), stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=OWN,
                                   files=FILES, changed={"api/server.ts": True, "worker/jobs.ts": True}, guard_text="orchestrator.code-edit",
                                   cap=s1.HOOK_CAP).status == "fail"
+
+
+# ---- review of PR 60: the leak is looked for in every delivery, the live command needs a positive probe, hosted tool names count ----------------
+
+def _hook(seq, text, event="PreToolUse"):
+    return {"seq": seq, "phase": "hook_response", "event": event, "name": event, "exit_code": 0, "outcome": "success", "output": text}
+
+
+def _live(*extra, calls=None, hosted=False, expected=EXPECTED, others=OTHERS):
+    calls = calls or [Call(0, "a", "Read", {"file_path": "/p/api/server.py"}), Call(1, "b", "Edit", {"file_path": "/p/api/server.py"})]
+    run = Run(calls=calls, hooks=[_hook(0, out(EXPECTED)), *extra])
+    return gf.grade_service_live(run, service="api", expected=expected, others=others, hosted=hosted)
+
+
+def test_a_record_of_another_service_fails_the_live_grader_wherever_in_the_session_it_arrives():
+    """B1: the leak test used to run on the deliveries labelled for the service only."""
+    assert _live().status == "pass"
+    own_delivery = out(OTHERS, label="service:worker folder:worker")
+    assert _live(_hook(1, own_delivery)).status == "fail"                             # a delivery of its own for another service
+    assert _live(_hook(1, line(OTHERS[0]))).status == "fail"                          # no scope heading at all
+    assert _live(_hook(0, line(OTHERS[0]), event="SessionStart")).status == "fail"    # in a session-start output
+    assert _live(_hook(1, line(OTHERS[0]), event="UserPromptSubmit")).status == "fail"
+    tool = [Call(0, "a", "Read", {"file_path": "/p/api/server.py"}), Call(1, "b", "mcp__shapa__scope_load", {"service": ["worker"]}, result=json.dumps({"text": own_delivery})),
+            Call(2, "c", "Edit", {"file_path": "/p/api/server.py"})]
+    assert _live(calls=tool).status == "fail"                                          # the agent loaded the other service itself
+    assert _live(_hook(1, own_delivery), hosted=True, calls=[Call(0, "a", "mcp__shapa-hosted__scope_load", {"service": ["api"]},
+                                                                  result=json.dumps({"text": out(EXPECTED)}))]).status == "fail"
+
+
+def _probe(*responses):
+    """A free probe session as the driver parses it: its SessionStart hook responses (exit code, output)."""
+    return Run(hooks=[{"seq": 0, "phase": "hook_response", "event": "SessionStart", "name": "SessionStart", "exit_code": rc, "outcome": "x", "output": text}
+                      for rc, text in responses])
+
+
+def test_the_probe_wants_shapas_own_block_from_a_session_start_hook_before_anything_is_billed():
+    """B2: only the EROFS signature used to stop the live command."""
+    block = json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": START}})
+    assert gf.hook_probe(_probe((0, block))) == ""
+    assert gf.hook_probe(_probe((1, "Failed to run: EROFS: read-only file system, mkdir '/x/session-env/1'")))
+    assert "EROFS" in gf.hook_probe(_probe((1, "Failed to run: EROFS: read-only file system, mkdir '/x/session-env/1'")))
+    assert "127" in gf.hook_probe(_probe((127, "shapa: command not found")))
+    assert "Traceback" in gf.hook_probe(_probe((1, "Traceback (most recent call last):\n  File x")))
+    assert "no SessionStart hook answered" in gf.hook_probe(Run())
+    assert gf.hook_probe(_probe((0, "")))                                              # exit 0 and nothing printed is not shapa's block
+    assert gf.hook_probe(_probe((0, "hello")))                                         # nor is any other output
+    assert gf.hook_probe(_probe((None, block)))                                        # an unknown exit code is not an answer
+    assert gf.hook_probe(_probe((1, "boom"), (0, block))) == ""                        # another hook failing does not hide shapa's answer
+
+
+def test_the_live_command_starts_no_billed_leg_unless_the_probe_shows_shapas_block(monkeypatch):
+    import types
+
+    from . import f45
+
+    legs = []
+    for name in ("live_j276", "live_j321", "live_j342"):
+        monkeypatch.setattr(f45, name, lambda *a, _n=name, **k: legs.append(_n) or 0)
+    box = types.SimpleNamespace(cleanup=lambda: None)
+    args = types.SimpleNamespace(results=None)
+    monkeypatch.setattr(f45.cc, "claude_available", lambda: "/bin/claude")
+    block = json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": START}})
+    for probe, starts in ((_probe((127, "shapa: command not found")), False), (_probe((1, "Traceback (most recent call last):")), False), (Run(), False),
+                          (_probe((1, "EROFS: read-only file system")), False), (_probe((0, block)), True)):
+        legs.clear()
+        monkeypatch.setattr(f45.cc, "run_session", lambda *a, _p=probe, **k: _p)
+        assert f45.live_all(args, lambda *a, **k: box, None, None) == (0 if starts else 2)
+        assert bool(legs) is starts, probe.hooks
+
+
+def test_a_tool_of_a_hosted_server_is_credited_whatever_the_server_is_called():
+    """D6: the name pattern needed shapa followed by an underscore, so mcp__shapa-hosted__scope_load counted for nothing."""
+    hosted = Call(0, "a", "mcp__shapa-hosted__scope_load", {"service": ["api"]}, result=json.dumps({"text": out(EXPECTED)}))
+    assert [s for s, _t in gf.scope_texts(Run(calls=[hosted]))] == [0]
+    assert gf.tool_text(Run(calls=[hosted]))
+    assert not gf.tool_text(Run(calls=[Call(0, "a", "mcp__other__scope_load", {}, result=json.dumps({"text": out(EXPECTED)}))]))   # not a shapa server
+    assert gf.tool_name("mcp__shapa-hosted__session_start") == "session_start" and gf.tool_name("scope_load") == "scope_load"
+
+
+# ---- the manual packages: evidence the harness owns, tied to the server's own log ---------------------------------------------------------------
+
+def test_the_recording_proxy_relays_every_line_unchanged_and_logs_each_answered_tool_call(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    fake = tmp_path / "fake_server.py"
+    fake.write_text('import json, sys\nfor line in sys.stdin:\n    m = json.loads(line)\n    if "id" not in m:\n        continue\n'
+                    '    if m["method"] == "tools/call":\n        r = {"content": [{"type": "text", "text": "got " + json.dumps(m["params"]["arguments"])}]}\n'
+                    '        if m["params"]["name"] == "boom":\n            r["isError"] = True\n'
+                    '    else:\n        r = {}\n    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)\n')
+    log = tmp_path / "calls.jsonl"
+    lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+             {"jsonrpc": "2.0", "method": "notifications/initialized"},
+             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "scope_load", "arguments": {"service": ["api"]}}},
+             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "boom", "arguments": {}}}]
+    proxy = Path(__file__).parent / "drivers" / "mcplog.py"
+    r = subprocess.run([sys.executable, str(proxy), "--log", str(log), "--", sys.executable, str(fake)], input="\n".join(json.dumps(m) for m in lines) + "\n",
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    answers = [json.loads(l) for l in r.stdout.splitlines()]
+    assert [a["id"] for a in answers] == [1, 2, 3] and answers[1]["result"]["content"][0]["text"] == 'got {"service": ["api"]}'
+    rows = [json.loads(l) for l in log.read_text().splitlines()]
+    assert [(x["name"], x["input"], x["error"]) for x in rows] == [("mcp__shapa__scope_load", {"service": ["api"]}, False), ("mcp__shapa__boom", {}, True)]
+    assert rows[0]["result"] == 'got {"service": ["api"]}'
+    assert subprocess.run([sys.executable, str(proxy)], capture_output=True, text=True).returncode == 2
+
+
+def test_a_bot_transcript_must_hold_exactly_the_calls_the_workers_own_log_holds():
+    def run(*tools):
+        return Run(calls=[Call(i, str(i), f"mcp__shapa-hosted__{t}", {}) for i, t in enumerate(tools)])
+
+    log = [{"tool": "session_start"}, {"tool": "scope_load"}, {"tool": "scope_load"}, {"tool": "wikis"}]
+    assert gf.grade_transcript_matches_log({"a": run("session_start", "scope_load"), "b": run("scope_load")}, log).status == "pass"
+    assert gf.grade_transcript_matches_log({"a": run("session_start", "scope_load")}, log).status == "fail"            # a call left out of the transcript
+    assert gf.grade_transcript_matches_log({"a": run("session_start", "scope_load", "scope_load", "scope_load")}, log).status == "fail"   # one the Worker never saw
+    assert gf.grade_transcript_matches_log({}, []).status == "fail"                                                    # nothing at all is no evidence
+
+
+def test_a_chat_that_loaded_the_service_by_tool_call_is_graded_where_no_file_call_is_logged():
+    """Cursor's file edits are not in an MCP log: entering the service by scope_load counts as touching it."""
+    only_tool = Run(calls=[Call(0, "a", "mcp__shapa__scope_load", {"service": ["api"], "folder": ["api"]}, result=json.dumps({"text": out(EXPECTED)}))])
+    assert gf.grade_service_live(only_tool, service="api", expected=EXPECTED, others=OTHERS).status == "pass"
+    nothing = Run(calls=[Call(0, "a", "mcp__shapa__get", {"id": "R1"}, result="x")])
+    assert gf.grade_service_live(nothing, service="api", expected=EXPECTED, others=OTHERS).status == "blocked"
+
+
+def test_the_manual_form_cuts_the_servers_logs_at_the_ids_the_operator_noted_and_expects_no_main_set_from_a_hosted_bot():
+    from . import manual_f45 as m
+
+    rows = [{"id": 3}, {"id": 5}, {"id": 9}]
+    assert [r["id"] for r in m.after(rows, "5")] == [9] and m.after(rows, "") == rows and m.after(rows, "junk") == rows
+    hosted, cursor = m.j321_expectations(True), m.j321_expectations(False)
+    assert hosted["main"] == [] and hosted["stage0"] == [] and hosted["elsewhere"] == []
+    assert cursor["main"] == [s1.S1_MAIN_RULE] and cursor["stage0"] == STAGE0

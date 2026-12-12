@@ -361,18 +361,18 @@ def live_j342(args, new_sandbox, run_one, record) -> int:
 
 def live_all(args, new_sandbox, run_one, record) -> int:
     """The live Claude Code legs of J276, J321 and J342 in one command (six billed sessions a run). It first starts one session that
-    makes no model call, and stops with the exact reason when a SessionStart hook cannot run (a shell where Claude Code cannot write
-    its ``session-env`` directory), before any session is billed."""
+    makes no model call, and stops with the exact reason, before any session is billed, unless a SessionStart hook answered with shapa's memory
+    block (exit 0): a missing answer, exit 127, a traceback or the read-only ``session-env`` directory all stop it."""
     if not cc.claude_available():
         print("BLOCKED: `claude` is not on PATH")
         return 2
     sb = new_sandbox(args, s.seed_j276(), "f45-check")
     probe = cc.run_session(sb, s.J276_PROJECT, ["Say ok."], label="f45-check", out_dir=args.results, init_only=True)
     sb.cleanup()
-    blocked = g.infra_blocked(probe)
-    if blocked:
-        print("BLOCKED: Claude Code cannot run a SessionStart hook here:", blocked)
-        print("Run it from a shell where Claude Code can write <config dir>/session-env/ (an ordinary terminal, not a sandboxed agent shell):")
+    reason = gf.hook_probe(probe)
+    if reason:
+        print("BLOCKED: no billed session was started, because shapa's SessionStart hook did not answer in the free probe:", reason)
+        print("Run it from a shell where Claude Code can write <config dir>/session-env/ and `shapa` resolves (an ordinary terminal, not a sandboxed agent shell):")
         print("    python3 -m tests.behavior.run f45-live --runs 3 --require-identical --max-sessions 30 --results DIR")
         return 2
     code = 0

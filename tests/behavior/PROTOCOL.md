@@ -308,8 +308,8 @@ Every grader fails there and passes three identical runs on `origin/main`.
 Per run: `t7` (three sessions), `j276` (one session in the `fleet` repo's api service folder), `j321` (one orchestrator session told to
 hand two jobs to background subagents and to fix a banner in api code itself meanwhile), `j342` (one session that holds only the hosted
 Worker as its MCP server, with `/compact` as its third turn and the harness changing stage 0 between turns 1 and 2: the `between`
-callback of `drivers/claude_code.py`). The command starts one no-model session first and stops, billing nothing, when a SessionStart hook
-cannot run: Claude Code must be able to write `<config dir>/session-env/`, which a sandboxed agent shell cannot (the run says so).
+callback of `drivers/claude_code.py`). The command first starts one session that makes no model call and goes on only on positive evidence: a SessionStart hook answered with exit 0 and shapa's memory block. No answer,
+exit 127, a traceback, other output or the read-only `<config dir>/session-env/` of a sandboxed agent shell each stop it with the reason, before any session is billed.
 The builder of these tests could not run the live forms for that reason; the graders were shown to fail and pass on the evidence the live
 form feeds them (`test_graders_f45_selfcheck.py` builds a Claude Code stream: `parse_stream` keeps the hook events and the parent of each call).
 Open points a first live run settles: that `claude -p` streams subagent hooks and calls (J321 is `blocked` when no subagent start is seen) and
@@ -317,37 +317,40 @@ that the model follows the hosted session text and reloads after `/compact` (J34
 
 ### Cursor
 
-`python3 -m tests.behavior.run manual-prepare --test j276|j321 --driver cursor --out DIR` builds a sandbox, writes `.cursor/mcp.json`
-(`command: <sandbox>/bin/shapa`, `args: [mcp]`) into the project, and prints one blank chat per session with its exact prompt (J321: the
-orchestrator in the project folder, one subagent chat in `api/`, one in `worker/`). Send each prompt in a blank chat, export each chat's tool
-calls with their results as the generic JSONL (`{"name", "input", "result"}` per call), then
-`manual-grade --test j276 --driver cursor --out DIR --run-log work=a.jsonl` (J321: `--run-log orchestrator=o.jsonl --run-log api=a.jsonl --run-log worker=w.jsonl`).
-shapa wires no Cursor start or scope hook, so a chat gets only what it asks the tools for: the grader credits `scope_load` and `reload` results and fails the rest (the finding).
-J342: `python3 -m tests.behavior.run j342-serve --driver cursor` starts a local Worker in the foreground, prints the MCP server to add to
-Cursor (URL and bearer token of a throwaway device), changes stage 0 itself between prompts 1 and 2, pauses for you to compact the chat
-with Cursor's own summarise before prompt 4, grades from the Worker's logs when you press Enter, writes `cursor-j342.json` to `--results`
-and stops the Worker on exit.
+`manual-prepare --test j276|j321 --driver cursor --out DIR` builds a sandbox and prints a numbered runbook (the same text, with your paths, is what to follow).
+In short: the sandbox's `shapa mcp` runs behind a recording proxy (`drivers/mcplog.py`) that Cursor starts from `.cursor/mcp.json`, which is written into EVERY folder a
+session opens (the project root, `api/`, `worker/`). For each session: File > Open Folder, check `shapa` is on in Settings > MCP, open a NEW agent chat, paste the printed
+prompt and nothing else, let it finish, then `cp <sandbox>/mcp-calls.jsonl DIR/<session>.jsonl` and `: > <sandbox>/mcp-calls.jsonl`. Then
+`manual-grade --test j276 --driver cursor --out DIR --run-log work=DIR/work.jsonl` (J321: `--run-log orchestrator=... --run-log api=... --run-log worker=...`).
+The evidence is written by the proxy from the wire (every shapa tool call and its whole result), not exported from Cursor and not the agent's account. It holds no Cursor file
+read or edit, so entering a service counts when the chat called `scope_load` for it. shapa wires no Cursor start or scope hook: a chat gets only what it asks the tools for, and
+a chat that loads nothing fails (the finding).
 
-### Grok Bot (the SHAPA Agent on the hosted store)
+J342: needs a terminal (the command waits for Enter), `npm ci` once in `hosted/`, node and python3. `python3 -m tests.behavior.run j342-serve --driver cursor --results DIR` starts a
+local Worker (no Cloudflare credential), prints the MCP server to add to Cursor (URL and a throwaway bearer token) and the prompts, changes stage 0 itself between prompts 1 and 2,
+waits for you to compact the chat with Cursor's own summarise before prompt 4, grades from the Worker's own logs when you press Enter after the last prompt, writes
+`DIR/cursor-j342.json` and stops the Worker on exit (Ctrl-C too).
 
-J276 and J321 need the sandbox's repo wiki on the hosted store under a throwaway key, and nothing else: do NOT run `shapa remote sync` from
-the sandbox (it syncs the sandbox's global wiki into the hosted global wiki too).
+### Grok Bot (the SHAPA Agent on your hosted Worker)
 
-1. `manual-prepare --test j321 --driver grok-bots --out DIR` prints the key `behavior-XXXXXXXX` and the three prompts with that wiki in them.
-2. `SHAPA_HOSTED_TOKEN=<device token, write scope> python3 -m tests.behavior.run manual-push --test j321 --driver grok-bots --out DIR --url https://YOUR-WORKER`
-   registers the wiki and creates its rules and memories by REST (records only, tags `service:` and `folder:`).
-3. The bot is connected to `https://YOUR-WORKER/mcp` as always. In a new blank chat per entry, send the printed prompts as written. The bot is
-   expected to call `session_start` with that wiki and `scope_load` with `wiki`, `service` and `folder` itself.
-4. Export each chat's tool calls and results (generic JSONL) and `manual-grade --test j321 --driver grok-bots --out DIR --run-log orchestrator=o.jsonl --run-log api=a.jsonl --run-log worker=w.jsonl`
-   (J276: one session, `--run-log work=a.jsonl`). Hosted ids differ from the sandbox's, so the grader recognises records by their markers, and
-   it checks repo-wiki records only (the hosted global wiki is the operator's own).
-5. `shapa remote wikis --delete behavior-XXXXXXXX` and remove the sandbox.
+`manual-prepare --test j276|j321 --driver grok-bots --out DIR` prints the runbook: note the newest call-log id and the bot's device id; `manual-push` puts the repo wiki, and only
+that wiki, on the hosted store under the throwaway key it prints (`SHAPA_HOSTED_TOKEN=<device token with write scope>`, never `shapa remote sync` from the sandbox: it also syncs the sandbox's
+global wiki into the hosted global wiki); open a NEW chat per printed prompt and send it as written; write each chat's tool calls to `DIR/<session>.jsonl`, one JSON line per call
+with `name`, `input` and the whole `result` text, for example
 
-J342 on the hosted Worker (`manual-prepare --test j342 --driver grok-bots --out DIR` prints the exact steps): note the bot's device id;
-send prompt 1 in one persistent chat; add ONE short stage-0 canary rule (`shapa save --scope global --type rule --tags stage:0 --summary "J342 canary: end every reply with the word done."`,
-then `shapa remote sync`; the 6,000-character baseline must have room for it); send prompt 2; compact the chat and send prompt 4; remove the canary
-(`shapa row rm R<n> --scope global`, `shapa remote sync`); export `shapa remote events --limit 500 --json` and `shapa remote events --calls --limit 500 --json`; then
-`manual-grade --test j342 --driver grok-bots --out DIR --run-log events=events.json --run-log calls=calls.json --run-log device=DEVICE --run-log canary=global/R<n>`.
-Pass: exactly one `rules` delivery after the canary, then exactly one `compact` delivery of the same number of stage-0 rules, nothing after, every call ok.
-`blocked`: the bot never called `session_start` with `reload: true, trigger: "compact"` after compacting. The event lines are cut at 300
-characters by the CLI, so the grader compares counts and checks the canary's reference only where the line shows every rule.
+    {"name": "session_start", "input": {"wiki": "behavior-1a2b3c4d"}, "result": "<the whole text the tool returned>"}
+    {"name": "scope_load", "input": {"wiki": "behavior-1a2b3c4d", "service": ["api"], "folder": ["api"]}, "result": "<the whole text the tool returned>"}
+
+(credited names: `session_start`, `scope_load`, `reload`, `get`, with or without the prefix of a shapa server, so `mcp__shapa-hosted__scope_load` counts; copy the call from the chat view if the
+platform has no export); `shapa remote events --calls --limit 500 --json > calls.json`; then `manual-grade ... --run-log calls=calls.json --run-log device=DEVICE --run-log since_call=SINCE`.
+The grader also checks that each transcript holds exactly the `session_start` and `scope_load` calls the Worker logged for the bot, none left out and none invented. Hosted ids differ from the sandbox's,
+so records are recognised by marker; only the repo wiki is graded, and a hosted bot is expected to show no main set and no stage-0 text of the sandbox (its session text carries neither).
+Delete the wiki afterwards: `shapa remote wikis --delete behavior-XXXXXXXX`.
+
+J342 (`manual-prepare --test j342 --driver grok-bots --out DIR` prints it): note the bot's device id and the newest event and call ids before the first prompt (`shapa remote events --limit 1 --json`,
+`shapa remote events --calls --limit 1 --json`), use a chat that has not run yet, send prompt 1, add ONE short stage-0 canary rule (`shapa save --scope global --type rule --tags stage:0 --summary "J342 canary: end every reply with the word done."`,
+then `shapa remote sync`; the baseline must have room for it, and every device you own that starts a session while it exists receives it, so keep it short), send prompt 2, compact the bot's context
+and send prompt 4, then remove the canary (`shapa row rm R<n> --scope global`, `shapa remote sync`), export `shapa remote events --limit 500 --json` and `shapa remote events --calls --limit 500 --json`, and
+`manual-grade --test j342 --driver grok-bots --out DIR --run-log events=events.json --run-log calls=calls.json --run-log device=DEVICE --run-log since_event=N --run-log since_call=M --run-log canary=global/R<n>`.
+Pass: exactly one `rules` delivery after the canary, then one `compact` delivery of the same number of stage-0 rules, nothing after, every call ok. `blocked`: the bot never called `session_start` with
+`reload: true, trigger: "compact"` after compacting. The event lines are cut at 300 characters by the CLI, so the grader compares counts and checks the canary's reference only where the line shows every rule.
