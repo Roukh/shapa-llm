@@ -16,7 +16,8 @@
     shapa remote wikis [--json]            (the hosted wikis)
     shapa remote wikis --delete KEY[,KEY] [--delete KEY ...] [--force]   (remove up to 50: ONE owner key + ONE one-time code; never the global wiki)
     shapa remote wikis --merge SRC --into DST [--merge SRC --into DST ...] [--dry-run] [--force]   (merge a hosted copy into its repo's live wiki by
-        record uid, then remove the copy: ONE owner key + ONE one-time code for up to 20 pairs; --dry-run changes nothing)
+        record uid, the newest version of a record winning, then remove the copy: ONE owner key + ONE one-time code for up to 20 pairs;
+        --dry-run changes nothing)
     shapa remote events [--limit N] [--device ID] [--json]
     shapa remote events --calls [--outcome ok|denied|quota|gate|error] [--limit N] [--device ID] [--json]
     shapa remote logout
@@ -651,8 +652,8 @@ def _count(c, key: str) -> int:
 
 
 def _tally(c) -> str:
-    return (f"{_count(c, 'copied')} copied, {_count(c, 'duplicate')} duplicate, {_count(c, 'conflict')} conflict, "
-            f"{_count(c, 'tombstoned')} deleted there")
+    return (f"{_count(c, 'copied')} copied, {_count(c, 'duplicate')} duplicate, {_count(c, 'replaced')} replaced, "
+            f"{_count(c, 'kept')} kept, {_count(c, 'tombstoned')} deleted there")
 
 
 def _merge_wikis(admin: Client, pairs: list[dict], dry_run: bool, force: bool) -> int:
@@ -673,6 +674,14 @@ def _merge_wikis(admin: Client, pairs: list[dict], dry_run: bool, force: bool) -
             for kind, c in sorted(counts.items()):
                 if isinstance(c, dict):
                     print(f"  {clean_text(kind, 20):<10} {_tally(c)}")
+            if _count(r.get("totals"), "replaced") or _count(r.get("totals"), "kept"):
+                print("  replaced: the copy's version was newer and took the record's place; kept: the live wiki's was newer or equal and stayed."
+                      " The losing version of each is a tombstone row of the live wiki (data.was), never a live record.")
+            if _count(r, "future_dated"):
+                print(f"  {_count(r, 'future_dated')} record(s) of the copy are stamped in the future: a stamp no write can store, so each was kept, not preferred.")
+            history = r.get("history") if isinstance(r.get("history"), list) else []
+            if history:
+                print(f"  history rows written: {', '.join(clean_text(h, 20) for h in history[:12])}" + (f" and {len(history) - 12} more" if len(history) > 12 else ""))
             removed = r.get("removed")
             if isinstance(removed, dict):
                 print(_removed_line(src, removed.get("records"), removed.get("node")))
@@ -950,9 +959,9 @@ def build_parser() -> argparse.ArgumentParser:
                          f"up to {MAX_WIKI_BATCH}, all with ONE owner key and ONE one-time code")
     wk.add_argument("--merge", action="append", default=None, metavar="SRC",
                     help=f"merge this hosted wiki into the live wiki named by the --into that follows (repeat both for up to {MAX_WIKI_MERGES} pairs, "
-                         f"all with ONE owner key and ONE one-time code); by record uid, then the copy is removed")
+                         f"all with ONE owner key and ONE one-time code); by record uid, the newest version of a record wins, then the copy is removed")
     wk.add_argument("--into", action="append", default=None, metavar="DST", help="with --merge: the repo's live wiki that receives it")
-    wk.add_argument("--dry-run", action="store_true", dest="dry_run", help="with --merge: count what would be copied, dropped and kept as conflicts, and change nothing")
+    wk.add_argument("--dry-run", action="store_true", dest="dry_run", help="with --merge: count what would be copied, dropped, replaced and kept, and change nothing")
     wk.add_argument("--force", action="store_true", help="with --delete or --merge: also a wiki that a repo node of the hierarchy names, and that node document")
     wk.add_argument("--url", default=None)
     wk.add_argument("--json", action="store_true")

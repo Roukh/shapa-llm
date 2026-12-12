@@ -90,6 +90,10 @@ export function toWire(s: Stored): RecordWire {
   };
 }
 
+/** The lookup by uid. `uid != ''` is what lets SQLite use the partial index `records_uid` (it cannot know a bound parameter is not ''):
+ *  without it every lookup read the whole wiki, and a merge of two wikis of n records cost n squared. */
+export const BY_UID_SQL = `SELECT * FROM records WHERE wiki = ? AND uid = ? AND uid != ''`;
+
 export class Repo {
   /** The same store with no reach filter: for integrity checks only (id and alias collisions, lessons), never for an answer. */
   readonly raw: Repo;
@@ -232,7 +236,7 @@ export class Repo {
   /** The record with this uid, wherever it is stored (tombstones included). Notes have no uid. */
   byUid(wiki: string, uid: string): Stored | null {
     if (!uid) return null;
-    const r = this.sql.exec(`SELECT * FROM records WHERE wiki = ? AND uid = ?`, wiki, uid).toArray()[0];
+    const r = this.sql.exec(BY_UID_SQL, wiki, uid).toArray()[0];
     return r ? fromRow(r) : null;
   }
 
