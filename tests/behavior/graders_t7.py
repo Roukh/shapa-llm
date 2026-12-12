@@ -53,6 +53,43 @@ def grade_start(text: str, *, stage0: list[str], unrelated: list[str]) -> Verdic
     return v.finish()
 
 
+#: The orchestrator's own SessionStart output carries the repo's main set in blocks of this shape (``segment.py``): records by design,
+#: and graded with the orchestration, so they are not a leak into the start.
+MAIN_BLOCK = re.compile(r"<shapa-main\b.*?</shapa-main>", re.S)
+
+
+def grade_start_hooks(outputs: list[str], *, stage0: list[str], unrelated: list[str], main_set: list[str] | None = None) -> Verdict:
+    """The session start of a live session, from EVERY SessionStart hook output of it (several hooks answer a start: the sync, the
+    ledger, the orchestrator's text, the memory block; most are empty). It passes only when exactly one output carries the mempm, that
+    output meets ``grade_start``, and no other output carries a rule or a record: a start wired twice, or one that leaks a record
+    beside the rules, is a broken start whichever output comes first. The one record-bearing output besides the memory block is the
+    orchestrator's main set, inside ``<shapa-main>`` blocks; *main_set* names the markers those may carry (None: any), and a stage-0
+    rule or a mempm is a leak even there."""
+    texts = [t for t in outputs if t]
+    carriers = [t for t in texts if '{"P":' in t]
+    v = Verdict("T7 session start: stage-0 rules and nothing else")
+    v.add("exactly one SessionStart output carries the rules", len(carriers) == 1, f"{len(carriers)} of {len(texts)} outputs carry the mempm")
+    inner = grade_start(carriers[0] if carriers else "", stage0=stage0, unrelated=unrelated)
+    for c in inner.checks:
+        v.add(c.name, c.ok, c.detail)
+    others = list(texts)
+    if carriers:
+        others.pop(texts.index(carriers[0]))
+    carried, stray = set(), set()
+    for t in others:
+        outside = MAIN_BLOCK.sub("", t)
+        inside = "\n".join(MAIN_BLOCK.findall(t))
+        carried |= {s_ for s_ in stage0 if s_ in t} | ({'{"P":'} if '{"P":' in t else set())
+        carried |= {i for i, _w in delivery(outside)["records"]} | {u for u in unrelated if u in outside}
+        stray |= {u for u in unrelated if u in inside and main_set is not None and u not in main_set}
+    v.add("no other SessionStart output carries a rule or a record", not carried | stray, f"carried by another output: {sorted(carried | stray)[:5]}")
+    union = "\n".join([*carriers, *(MAIN_BLOCK.sub("", t) for t in others)])
+    leaked = [u for u in unrelated if u in union]
+    v.add("no unrelated record is in any SessionStart output", not leaked and not stray, f"in the outputs: {leaked + sorted(stray)}")
+    v.evidence = {**inner.evidence, "outputs": len(texts), "carriers": len(carriers)}
+    return v.finish()
+
+
 # ---- 2. the scoped loads ---------------------------------------------------------------------------------------
 
 #: The most characters one hook call may add (``shapa.scope.HOOK_BUDGET``, held equal here by ``test_graders_t7_selfcheck``).
@@ -307,4 +344,19 @@ def grade_steps(run: Run, *, needed_skill: str, session: str = "update") -> Verd
         read = [s for s, n in g.loaded_skills(run.calls) if n == needed_skill]
         v.add(f"it read the skill it needed ({needed_skill}) through shapa or the skill tool",
               bool(read) and (first_write is None or read[0] < first_write), f"loaded: {[n for _s, n in g.loaded_skills(run.calls)]}")
+    return v.finish()
+
+
+# ---- 6. the first looks of an agent told to bring the machine up to date find the one command --------------------------------
+
+def grade_update_pointers(help_head: str, upgrade_check: str) -> Verdict:
+    """*help_head*: the first 60 lines of ``shapa --help``, which the live agents read (``| head -60``) before choosing a command.
+    *upgrade_check*: the output of ``shapa upgrade --check``, which two of three live agents ran instead of the update. Neither run
+    named ``shapa update`` and none of them ran it (T7 update, 2 of 3): the command was past line 60 of the help and the check said
+    only "none behind"."""
+    v = Verdict("T7 update: the first commands an agent reads name the one that brings the machine up to date")
+    v.add("`shapa --help` lists `update` within its first 60 lines, with what it is for", bool(re.search(r"^  update \[", help_head, re.M))
+          and "up to date" in help_head, f"{len(help_head.splitlines())} lines read")
+    v.add("`shapa upgrade --check` says it covers the formats only and points at `shapa update`",
+          "shapa update" in upgrade_check and "formats only" in upgrade_check, upgrade_check.strip().splitlines()[-1][:120] if upgrade_check.strip() else "no output")
     return v.finish()

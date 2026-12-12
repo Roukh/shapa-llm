@@ -10,6 +10,12 @@ applies the mechanical part itself and hands back a per-wiki work list of
 judgment items. This skill dispatches one agent per behind wiki to finish that
 list, then proves everything is current.
 
+To bring the whole machine up to date after a merge (the install, hooks, every
+wiki, the scopes of records that have none), run `shapa update`
+(`shapa update --dry-run` first): it upgrades the wikis itself and reports the
+judgment items this skill finishes. Read the result from `shapa status` and
+`shapa classify --dry-run`, not from its report.
+
 ## 1. Find the wikis that are behind
 
 ```bash

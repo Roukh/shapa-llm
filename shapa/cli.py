@@ -65,6 +65,19 @@ commands:
                  scope (discovery/pointer/default); errors if DIR isn't an
                  existing wiki. Does not scaffold a new wiki — run plain
                  `init` first if none exists yet.
+  update [--dry-run] [--local] [--yes] [--json] [--checkout DIR] [--trust WIKI]
+                 THE command for "bring this machine up to date" after a new
+                 version was merged, in one run, here or on a server:
+                 reinstall the CLI (this checkout, else the package index)
+                 and re-execute into it, rewire hooks and harness prompts,
+                 upgrade every trusted registered wiki, give the rules,
+                 memories, skills and workflows that have no scope theirs
+                 (classify), deploy the Worker when Cloudflare credentials
+                 are present (missing secrets, the second-factor enrolment
+                 at your terminal), sync wikis that already sync, then
+                 doctor; exit 0 only if nothing failed. Start with
+                 `shapa update --dry-run`; check the result afterwards with
+                 `shapa status` and `shapa classify --dry-run`
   where          print the memory directory path
   bootstrap      session-start metadata-only overview of every wiki in
                  scope (SessionStart hook; id/type/summary only, no bodies)
@@ -115,15 +128,6 @@ commands:
                  bring wikis to the current format: apply mechanical
                  migrations, report the judgment work list (exit 1 while
                  any wiki is behind; the shapa-upgrade skill finishes it)
-  update [--dry-run] [--local] [--yes] [--json] [--checkout DIR] [--trust WIKI]
-                 after a merge, in one command, here or on a server:
-                 reinstall the CLI (this checkout, else the package index)
-                 and re-execute into it, rewire hooks and harness prompts,
-                 upgrade every trusted registered wiki, deploy the Worker
-                 when Cloudflare credentials are present (missing secrets,
-                 the second-factor enrolment at your terminal), sync
-                 wikis that already sync, then doctor; exit 0 only if
-                 nothing failed
   batch FILE [--dry-run] [--stop-on-error] [--json]
                  run a file of shapa commands, one per line, in this process
                  (no shell, no expansion, no other program): how a sandboxed

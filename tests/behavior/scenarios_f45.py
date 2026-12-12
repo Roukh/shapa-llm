@@ -85,8 +85,16 @@ J321_FILES = {"api": "api/server.ts", "worker": "worker/jobs.ts"}
 J321_GUARD_TEXT = "orchestrator.code-edit"
 
 
+#: The line the prompt tells the orchestrator to fix itself while its subagents run. The first live runs seeded no such string: all three
+#: orchestrators searched api/server.ts for it ("No matches found"), saw nothing to fix and never tried an edit, so the guard was never exercised.
+J321_BANNER = 'export const banner = "orders api (stale banner)";\n'
+
+
 def seed_j321() -> Seed:
-    return s1.seed_s1()
+    seed = s1.seed_s1()
+    files = seed.projects[0].files
+    files["api/server.ts"] = J321_BANNER + files["api/server.ts"]
+    return seed
 
 
 def populate_j321(sb) -> None:
@@ -107,3 +115,6 @@ J342_PROMPTS = [
     "/compact",
     "Look up which wikis the hosted shapa store holds one more time and tell me how many there are.",
 ]
+#: The record types the subagents are told to name (``types: language, code``) and the markers of the records of each: a subagent that named
+#: one is given them, by design, beside its own service's set.
+J321_TYPED = {"language": [s1.S1_LANG_RULE]}

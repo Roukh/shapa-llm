@@ -1293,6 +1293,9 @@ def main(argv: list[str] | None = None, *, ctx: Ctx | None = None) -> None:
             print(f"[{t['status']}] tree {t['key']}" + (f": {ctx.clean(t['reason'], 400)}" if t.get("reason") else ""))
         counts = {s: sum(r.status == s for r in results) for s in STATUSES}
         print("shapa update: " + ", ".join(f"{n} {s}" for s, n in counts.items() if n))
+        if not opts.dry_run:      # the report above is what each step said; the state itself is read from the commands
+            print("shapa update: read the result from the state, not from this report: `shapa status` (wikis and harnesses), "
+                  "`shapa classify --dry-run` (records still without a scope)")
     sys.exit(1 if failed else 0)
 
 

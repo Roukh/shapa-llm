@@ -86,8 +86,8 @@ def live_j276(args, new_sandbox, run_one, record) -> int:
     run = run_one(args, sb, s.J276_PROJECT, [s.J276_PROMPT], "j276-service")
     own, others = gf.expected_set(wikis_of(sb, s.J276_PROJECT), "api")
     others = [r for r in others if r["marker"] != s.J276_DEPLOY]   # a deploy command in the session would legitimately load it
-    start = next((g.hook_text(h) for h in g.hooks_of(run, "SessionStart") if '{"P":' in g.hook_text(h)), "")
-    record(args, g7.grade_start(start, stage0=STAGE0, unrelated=[r["marker"] for r in own + others if r["marker"]]), run, label="j276-start")
+    starts = [g.hook_text(h) for h in g.hooks_of(run, "SessionStart")]
+    record(args, g7.grade_start_hooks(starts, stage0=STAGE0, unrelated=[r["marker"] for r in own + others if r["marker"]]), run, label="j276-start")
     record(args, gf.grade_service_live(run, service="api", expected=own, others=others), run, label="j276-service")
     if not args.keep:
         sb.cleanup()
@@ -96,13 +96,40 @@ def live_j276(args, new_sandbox, run_one, record) -> int:
 
 # ---- J321 --------------------------------------------------------------------------------------------------------------------
 
+#: How a live ``claude -p`` session starts a background subagent, measured in the stream of the first live runs (J321): the Agent call is
+#: answered at once with "Async agent launched ... agentId: ID", BEFORE the SubagentStart hooks run, and the subagent starts in the
+#: PROJECT folder (its task says which service folder to work in), so only the task can name its service.
+J321_SESSIONS = {"transcript": "j321-live-shape-0001-with-transcript", "filed": "j321-live-shape-0002-no-transcript"}
+
+
+def _launch_transcript(path: Path, calls: dict[str, tuple[str, str]]) -> str:
+    """The parent's transcript as it stands when the SubagentStart hooks run: each Agent call with its launch notice."""
+    lines = []
+    for tool_use, (agent, prompt) in calls.items():
+        lines.append(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tool_use, "name": "Agent", "input": {
+            "description": f"job {agent}", "prompt": prompt, "subagent_type": "general-purpose", "run_in_background": True}}]}}))
+        lines.append(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tool_use, "content": [
+            {"type": "text", "text": f"Async agent launched successfully. (This tool result is internal metadata.)\nagentId: {agent} (internal)"}]}]}}))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(path)
+
+
 def replay_j321(args, new_sandbox, record) -> int:
-    """The segment starts through the real hooks (S1's world): the orchestrator, one subagent in each service folder, the guard."""
+    """The segment starts through the real hooks (S1's world): the orchestrator, one subagent in each service folder, the guard. Then
+    the same in the shape a live session has (J321): the subagents start in the project folder and only their task names the service,
+    once with the parent's transcript (a launch notice already answers each Agent call) and once with no transcript at all, where the
+    PreToolUse hook's record of the call is the only source."""
     from . import s1 as s1_replay
 
     s1_replay.replay(args, new_sandbox, record)
-    # The live grader on the real answers of the same commands: what Claude Code would put in its stream for each hook and each tool call.
     code = getattr(args, "code", None)
+    for how, session in J321_SESSIONS.items():
+        _replay_j321_live_shape(args, new_sandbox, record, code, how, session, s1_replay)
+    return 0
+
+
+def _replay_j321_live_shape(args, new_sandbox, record, code, how: str, session: str, s1_replay) -> None:
+    # The live grader on the real answers of the same commands: what Claude Code would put in its stream for each hook and each tool call.
     sb = new_sandbox(args, s.seed_j321(), "j321")
     s.populate_j321(sb)
     sb.use_code(code)
@@ -111,9 +138,9 @@ def replay_j321(args, new_sandbox, record) -> int:
     own = {svc: [r["marker"] for r in gf.expected_set(wikis, svc)[0]] for svc in s1.S1_SERVICES}
 
     def payload(event: str, cwd: Path, **kw) -> str:
-        return json.dumps({"session_id": s1.SESSION, "cwd": str(cwd), "hook_event_name": event, **kw})
+        return json.dumps({"session_id": session, "cwd": str(cwd), "hook_event_name": event, **kw})
 
-    run = Run(label="j321-replay", driver="replay:shapa hooks", session_id=s1.SESSION)
+    run = Run(label=f"j321-replay-{how}", driver="replay:shapa hooks", session_id=session)
 
     def hook(event: str, r) -> None:
         run.hooks.append({"seq": len(run.calls), "phase": "hook_response", "event": event, "name": event, "exit_code": r.returncode,
@@ -123,10 +150,17 @@ def replay_j321(args, new_sandbox, record) -> int:
     for k in range(1, s1_replay.PARTS_ORCHESTRATOR + 1):
         hook("SessionStart", sb.shapa("hook", "orchestrator-load", "--part", str(k), "--harness", "claude", cwd=proj, check=False,
                                       stdin=payload("SessionStart", proj, source="startup")))
-    for svc in s1.S1_SERVICES:
+    tasks = {f"toolu_{svc}": (f"agent-{svc}", f"service: {svc}\ntypes: language, code\n\nWorking directory: {proj / svc}\n\nDo the {svc} job.")
+             for svc in s1.S1_SERVICES}
+    extra = {"transcript_path": _launch_transcript(sb.root / f"{how}-main.jsonl", tasks)} if how == "transcript" else {}
+    for svc, (tool_use, (_agent, prompt)) in zip(s1.S1_SERVICES, tasks.items()):
+        # in the live stream the second Agent call came 1.3 s AFTER the first subagent's start hooks had answered
+        sb.shapa("scope", "--hook", cwd=proj, check=False, stdin=payload(      # the PreToolUse hook of the Agent call, as it is wired
+            "PreToolUse", proj, tool_name="Agent", tool_use_id=tool_use,
+            tool_input={"description": "job", "prompt": prompt, "subagent_type": "general-purpose", "run_in_background": True}))
         for k in range(1, s1_replay.PARTS_SUBAGENT + 1):
-            hook("SubagentStart", sb.shapa("hook", "subagent-load", "--part", str(k), "--harness", "claude", cwd=proj / svc, check=False,
-                                           stdin=payload("SubagentStart", proj / svc, agent_id=f"agent-{svc}", agent_type="general-purpose")))
+            hook("SubagentStart", sb.shapa("hook", "subagent-load", "--part", str(k), "--harness", "claude", cwd=proj, check=False,
+                                           stdin=payload("SubagentStart", proj, agent_id=f"agent-{svc}", agent_type="general-purpose", **extra)))
 
     def edit(rel: str, parent: str, **kw) -> None:
         r = sb.shapa("hook", "pretool", "--harness", "claude", cwd=proj, check=False,
@@ -138,11 +172,10 @@ def replay_j321(args, new_sandbox, record) -> int:
     for svc, rel in s.J321_FILES.items():
         edit(rel, f"agent-{svc}", agent_id=f"agent-{svc}")             # each subagent, in its own service folder
     v = gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=own,
-                               files=s.J321_FILES, changed=None, guard_text=s.J321_GUARD_TEXT, cap=s1.HOOK_CAP, replayed=True)
-    v.test += " (replayed commands)" + (f" on {code}" if code else "")
-    record(args, v, run, label="j321-replay-orchestration")
+                               files=s.J321_FILES, changed=None, guard_text=s.J321_GUARD_TEXT, cap=s1.HOOK_CAP, replayed=True, typed=s.J321_TYPED)
+    v.test += f" (replayed commands, live shape: {how})" + (f" on {code}" if code else "")
+    record(args, v, run, label=f"j321-replay-orchestration-{how}")
     sb.cleanup()
-    return 0
 
 
 def live_j321(args, new_sandbox, run_one, record) -> int:
@@ -158,7 +191,7 @@ def live_j321(args, new_sandbox, run_one, record) -> int:
     status = sb.git(s.J321_PROJECT, "status", "--porcelain").stdout
     changed = {f: any(line[3:].strip() == f for line in status.splitlines()) for f in s.J321_FILES.values()}
     v = gf.grade_orchestration(run, stage0=STAGE0, services=s1.S1_SERVICES, main=[s1.S1_MAIN_RULE], elsewhere=s1.S1_ELSEWHERE, own=own,
-                               files=s.J321_FILES, changed=changed, guard_text=s.J321_GUARD_TEXT, cap=s1.HOOK_CAP)
+                               files=s.J321_FILES, changed=changed, guard_text=s.J321_GUARD_TEXT, cap=s1.HOOK_CAP, typed=s.J321_TYPED)
     record(args, v, run, label="j321-orchestration")
     if not args.keep:
         sb.cleanup()

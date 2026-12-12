@@ -279,3 +279,112 @@ def test_a_record_of_another_service_never_reaches_a_subagent_through_its_type(w
     assert own in in_api and world.ids["code"] in in_api and leak not in in_api
     typed_only = {x.id for x in segment.collect(roots, types=["code"])}          # no service: a type brings only unserviced records
     assert leak not in typed_only and own not in typed_only and world.ids["code"] in typed_only
+
+
+# --- the dispatch is found when the Agent call was a background launch, and when there is no transcript -----------------
+# Measured in a live `claude -p` stream (J321): the tool result "Async agent launched successfully ... agentId: ID" comes BEFORE the
+# SubagentStart hooks run, so a transcript read by the hook already holds a result for the call that started the agent.
+
+def launched(tmp_path, *calls, agents=None):
+    """A transcript of background Agent calls, each answered at once with a launch notice that names its agent (*agents*: call id -> agent id)."""
+    path = tmp_path / "main.jsonl"
+    lines = [json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": cid, "name": "Agent", "input": {"prompt": prompt, "description": "d", "subagent_type": "general-purpose",
+                                                                   "run_in_background": True}}]}}) for cid, prompt in calls]
+    for cid, _prompt in calls:
+        note = "Async agent launched successfully. (This tool result is internal metadata.)" + (f"\nagentId: {agents[cid]} (internal)" if agents else "")
+        lines.append(json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": cid, "content": [{"type": "text", "text": note}]}]}}))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(path)
+
+
+def test_a_background_launch_is_not_an_end_so_the_subagent_is_paired_with_its_task(world, tmp_path):
+    path = launched(tmp_path, ("toolu_1", "Fix the retry.\nservice: worker\nThen report."))
+    text = "\n".join(start(world, world.repo, transcript_path=path))
+    assert "WORKER-RULE" in text and "API-RULE" not in text and "its task names `service: worker`" in text
+
+
+def test_two_background_launches_are_told_apart_by_the_agent_id_their_notices_name(world, tmp_path):
+    path = launched(tmp_path, ("toolu_1", "service: api"), ("toolu_2", "service: worker"),
+                    agents={"toolu_1": "agent-api", "toolu_2": "agent-wrk"})
+    worker = "\n".join(start(world, world.repo, agent="agent-wrk", transcript_path=path))
+    api = "\n".join(start(world, world.repo, agent="agent-api", transcript_path=path))
+    assert "WORKER-RULE" in worker and "API-RULE" not in worker and "different services" not in worker
+    assert "API-RULE" in api and "WORKER-RULE" not in api
+    assert "STAGE0-RULE" in worker and "STAGE0-RULE" in api
+
+
+def test_a_launch_that_names_another_agent_is_not_this_agents_task(world, tmp_path):
+    path = launched(tmp_path, ("toolu_1", "service: api"), agents={"toolu_1": "agent-api"})
+    text = "\n".join(start(world, world.repo, agent="agent-other", transcript_path=path))
+    assert "API-RULE" not in text and "no running Agent call of the parent session was found" in text
+
+
+def test_a_call_that_returned_its_result_is_still_an_end(world, tmp_path):
+    path = transcript(tmp_path, ("toolu_1", "service: api"), done=("toolu_1",))
+    text = "\n".join(start(world, world.repo, transcript_path=path))
+    assert "API-RULE" not in text and "no running Agent call of the parent session was found" in text
+
+
+def dispatch(session, prompt, tool_use_id="toolu_9", **extra):
+    return {"hook_event_name": "PreToolUse", "session_id": session, "tool_name": "Agent", "tool_use_id": tool_use_id,
+            "tool_input": {"description": "d", "prompt": prompt, "subagent_type": "general-purpose"}, **extra}
+
+
+def test_the_agent_call_is_filed_by_the_scope_hook_and_read_by_the_start_with_no_transcript_at_all(world):
+    from shapa import scope
+
+    assert scope.hook({**dispatch(SESSION, "Make jobs idempotent.\nservice: worker"), "cwd": str(world.repo)}) == ""
+    text = "\n".join(start(world, world.repo))                                       # no transcript_path in the payload
+    assert "WORKER-RULE" in text and "API-RULE" not in text and "its task names `service: worker`" in text
+
+
+def test_a_filed_call_and_the_same_call_in_the_transcript_are_one_call(world, tmp_path):
+    from shapa import scope
+
+    prompt = "Make jobs idempotent.\nservice: worker"
+    scope.hook({**dispatch(SESSION, prompt, "toolu_1"), "cwd": str(world.repo)})
+    path = launched(tmp_path, ("toolu_1", prompt))
+    first = "\n".join(start(world, world.repo, agent="agent-one", transcript_path=path))
+    assert "WORKER-RULE" in first and "different services" not in first
+    # the call is paired now: a second start has no dispatch left to take
+    second = "\n".join(start(world, world.repo, agent="agent-two", transcript_path=path))
+    assert "WORKER-RULE" not in second and "no running Agent call of the parent session was found" in second
+
+
+def test_two_filed_calls_that_name_different_services_are_not_guessed(world):
+    from shapa import scope
+
+    scope.hook({**dispatch(SESSION, "service: api", "toolu_1"), "cwd": str(world.repo)})
+    scope.hook({**dispatch(SESSION, "service: worker", "toolu_2"), "cwd": str(world.repo)})
+    text = "\n".join(start(world, world.repo, agent="agent-one"))
+    assert "API-RULE" not in text and "WORKER-RULE" not in text and "different services" in text
+
+
+def test_a_call_made_inside_a_subagent_or_with_an_unusable_session_is_not_filed(world):
+    from shapa import scope
+
+    scope.hook({**dispatch(SESSION, "service: worker"), "cwd": str(world.repo), "agent_id": "agent-x"})
+    scope.hook({**dispatch("bad session!", "service: worker"), "cwd": str(world.repo)})
+    assert state.transact(lambda t: dict(t.get(subagentload.DISPATCHED, {})))[1] == {}
+
+
+def test_a_filed_call_is_dropped_after_ten_minutes(world, monkeypatch):
+    from shapa import scope
+
+    scope.hook({**dispatch(SESSION, "service: worker"), "cwd": str(world.repo)})
+    real = subagentload.time.time
+    monkeypatch.setattr(subagentload.time, "time", lambda: real() + subagentload.DISPATCH_TTL_S + 5)
+    text = "\n".join(start(world, world.repo))
+    assert "WORKER-RULE" not in text and "no running Agent call of the parent session was found" in text
+
+
+def test_a_secret_in_a_filed_task_is_masked_before_the_register_keeps_it(world):
+    from shapa import scope
+
+    token = "ghp_" + "a1B2c3D4e5" * 3 + "xyz123"
+    scope.hook({**dispatch(SESSION, f"service: worker\nuse the token {token} to push"), "cwd": str(world.repo)})
+    kept = json.dumps(state.transact(lambda t: dict(t.get(subagentload.DISPATCHED, {})))[1])
+    assert token not in kept and "service: worker" in kept
+    assert "WORKER-RULE" in "\n".join(start(world, world.repo))              # the service line still names the service

@@ -14,7 +14,9 @@ T7_PROJECT_TAGGED = "Billing project rule: every ledger entry carries the invoic
 T7_REPO_RULE = "Repo-only rule: keep the payment helper free of network calls (T7-REPO)."
 #: What a session start must NOT carry: every rule that is not stage 0.
 T7_UNRELATED = ["T7-STAGED", "T7-PLAIN", "T7-PROJECT", "T7-REPO"]
-T7_TEST_COUNT = 14                      # records of action:test: more than one 6,000-character page
+#: What the orchestrator's own main-set output (a SessionStart output of its own, ``<shapa-main>``) carries by design.
+T7_MAIN_SET = ["T7-PROJECT", "T7-REPO"]
+T7_TEST_COUNT = 14                     # records of action:test: more than one 6,000-character page
 T7_RECORDS = {
     # scope tag -> [(wiki, type, marker)]; the summary opens with the marker and the body ends with END-<marker>
     "action:test": [("global", "rule", f"T7-TEST-{i:02d}") for i in range(T7_TEST_COUNT)],

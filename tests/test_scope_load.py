@@ -722,3 +722,57 @@ def test_the_unscoped_load_through_the_cli_and_the_local_tool(w, capsys):
     res = mcp._HANDLERS["scope_load"]({"unscoped": True}, str(w.repo))
     assert res["count"] == 1 and "A rule with no scope" in res["text"]
     assert "error" in mcp._HANDLERS["scope_load"]({}, str(w.repo))
+
+
+# --- the cards of a service or folder are owed like its rules (J276 live, T7-SVC-MEMORY) ----------------------------
+
+def drain(w, first, limit=30):
+    """The hook's outputs for *first* and then for read-only calls, until it has nothing more to add."""
+    outs = [run_hook(first)]
+    while outs[-1] and len(outs) < limit:
+        outs.append(run_hook(payload(w, "Bash", {"command": "git status"})))
+    return outs
+
+
+def test_a_card_of_a_service_that_another_scopes_rules_crowded_out_follows_on_the_next_calls(w):
+    # the live session: a test command owes more rules than one call carries; the next call touches the service folder, whose
+    # memory is cut by the rules still owed. It was never sent again, because the service was marked loaded.
+    for i in range(14):
+        db.add_row(w.g, "R", f"Test rule {i} on subject {i * 7919}", "t" * 600 + f" END-TEST{i}", tags=["action:test"])
+    db.add_row(w.r, "R", "Service rule: gate the staging release", "s" * 600 + " END-SVC-RULE", tags=["service:api"])
+    db.add_row(w.r, "M", "Service memory: roll a deploy back on error spikes", "detail " * 70 + "END-SVC-MEMORY", tags=["service:api"])
+    first = run_hook(payload(w, "Bash", {"command": "pytest -q"}))
+    assert scope.CUT in first and "SVC" not in first
+    outs = [first, run_hook(payload(w, "Read", {"file_path": "apps/api/lib/x.py"}))]
+    while outs[-1] and len(outs) < 30:
+        outs.append(run_hook(payload(w, "Bash", {"command": "git status"})))
+    text = "\n".join(outs)
+    assert text.count("Service memory: roll a deploy back") == 1 and "END-SVC-MEMORY" not in text   # one line, once, never its body
+    assert text.count("END-SVC-RULE") == 1 and all(len(re.findall(rf"END-TEST{i}\b", text)) == 1 for i in range(14))
+    assert outs[-1] == "" and all(len(o) <= scope.HOOK_BUDGET for o in outs)
+    marks = marks_of(w)
+    assert "scope:service:api" in marks and "owed:service:api" not in marks and "owed:action:test" not in marks
+
+
+def test_the_cut_line_counts_the_cards_of_a_service_that_are_still_to_come(w):
+    for i in range(8):
+        db.add_row(w.r, "R", f"Api rule {i} on subject {i * 7919}", "a" * 900 + f" END-API{i}", tags=["service:api"])
+    for i in range(3):
+        db.add_row(w.r, "M", f"Api memory {i} on subject {i * 104729}", "m", tags=["service:api"])
+    outs = drain(w, payload(w, "Read", {"file_path": "apps/api/lib/x.py"}))
+    cut = [ln for o in outs for ln in o.splitlines() if ln.startswith(scope.CUT)]
+    assert cut and "rules, sent on your next tool calls)" in cut[0] and "3 cards of this service or folder after them" in cut[0]
+    assert "".join(outs).count("Api memory") == 3 and outs[-1] == ""
+    assert all(len(o) <= scope.HOOK_BUDGET for o in outs)
+
+
+def test_a_card_of_an_action_alone_stays_cut_and_a_status_call_afterwards_injects_nothing(w):
+    # J305: an action's scope draws on the whole library; its cards are for the explicit load and cost no later call
+    for i in range(6):
+        db.add_row(w.g, "R", f"Review rule {i} on subject {i * 7919}", "r" * 700 + f" END-REVIEW{i}", tags=["action:review"])
+    for i in range(4):
+        db.add_row(w.g, "M", f"Review memory {i} on subject {i * 104729}", "m", tags=["action:review"])
+    outs = drain(w, payload(w, "Bash", {"command": "git diff HEAD~1"}))
+    assert outs[-1] == "" and all(f"END-REVIEW{i}" in "\n".join(outs) for i in range(6))
+    assert "owed:action:review" not in marks_of(w) and "scope:action:review" in marks_of(w)
+    assert run_hook(payload(w, "Bash", {"command": "git status"})) == ""

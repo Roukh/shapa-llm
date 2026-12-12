@@ -27,9 +27,10 @@ The hook (``shapa scope --hook``, PreToolUse and UserPromptSubmit) sends less pe
 the global ones, and the rules that do not fit are carried to the next calls (whatever those touch) until every rule of the
 scope is out, and only then is the scope marked loaded; a rule longer than a call goes out in pieces over consecutive calls.
 The budget cuts memories, workflows and skills, which come after the rules as ONE line each (name and description for a
-skill, never its body). Whatever is not sent in a call is counted in one ``SCOPE CUT`` line that names it, says how many are
-rules still to come, and names the explicit call that loads it whole. A record already sent in the session is never sent again
-(until a compaction took the context). The hook keeps this per session (and per subagent) in the derived index (table
+skill, never its body); one tagged for a service or folder in force is not left out for good but follows on the next calls,
+after the rules. Whatever is not sent in a call is counted in one ``SCOPE CUT`` line that names it, says how many are
+rules (and service or folder cards) still to come, and names the explicit call that loads it whole. A record already sent in
+the session is never sent again (until a compaction took the context). The hook keeps this per session (and per subagent) in the derived index (table
 ``s_scope``); it only ADDS context and never allows, denies or asks for a tool call.
 
 CLI::
@@ -85,7 +86,9 @@ MORE = "SCOPE MORE: "
 #: (the PreToolUse matcher), and the command. `shapa connect` writes the same two and `shapa policy compile claude` compiles
 #: them with the guard's hook (tests/test_scope_hooks.py holds the three equal).
 HOOK_COMMAND = "shapa scope --hook"
-HOOK_TOOLS = "Read|Edit|MultiEdit|Write|NotebookEdit|Bash|Grep|Glob|WebFetch|WebSearch|ExitPlanMode|TodoWrite"
+#: ``Agent`` and ``Task`` activate no scope: the hook only files the dispatch for the SubagentStart that follows
+#: (``gates.subagentload.register_dispatch``), which a session with no transcript cannot read any other way.
+HOOK_TOOLS = "Read|Edit|MultiEdit|Write|NotebookEdit|Bash|Grep|Glob|WebFetch|WebSearch|ExitPlanMode|TodoWrite|Agent|Task"
 STATE_DAYS = 60
 _STATE_SQL = "CREATE TABLE IF NOT EXISTS s_scope (session TEXT NOT NULL, key TEXT NOT NULL, ts REAL NOT NULL, PRIMARY KEY (session, key))"
 
@@ -833,13 +836,17 @@ def fit(todo: Scopes, recs: list[dict], budget: int = HOOK_BUDGET) -> tuple[str,
     (a learned principle before the others, an agent's after the operator's own), each whole, as many as fit; the rest are
     ``pending`` and go out on the next calls, and a call carries at least one rule, even one longer than the budget. What is
     left of the budget goes to the memories, workflows and skills, each as ONE line; a card that does not fit is ``cut``
-    (a card that does not fit never stops a smaller one after it). Everything not sent is counted in one ``SCOPE CUT`` line
-    that names it, says how many are rules still to come, and gives the explicit call that loads it whole."""
+    (a card that does not fit never stops a smaller one after it). A card of a SERVICE or FOLDER (its tag is the one that made
+    the scope active) is not left to the explicit load: entering a service loads its whole set, so such a card is owed like a
+    rule and goes out on the next calls, after the rules (see :func:`owes`); a card of an action alone, whose scope draws on the
+    whole library, stays cut. Everything not sent is counted in one ``SCOPE CUT`` line that names it, says how many are rules
+    and cards still to come, and gives the explicit call that loads it whole."""
     # a record an agent wrote comes after the operator's own of its kind, so a flood of agent rules can crowd out no rule of the operator's
     ordered = sorted(recs, key=lambda r: (_KIND_ORDER.get(r["type"], 4), 1 if r.get("agent") else 0, 0 if r["wiki"] == "repo" else 1,
                                           0 if r.get("principle") else 1))
     texts = ["\n".join(r["lines"]) for r in ordered]
     is_rule = [r["type"] == "rule" for r in ordered]
+    is_bound = [not is_rule[i] and owes(r) for i, r in enumerate(ordered)]
 
     def build(sent: list[int], owed: list[int]) -> str:
         head = f"{HEAD}{todo.label()}: {len(sent)} of {len(ordered)} record{'s' if len(ordered) != 1 else ''}. {HEADING} {CARD_NOTE}"
@@ -853,7 +860,11 @@ def fit(todo: Scopes, recs: list[dict], budget: int = HOOK_BUDGET) -> tuple[str,
             named = [f"{ordered[i]['wiki']}/{ordered[i]['id']}" for i in owed[:_CUT_IDS]]
             more = f", and {len(owed) - _CUT_IDS} more" if len(owed) > _CUT_IDS else ""
             rules = sum(1 for i in owed if is_rule[i])
+            cards = sum(1 for i in owed if is_bound[i])
             later = f" ({rules} rule{'s' if rules != 1 else ''}, sent on your next tool calls)" if rules else ""
+            if cards:
+                later += (", and " if rules else ", ") + f"{cards} card{'s' if cards != 1 else ''} of this service or folder " + \
+                    ("after them" if rules else "sent on your next tool calls")
             lines.append(f"{CUT}{len(owed)} record{'s' if len(owed) != 1 else ''} ({' '.join(named)}{more}) did not fit the {budget} "
                          f"characters one call carries and were not sent{later}; each is whole in: shapa scope load {flags}")
         lines.append(CLOSE)
@@ -895,9 +906,18 @@ def fit(todo: Scopes, recs: list[dict], budget: int = HOOK_BUDGET) -> tuple[str,
             pending.insert(0, last)
         else:
             break
+    if not sent and cut:
+        sent.append(cut.pop(0))                    # a call that carries nothing would repeat itself: one card always goes
     owed = sorted([*pending, *cut])
     return (build(sent, owed), [ordered[i] for i in sorted(sent)], [ordered[i] for i in sorted(pending)],
             [ordered[i] for i in sorted(cut)])
+
+
+def owes(rec: dict) -> bool:
+    """A card the hook owes for good when it did not fit a call: one named by a service or folder tag of the scope in force. The
+    set of a service or a folder is what its agent works from, so it comes whole within the session; an action's scope draws on
+    the library as a whole (J305), where a card left out is for the explicit load."""
+    return any(k.startswith((db.SERVICE_PREFIX, db.FOLDER_PREFIX)) for k in rec["scopes"])
 
 
 def _pieces(recs: list[dict], budget: int = HOOK_BUDGET) -> list[dict]:
@@ -936,7 +956,9 @@ def hook(data: dict) -> str:
     allowed or denied. A record sent (``rec:`` mark) is never sent again, whatever scope names it. A scope is marked loaded
     once every rule of it has been sent; while a rule is still owed (it did not fit this call's budget) the scope is kept as an
     ``owed:`` mark, which makes it part of every following call, one that touches nothing included, until the last rule is
-    out. A memory, workflow or skill card that did not fit is counted in the cut line and left to the explicit load."""
+    out. A memory, workflow or skill card that did not fit is counted in the cut line and left to the explicit load, unless it is
+    tagged for a service or folder in force (:func:`owes`): that set is the agent's whole work area, so the card is owed like a
+    rule and the scope stays an ``owed:`` mark until it is out."""
     from shapa import metrics
 
     if not isinstance(data, dict):
@@ -945,6 +967,10 @@ def hook(data: dict) -> str:
     session = _session_key(data)
     if event not in ("PreToolUse", "UserPromptSubmit") or not session:
         return ""
+    if event == "PreToolUse" and data.get("tool_name") in ("Agent", "Task"):
+        from shapa.gates import subagentload
+
+        subagentload.register_dispatch(data)
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else None
     roots = config.wiki_roots(cwd)
     home = metrics.home_of(roots)
@@ -973,8 +999,9 @@ def hook(data: dict) -> str:
         recs = [r for r in _pieces(records_for(roots, todo, cards=True)) if _mark(r) not in done]
         now = time.time()
         conn.execute("DELETE FROM s_scope WHERE ts < ?", (now - STATE_DAYS * 86400,))
-        text, sent, pending, _cut = fit(todo, recs) if recs else ("", [], [], [])
-        owed = {k for r in pending for k in r["scopes"]}           # a scope is loaded only when every rule of it is out
+        text, sent, pending, cut = fit(todo, recs) if recs else ("", [], [], [])
+        # a scope is loaded only when every rule of it is out, and every card of a service or folder
+        owed = {k for r in [*pending, *(c for c in cut if owes(c))] for k in r["scopes"]}
         loaded = [k for k in todo.keys() if k not in owed]
         marks = [(session, _mark(r), now) for r in sent]
         marks += [(session, "scope:" + k, now) for k in loaded]

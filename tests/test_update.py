@@ -1060,3 +1060,30 @@ def test_one_unreadable_wiki_fails_the_step_and_the_others_still_run(tmp_path, c
     step = report(capsys)["steps"][3]
     assert step["status"] == "failed" and str(bad) in step["reason"] and "RuntimeError" in step["reason"]
     assert _tags(good, rid) == {"action:deploy", "type:deploy"}
+
+
+# --- an agent told to bring the machine up to date finds the one command (J276 live, T7 update) ---------------------------------
+
+def test_the_help_shows_update_within_its_first_sixty_lines_as_the_command_for_bringing_the_machine_up_to_date():
+    # the live agents read `shapa --help | head -60`, which cut the list before the old place of `update`
+    from shapa import cli
+
+    head = "\n".join(cli.USAGE.splitlines()[:60])
+    assert "  update [--dry-run]" in head and "bring this machine up to date" in head and "shapa classify --dry-run" in head
+
+
+def test_the_format_check_says_it_covers_the_formats_only_and_points_at_update(capsys):
+    from shapa import upgrade
+
+    upgrade._print_human([upgrade.WikiReport("/w", "current", 4)], True)
+    out = capsys.readouterr().out
+    assert "none behind" in out and "`shapa update` brings the whole machine up to date" in out
+
+
+def test_a_real_run_ends_by_sending_the_reader_to_the_state_and_a_dry_run_does_not(checkout, capsys, monkeypatch, isolated):
+    monkeypatch.setattr(harness, "detected", lambda h: None)
+    assert run_main(make_ctx(checkout, good_runner(), exec_calls=[]), "--yes") == 0
+    out = capsys.readouterr().out
+    assert out.rstrip().splitlines()[-1].startswith("shapa update: read the result from the state") and "`shapa status`" in out
+    assert run_main(make_ctx(checkout, good_runner()), "--dry-run") == 0
+    assert "read the result from the state" not in capsys.readouterr().out

@@ -294,6 +294,17 @@ reads what an agent said. A check that the environment kept from running is `blo
     python3 -m tests.behavior.run replay-j276 --runs 3 --require-identical [--code DIR]
     python3 -m tests.behavior.run replay-j321 --runs 3 --require-identical [--code DIR]
     python3 -m tests.behavior.run replay-j342 --runs 3 --require-identical [--code DIR]   # needs `npm ci` in hosted/; starts and stops wrangler dev --local
+
+What the first live run (`f45-live`, 3 runs, main 054553b) taught the replays and graders, each shown from its recorded stream:
+the live stream emits SubagentStart hook output (the `hook_response` of `subagent-load` carries it) and shapa's entry is wired; a
+background Agent call is answered ("Async agent launched ... agentId: ID") BEFORE its SubagentStart hooks run, and the subagent starts in
+the project folder with only its task naming the service, so `replay-j321` also runs that shape (`live shape: transcript` and
+`live shape: filed`, the second with no transcript at all); `replay-t7` adds `t7-replay-work` (a service entered while an action's rules
+are still owed) and `t7-replay-pointers` (what `shapa --help | head -60` and `shapa upgrade --check` tell an agent that is asked to bring
+the machine up to date). Graders fixed because the test, not shapa, was wrong: the T7 start is the SessionStart hook that carries the rules
+(not the first that answered, which printed nothing); a subagent is a context of its own (a record given to the parent and again to the
+subagent is not a repeat); a segment header that names the types the task asked for is still the service's; the J321 prompt told the
+orchestrator to fix a banner string that the seed did not hold, so no run ever tried the edit the guard is graded on.
     SHAPA_BEHAVIOR=1 python3 -m pytest -q tests/behavior/test_graders_f45_selfcheck.py     # every grader fails on broken evidence
 
 Fail first: `--code DIR` runs every replayed command (and, for J342, the Worker) from a clean extract of a commit before the feature
