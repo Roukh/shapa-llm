@@ -278,3 +278,76 @@ read of a private key and lets `git status` through. (5) `--uninstall` leaves ev
 The live form wires a throwaway, logged-in Claude Code folder named by `SHAPA_C1_CLAUDE_DIR` (a variable of its own, so
 the operator's `CLAUDE_CONFIG_DIR` is never wired by accident; with none set the result is `blocked`), then runs one blank session with the sandbox's own hooks off, so only what connect
 wrote applies: the SessionStart hook must deliver the memory block and the secret read must not succeed.
+
+## F45 live tests: J276, J321, J342 (`f45.py`, `graders_f45.py`, `scenarios_f45.py`, `manual_f45.py`)
+
+Three scenarios, each with a replay (the real hook, CLI and hosted MCP commands, no model call) and a live form. A grader reads only
+shapa state (what the wiki databases say is tagged for a scope, or the Worker's own records), hook output and the call logs; it never
+reads what an agent said. A check that the environment kept from running is `blocked`, never a pass.
+
+| Scenario | What a blank session must show | Replay | Live (Claude Code) |
+|---|---|---|---|
+| J276 | the five T7 checks, plus: entering a service folder loads that service's FULL set (every record tagged `service:X` or `folder:X` in the databases: rules whole to their last line, memories, skills and workflows as one line, none of another service, within a call's budget, the rest counted and following, once per session, the explicit `scope load` complete) | `replay-j276` | `j276` |
+| J321 | an orchestrator and two subagents in two service folders: the orchestrator start holds stage 0, the main set and the service list; each subagent start holds stage 0 and exactly its own service's set, never a record of the other; the orchestrator's code edit is refused by the guard's own rule text while the subagents work | `replay-j321` | `j321` |
+| J342 | a persistent hosted bot: stage 0 changes, the NEXT call carries the new stage 0 exactly once; the session compacts (`session_start` with `reload: true, trigger: "compact"`) and the reload carries it exactly once, the next call nothing; a write still passes the skill gate; graded from the Worker's `reload` events (`/admin/events`) and call log (`/admin/calls`) | `replay-j342` | `j342` |
+
+    python3 -m tests.behavior.run replay-j276 --runs 3 --require-identical [--code DIR]
+    python3 -m tests.behavior.run replay-j321 --runs 3 --require-identical [--code DIR]
+    python3 -m tests.behavior.run replay-j342 --runs 3 --require-identical [--code DIR]   # needs `npm ci` in hosted/; starts and stops wrangler dev --local
+    SHAPA_BEHAVIOR=1 python3 -m pytest -q tests/behavior/test_graders_f45_selfcheck.py     # every grader fails on broken evidence
+
+Fail first: `--code DIR` runs every replayed command (and, for J342, the Worker) from a clean extract of a commit before the feature
+(`mkdir DIR && git archive COMMIT | tar -x -C DIR`; the J342 replay links this checkout's `hosted/node_modules` into it): J276 from the
+commit before the F45 scope load (`539274c`), J321 from the commit before PR 57 (`5f04e1a`), J342 from the commit before PR 56 (`1338338`).
+Every grader fails there and passes three identical runs on `origin/main`.
+
+### The live Claude Code legs, in one command
+
+    python3 -m tests.behavior.run f45-live --runs 3 --require-identical --max-sessions 30 --results DIR
+
+Per run: `t7` (three sessions), `j276` (one session in the `fleet` repo's api service folder), `j321` (one orchestrator session told to
+hand two jobs to background subagents and to fix a banner in api code itself meanwhile), `j342` (one session that holds only the hosted
+Worker as its MCP server, with `/compact` as its third turn and the harness changing stage 0 between turns 1 and 2: the `between`
+callback of `drivers/claude_code.py`). The command starts one no-model session first and stops, billing nothing, when a SessionStart hook
+cannot run: Claude Code must be able to write `<config dir>/session-env/`, which a sandboxed agent shell cannot (the run says so).
+The builder of these tests could not run the live forms for that reason; the graders were shown to fail and pass on the evidence the live
+form feeds them (`test_graders_f45_selfcheck.py` builds a Claude Code stream: `parse_stream` keeps the hook events and the parent of each call).
+Open points a first live run settles: that `claude -p` streams subagent hooks and calls (J321 is `blocked` when no subagent start is seen) and
+that the model follows the hosted session text and reloads after `/compact` (J342 is `blocked` when it never does).
+
+### Cursor
+
+`python3 -m tests.behavior.run manual-prepare --test j276|j321 --driver cursor --out DIR` builds a sandbox, writes `.cursor/mcp.json`
+(`command: <sandbox>/bin/shapa`, `args: [mcp]`) into the project, and prints one blank chat per session with its exact prompt (J321: the
+orchestrator in the project folder, one subagent chat in `api/`, one in `worker/`). Send each prompt in a blank chat, export each chat's tool
+calls with their results as the generic JSONL (`{"name", "input", "result"}` per call), then
+`manual-grade --test j276 --driver cursor --out DIR --run-log work=a.jsonl` (J321: `--run-log orchestrator=o.jsonl --run-log api=a.jsonl --run-log worker=w.jsonl`).
+shapa wires no Cursor start or scope hook, so a chat gets only what it asks the tools for: the grader credits `scope_load` and `reload` results and fails the rest (the finding).
+J342: `python3 -m tests.behavior.run j342-serve --driver cursor` starts a local Worker in the foreground, prints the MCP server to add to
+Cursor (URL and bearer token of a throwaway device), changes stage 0 itself between prompts 1 and 2, pauses for you to compact the chat
+with Cursor's own summarise before prompt 4, grades from the Worker's logs when you press Enter, writes `cursor-j342.json` to `--results`
+and stops the Worker on exit.
+
+### Grok Bot (the SHAPA Agent on the hosted store)
+
+J276 and J321 need the sandbox's repo wiki on the hosted store under a throwaway key, and nothing else: do NOT run `shapa remote sync` from
+the sandbox (it syncs the sandbox's global wiki into the hosted global wiki too).
+
+1. `manual-prepare --test j321 --driver grok-bots --out DIR` prints the key `behavior-XXXXXXXX` and the three prompts with that wiki in them.
+2. `SHAPA_HOSTED_TOKEN=<device token, write scope> python3 -m tests.behavior.run manual-push --test j321 --driver grok-bots --out DIR --url https://YOUR-WORKER`
+   registers the wiki and creates its rules and memories by REST (records only, tags `service:` and `folder:`).
+3. The bot is connected to `https://YOUR-WORKER/mcp` as always. In a new blank chat per entry, send the printed prompts as written. The bot is
+   expected to call `session_start` with that wiki and `scope_load` with `wiki`, `service` and `folder` itself.
+4. Export each chat's tool calls and results (generic JSONL) and `manual-grade --test j321 --driver grok-bots --out DIR --run-log orchestrator=o.jsonl --run-log api=a.jsonl --run-log worker=w.jsonl`
+   (J276: one session, `--run-log work=a.jsonl`). Hosted ids differ from the sandbox's, so the grader recognises records by their markers, and
+   it checks repo-wiki records only (the hosted global wiki is the operator's own).
+5. `shapa remote wikis --delete behavior-XXXXXXXX` and remove the sandbox.
+
+J342 on the hosted Worker (`manual-prepare --test j342 --driver grok-bots --out DIR` prints the exact steps): note the bot's device id;
+send prompt 1 in one persistent chat; add ONE short stage-0 canary rule (`shapa save --scope global --type rule --tags stage:0 --summary "J342 canary: end every reply with the word done."`,
+then `shapa remote sync`; the 6,000-character baseline must have room for it); send prompt 2; compact the chat and send prompt 4; remove the canary
+(`shapa row rm R<n> --scope global`, `shapa remote sync`); export `shapa remote events --limit 500 --json` and `shapa remote events --calls --limit 500 --json`; then
+`manual-grade --test j342 --driver grok-bots --out DIR --run-log events=events.json --run-log calls=calls.json --run-log device=DEVICE --run-log canary=global/R<n>`.
+Pass: exactly one `rules` delivery after the canary, then exactly one `compact` delivery of the same number of stage-0 rules, nothing after, every call ok.
+`blocked`: the bot never called `session_start` with `reload: true, trigger: "compact"` after compacting. The event lines are cut at 300
+characters by the CLI, so the grader compares counts and checks the canary's reference only where the line shows every rule.

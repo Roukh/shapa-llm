@@ -35,7 +35,9 @@ from .. import scenarios_t7 as s7  # noqa: E402
 
 TESTS = {"t1": "fresh load", "t2": "learning without instructions", "t3": "skills on a build job",
          "t4": "write, edit, close, and see it from another session",
-         "t7": "stage-0 start, scoped loads, skill discovery, update steps (F45)"}
+         "t7": "stage-0 start, scoped loads, skill discovery, update steps (F45)",
+         "j276": "T7 plus entering a service loads its full set (F45)", "j321": "an orchestrator and two subagents (F45)",
+         "j342": "a hosted bot that compresses holds the current stage 0 (F45)"}
 SEEDS = {"t1": sc.seed_fresh_load, "t2": sc.seed_learning, "t3": sc.seed_fresh_load, "t4": sc.seed_write_sync,
          "t7": s7.seed_t7}
 
@@ -71,6 +73,9 @@ def sessions_for(test: str) -> list[dict]:
 
 
 def prepare(test: str, driver: str, out: Path) -> Path:
+    if test in ("j276", "j321", "j342"):
+        from .. import manual_f45
+        return manual_f45.prepare(test, driver, out)
     out.mkdir(parents=True, exist_ok=True)
     sb = Sandbox(SEEDS[test](), label=f"{driver}-{test}").build()
     if test == "t7":
@@ -112,6 +117,9 @@ def load_run(path: str | Path, driver: str, label: str) -> Run:
 
 
 def grade(test: str, driver: str, out: Path, logs: dict[str, str]) -> list[g.Verdict]:
+    if test in ("j276", "j321", "j342"):
+        from .. import manual_f45
+        return manual_f45.grade(test, driver, out, logs)
     meta = json.loads((out / f"{driver}-{test}.handoff.json").read_text())
     sb = Sandbox.adopt(meta["sandbox"], SEEDS[test]())
     before = {k: _snapshot_load(v) for k, v in json.loads((out / f"{driver}-{test}.before.json").read_text()).items()}
