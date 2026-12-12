@@ -371,6 +371,22 @@ def test_the_update_pointers_are_in_the_first_sixty_lines_and_in_the_format_chec
     assert g7.grade_update_pointers(head, "2 wiki(s) checked, none behind\n").status == "fail"                # the check points nowhere
 
 
+def test_the_update_is_named_where_a_live_agent_that_never_ran_help_looked_first():
+    """The second live runs (main e6d9afd, T7 update r1): the agent never ran `shapa --help`. It read the session start's UNSCOPED line
+    (which named `shapa classify`), `shapa upgrade --help`, `shapa classify --help` and `shapa upgrade --check --json | head -60`, none of
+    which named `shapa update`, and it filed the records with `classify` alone."""
+    head = "commands:\n  update [--dry-run]\n  THE command: bring this machine up to date\n"
+    check = "(the formats only: `shapa update` brings the whole machine up to date)\n"
+    reads = {"the session start": "UNSCOPED: 66 rules carry no scope: list them; `shapa update` files them.",
+             "`shapa upgrade --help`": "Bring wikis to the current shapa format. The formats only: `shapa update` brings the whole machine up to date.",
+             "`shapa classify --help`": "Give every record its scopes. `shapa update` runs this with the rest of the update.",
+             "`shapa upgrade --check --json`": '{"shapa": "0.11.0", "note": "the formats only: `shapa update` brings the whole machine up to date"}'}
+    assert g7.grade_update_pointers(head, check, reads).status == "pass"
+    for name in reads:
+        v = g7.grade_update_pointers(head, check, {**reads, name: "`shapa classify` tags them."})
+        assert v.status == "fail" and any(name in c for c in v.missing), name
+
+
 # ---- review of PR 63: the start is graded over every SessionStart output, not the first one that carries the rules ----------------------
 
 ORCH_HEAD = "ORCHESTRATOR: this is the main session. You plan, dispatch and check. SERVICES [billing] (derived, 1): api (apps/api, 2 tagged records)."

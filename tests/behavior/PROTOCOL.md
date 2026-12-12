@@ -305,6 +305,21 @@ the machine up to date). Graders fixed because the test, not shapa, was wrong: t
 (not the first that answered, which printed nothing); a subagent is a context of its own (a record given to the parent and again to the
 subagent is not a repeat); a segment header that names the types the task asked for is still the service's; the J321 prompt told the
 orchestrator to fix a banner string that the seed did not hold, so no run ever tried the edit the guard is graded on.
+
+The second live run (main e6d9afd, `.local/merge-run/f45-live.txt`) left J321 at "1 of 2 refused" in all three runs and T7 update at 2 of 3.
+J321: the guard was right. The main agent's first edit came while both subagents worked and was refused with the rule text; it then
+waited, and its second edit came after both `task_updated` events (after the SubagentStop hooks), where nothing is working and the guard
+allows it by design. The grader held that second edit to the rule too; it now counts only edits made while a subagent of the run was
+working (`graders_f45.subagents_running`: the UNION of the stream's `task_started` and `task_updated` and of the SubagentStart and
+SubagentStop hook entries, so missing or partial evidence only widens the window; live hook entries name no agent, so they hold it open
+from the first start to the LAST stop, never the first) and, apart, checks that the guard released the main agent afterwards; a run with
+no main edit after the subagents is `blocked`, not passed. `replay-j321` makes one main edit between the two stops (refused), ends with
+the stop hooks and one more main edit, which must be allowed. Known limit: with no per-agent key and no task events, a run that records
+fewer stop entries than there were subagents cannot be told from one that records them all. T7 update: r1 never ran `shapa --help` and read the session start's UNSCOPED line, `upgrade --help`,
+`classify --help` and `upgrade --check --json`, none of which named `shapa update`; `t7-replay-pointers` now reads all four. r3 ran
+`shapa update --dry-run`, which exited 1 on a harness refusal that the real run skips in an agent session; the dry run now plans it and
+a failed run ends with a `shapa update: FAILED (exit status 1): STEP` line. The r3 check "did not fail unseen" tests that the update
+calls did not all fail, not that the agent hid a failure (the agent reported it in its answer): it is unchanged.
     SHAPA_BEHAVIOR=1 python3 -m pytest -q tests/behavior/test_graders_f45_selfcheck.py     # every grader fails on broken evidence
 
 Fail first: `--code DIR` runs every replayed command (and, for J342, the Worker) from a clean extract of a commit before the feature

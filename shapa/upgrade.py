@@ -436,6 +436,12 @@ MECHANICAL_STEPS = (
     ("frontmatter", step_frontmatter),
 )
 
+#: This command checks and migrates the format of wikis and nothing else; the whole after-merge routine is `shapa update`. Said in the
+#: text report, the JSON report (an agent reads ``--json | head -60``) and the help, since an agent asked to bring the machine up to
+#: date finds `upgrade` first (the second live T7 runs).
+UPDATE_NOTE = ("the formats only: `shapa update` brings the whole machine up to date - the install, hooks, every wiki, "
+               "the scopes of records that have none - `shapa update --dry-run` shows the plan")
+
 #: What each mechanical step changes - printed with every report (and under
 #: ``steps`` in ``--json``) so the resulting diff is never mistaken for noise.
 #: The counters wording matters: format 1 sessions were told to restore
@@ -649,9 +655,7 @@ def _print_human(reports: list[WikiReport], check: bool) -> None:
               "run the shapa-upgrade skill")
     else:
         print(f"{len(reports)} wiki(s) checked, none behind")
-    # this checks the format of the wikis and nothing else; the whole after-merge routine is `shapa update`
-    print("(the formats only: `shapa update` brings the whole machine up to date - the install, hooks, every wiki, "
-          "the scopes of records that have none - `shapa update --dry-run` shows the plan)")
+    print(f"({UPDATE_NOTE})")
 
 
 def _mirror_skills(path) -> list:
@@ -683,7 +687,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="shapa upgrade",
         description="Bring wikis to the current shapa format: apply mechanical "
-                    "migrations, report the judgment work list.",
+                    "migrations, report the judgment work list. The formats only: "
+                    "`shapa update` brings the whole machine up to date (the install, "
+                    "hooks, every wiki, the scopes of records that have none).",
     )
     parser.add_argument("path", nargs="?", default=None, help="One wiki (default: the wikis in scope of the cwd).")
     parser.add_argument("--all", action="store_true", help="Every registered wiki plus those in scope.")
@@ -774,6 +780,7 @@ def main(argv: list[str] | None = None) -> None:
             "shapa": __version__,
             "format": registry.CURRENT_FORMAT,
             "mode": "check" if args.check else "apply",
+            "note": UPDATE_NOTE,
             "steps": STEP_TEXT,
             "wikis": [asdict(r) for r in reports],
             "behind": [r.path for r in reports if r.behind],

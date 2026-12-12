@@ -959,7 +959,8 @@ def cross_duplicates(reports: list[Report], targets) -> None:
 
 def run_classify(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="shapa classify", description="Give every rule, memory, skill and workflow its action, "
-                                "service and folder scopes; unclear ones are reported and left.")
+                                "service and folder scopes; unclear ones are reported and left. This is one step of `shapa update`, "
+                                "which brings the whole machine up to date.")
     p.add_argument("--cwd", default=None)
     p.add_argument("--dry-run", action="store_true", dest="dry_run", help="say what would change, write nothing")
     p.add_argument("--json", action="store_true")

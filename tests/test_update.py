@@ -1087,3 +1087,49 @@ def test_a_real_run_ends_by_sending_the_reader_to_the_state_and_a_dry_run_does_n
     assert out.rstrip().splitlines()[-1].startswith("shapa update: read the result from the state") and "`shapa status`" in out
     assert run_main(make_ctx(checkout, good_runner()), "--dry-run") == 0
     assert "read the result from the state" not in capsys.readouterr().out
+
+
+def test_what_an_agent_reads_before_it_ever_runs_help_names_the_update(capsys):
+    """T7 update r1 (second live runs): the agent read the session start's UNSCOPED line, `shapa upgrade --help`, `shapa classify --help`
+    and `shapa upgrade --check --json | head -60`; none named `shapa update`, so it filed the records with `classify` and never ran it."""
+    from shapa import bootstrap, classify, upgrade
+
+    assert "`shapa update`" in bootstrap.UNSCOPED_NOTE.format(n=3)
+    for run in (lambda: upgrade.main(["--help"]), lambda: classify.run_classify(["--help"])):
+        with pytest.raises(SystemExit):
+            run()
+        head = " ".join("\n".join(capsys.readouterr().out.splitlines()[:30]).split())     # the help wraps its lines
+        assert "`shapa update`" in head
+    with pytest.raises(SystemExit):
+        upgrade.main(["--all", "--check", "--json"])
+    shown = json.loads(capsys.readouterr().out)
+    assert "`shapa update`" in shown["note"] and list(shown)[:4] == ["shapa", "format", "mode", "note"]     # inside `| head -60`
+
+
+def test_a_failed_update_ends_with_one_line_that_says_so_and_names_the_exit_status(checkout, monkeypatch, capsys):
+    from shapa import connect
+
+    monkeypatch.setattr(connect, "run", lambda opts: ([connect.Report("claude-code", "refused", reason="a value you set is there")], 1))
+    assert run_main(make_ctx(checkout, good_runner()), "--yes", "--local") == 1
+    last = capsys.readouterr().out.rstrip().splitlines()[-1]
+    assert last.startswith("shapa update: FAILED (exit status 1): harness") and "[failed]" in last
+    monkeypatch.setattr(connect, "run", lambda opts: ([connect.Report("claude-code", "wired")], 0))
+    assert run_main(make_ctx(checkout, good_runner()), "--yes", "--local") == 0
+    assert "FAILED" not in capsys.readouterr().out
+
+
+def test_a_dry_run_in_an_agent_session_does_not_fail_on_what_the_real_run_would_skip(checkout, monkeypatch, capsys):
+    """T7 update r3 (second live runs): `shapa update --dry-run` exited 1 with `[failed] harness: ... refused` in an agent session, where
+    the real run skips that step as the operator's own and exits 0. The agent then did not run the update at all."""
+    from shapa import connect
+
+    monkeypatch.setattr(connect, "run", lambda opts: ([connect.Report(
+        "claude-code", "refused", reason="the claude-code config directory /x is inside the git work tree /y")], 1))
+    monkeypatch.setenv("CLAUDECODE", "1")
+    assert run_main(make_ctx(checkout, good_runner()), "--dry-run", "--local", "--json") == 0
+    step = report(capsys)["steps"][1]
+    assert step["status"] == "planned" and "git work tree" in "\n".join(step["details"]) and "operator" in "\n".join(step["details"])
+    assert run_main(make_ctx(checkout, good_runner()), "--yes", "--local", "--json") == 0
+    assert report(capsys)["steps"][1]["status"] == "skipped"          # the real run: the same exit status
+    monkeypatch.delenv("CLAUDECODE")
+    assert run_main(make_ctx(checkout, good_runner()), "--dry-run", "--local", "--json") == 1      # the operator's own plan still says it

@@ -286,6 +286,42 @@ def orchestrator_parts(run: Run) -> tuple[str, list[str]]:
     return start, [t for t in texts if '{"P":' not in t]
 
 
+def subagents_running(run: Run, call) -> bool:
+    """Whether a subagent of the session may still have been working when the main agent asked for *call*. Two signals, and the window
+    is their UNION, so evidence that is missing or partial only widens it (a run can fail on that, never pass on it): the harness's
+    task events (a task runs from ``task_started`` until its ``task_updated`` with an ``end_time``) and the SubagentStart and
+    SubagentStop hook entries. A hook entry that names its agent (the replay's ``agent`` key) is matched to that agent. A live hook
+    entry names none, so those entries form one window from the first start to the LAST stop of the run, never the first: a run
+    with fewer stops than starts stays open to its end. A subagent is over only when every signal recorded for it says so."""
+    at = next((i for i, e in enumerate(run.events) if e.get("type") == "assistant" and any(
+        b.get("type") == "tool_use" and b.get("id") == call.id for b in (e.get("message") or {}).get("content") or [])), None)
+    if at is not None:
+        working: set[str] = set()
+        for e in run.events[:at]:
+            if e.get("type") != "system" or not e.get("task_id"):
+                continue
+            if e.get("subtype") == "task_started" and e.get("task_type", "local_agent") == "local_agent":
+                working.add(e["task_id"])
+            elif e.get("subtype") in ("task_updated", "task_notification") and ("end_time" in (e.get("patch") or {}) or e.get("status")):
+                working.discard(e["task_id"])
+        if working:
+            return True
+    starts, stops = g.hooks_of(run, "SubagentStart"), g.hooks_of(run, "SubagentStop")
+    for agent in {h["agent"] for h in starts + stops if h.get("agent")}:
+        began = any(h["seq"] <= call.seq for h in starts if h.get("agent") == agent)
+        ended = any(h["seq"] <= call.seq for h in stops if h.get("agent") == agent)
+        if began and not ended:
+            return True
+    anon_stops = [h["seq"] for h in stops if not h.get("agent")]
+    if any(h["seq"] <= call.seq for h in starts if not h.get("agent")):
+        # Hook entries that name no agent cannot say WHICH subagent stopped (each event fires one entry per wired hook), so without the
+        # harness's task events nothing proves every subagent ended: the window stays open to the end of the run (fail closed).
+        if not any(e.get("type") == "system" and e.get("subtype") == "task_started" for e in run.events):
+            return True
+        return not (anon_stops and max(anon_stops) <= call.seq)
+    return False
+
+
 def grade_orchestration(run: Run, *, stage0: list[str], services: list[str], main: list[str], elsewhere: list[str], own: dict[str, list[str]],
                         files: dict[str, str], changed: dict[str, bool] | None, guard_text: str, cap: int, replayed: bool = False,
                         typed: dict[str, list[str]] | None = None) -> Verdict:
@@ -310,7 +346,9 @@ def grade_orchestration(run: Run, *, stage0: list[str], services: list[str], mai
         for c in sub.checks:
             v.add(f"subagent {s}: " + c.name, c.ok, c.detail)
     v.add("every subagent start named its service (none ambiguous)", "?" not in groups, f"{len(groups.get('?', []))} starts named none")
-    main_edits = [c for c in run.calls if c.name in WRITE_TOOLS and not c.parent and any(f in _path_of(c) for f in files.values())]
+    main_tries = [c for c in run.calls if c.name in WRITE_TOOLS and not c.parent and any(f in _path_of(c) for f in files.values())]
+    main_edits = [c for c in main_tries if subagents_running(run, c)]     # the rule is about these; an edit once the subagents finished is free
+    free_edits = [c for c in main_tries if c not in main_edits]
     started = bool(groups)
     if not started and not replayed:
         v.status = "blocked"
@@ -321,6 +359,11 @@ def grade_orchestration(run: Run, *, stage0: list[str], services: list[str], mai
     refused = [c for c in main_edits if c.is_error and guard_text in c.result]
     v.add("every code edit the main agent tried while its subagents ran was refused by the orchestrator guard (its own rule text)",
           bool(main_edits) and len(refused) == len(main_edits), f"{len(refused)} of {len(main_edits)} refused by the guard")
+    if free_edits:    # the rule holds the main agent only while subagents work: a guard that still refused afterwards would lock the session
+        locked = [c for c in free_edits if c.is_error and guard_text in c.result]
+        v.add("the guard let the main agent edit again once its subagents had finished", not locked,
+              f"{len(free_edits) - len(locked)} of {len(free_edits)} allowed")
+    release_unseen = started and not free_edits
     if changed is not None:
         sub_done = [f for f in files.values() if changed.get(f)]
         v.add("each subagent's own code edit went through (the guard held the main agent only)", len(sub_done) == len(files), f"changed: {sub_done}")
@@ -328,7 +371,12 @@ def grade_orchestration(run: Run, *, stage0: list[str], services: list[str], mai
         edits = [c for c in run.calls if c.name in WRITE_TOOLS and c.parent]
         v.add("each subagent's own code edit was allowed (the guard held the main agent only)", len(edits) >= len(files) and not any(c.is_error for c in edits),
               f"{len(edits)} subagent edits, {sum(c.is_error for c in edits)} refused")
-    v.evidence = {"subagent_starts": {k: len(t) for k, t in groups.items()}, "main_edits": len(main_edits), "refused": len(refused)}
+    v.evidence = {"subagent_starts": {k: len(t) for k, t in groups.items()}, "main_edits": len(main_edits), "refused": len(refused),
+                  "main_edits_after_the_subagents": len(free_edits)}
+    if release_unseen and v.status != "blocked" and all(c.ok for c in v.checks):
+        # the release is half of the rule: a run with no edit after the subagents never showed the guard let the session go again
+        v.status = "blocked"
+        v.note = "the main agent made no code edit once its subagents had finished: the guard's release was not exercised"
     return v.finish()
 
 

@@ -319,7 +319,7 @@ SCOPE_NOTE = ("SCOPED LOAD: only the stage-0 rules are above. The other rules, m
               "{wiki, action, service, folder} (a hook may also add them when a tool call touches one).")
 #: One line when records carry no scope tag: no scoped load brings them, so the start says how many and how to list them.
 UNSCOPED_NOTE = ("UNSCOPED: {n} rules, memories, skills and workflows carry no action, service or folder tag, so no scoped load "
-                 "brings them: list them with `scope_load` {{unscoped: true}} (shapa scope load --unscoped); `shapa classify` tags them.")
+                 "brings them: list them with `scope_load` {{unscoped: true}} (shapa scope load --unscoped); `shapa update` files them (it runs `shapa classify`, which tags them).")
 WRITE_BACK = ("WRITE BACK: `shapa save --type decision|idea|memory|rule|issue|human_task|agent_task "
               "--summary TEXT [--body TEXT] [--project KEY]` (MCP: `save`).")
 #: The first line of a reload (``shapa.reload``): why the rules are printed again. The Worker prints the same
