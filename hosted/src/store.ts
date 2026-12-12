@@ -11,7 +11,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { type AuditEvent, Events } from "./audit.js";
 import { type CallOutcome, type CallRow, Calls } from "./calls.js";
-import { type DeliveryMark, Sessions } from "./sessions.js";
+import { type DeliveryMark, Sessions, idleLimitMs } from "./sessions.js";
 import { type Device, Devices, type Reach, needWiki, scopesCoherent, validDeviceName, validScopes, validWikis, wikiAllowed } from "./devices.js";
 import { ApiError, type ErrorCode, fail, run, type Out } from "./errors.js";
 import type { ReqMeta } from "./meta.js";
@@ -116,7 +116,7 @@ export class ShapaStore extends DurableObject<Env> {
     this.devices = new Devices(ctx.storage.sql);
     this.events = new Events(ctx.storage.sql);
     this.calls = new Calls(ctx.storage.sql);
-    this.sessions = new Sessions(ctx.storage.sql);
+    this.sessions = new Sessions(ctx.storage.sql, idleLimitMs(env as { SHAPA_SESSION_IDLE_SECONDS?: unknown }));
     ctx.blockConcurrencyWhile(async () => {
       migrate(ctx.storage.sql);
       if ((await ctx.storage.getAlarm()) === null) await ctx.storage.setAlarm(Date.now() + DAY_MS);

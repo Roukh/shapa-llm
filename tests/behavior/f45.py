@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 
 from . import graders as g
@@ -167,6 +168,8 @@ def live_j321(args, new_sandbox, run_one, record) -> int:
 # ---- J342 --------------------------------------------------------------------------------------------------------------------
 
 TS = "2026-01-01T00:00:00Z"
+#: The replayed Worker's session idle limit in seconds (`SHAPA_SESSION_IDLE_SECONDS`, which can only shorten the product's 30 minutes).
+IDLE_S = 8
 
 
 def hosted_for(code: str | None) -> Path:
@@ -212,6 +215,7 @@ def j342_world(w: h1.Worker) -> h1.World:
     mint(world, "operator", scopes=["read", "write", "delete"])
     mint(world, "bot", scopes=["read", "write"], reach="baseline")
     mint(world, "quiet-bot", scopes=["read", "write"], reach="baseline")
+    mint(world, "gap-bot", scopes=["read", "write"], reach="baseline")
     st, b = h1.http("PUT", f"{w.url}/v1/wikis/global", world.tokens["operator"], {"name": "global", "kind": "global", "origin": ""})
     if st not in (200, 201):
         raise h1.H1Error(f"register the global wiki: {st} {b}")
@@ -292,6 +296,19 @@ def script_j342(world: h1.World) -> Journal:
     init = mcp.rpc(quiet, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "0"}})[1]
     instructions = str((init.get("result") or {}).get("instructions", "")) if isinstance(init, dict) else ""
     j.says = says_after_summary(pushed_deliveries(pushed), descriptions, instructions)
+    # The floor under all of it (J342): a session left alone for the Worker's idle limit is handed stage 0 on its next call, once, unasked.
+    # The replayed Worker runs with a short limit (IDLE_S seconds; the product's is 30 minutes, held by the vitest suite with a fake clock).
+    gap, gref = world.tokens["gap-bot"], [ref["A"], ref["B"], ref["C"], "global/R104"]
+    j2 = Journal(world, world.ids["gap-bot"])
+    D = s.J342_RULE_D
+    t = [mcp.call(gap, "session_start").text, mcp.call(gap, "wikis").text]
+    j2.mark("idle: the session starts and reads", gref, [[]], t, {A: 1, B: 1, C: 1, D: 1})
+    time.sleep(IDLE_S + 1)
+    t = [mcp.call(gap, "wikis").text]
+    j2.mark("idle: the next call after the gap carries stage 0, once, unasked", gref, [["start"]], t, {A: 1, B: 1, C: 1, D: 1})
+    t = [mcp.call(gap, "wikis").text for _ in range(3)]
+    j2.mark("idle: and then nothing", gref, [[]], t, {A: 0, B: 0, C: 0, D: 0})
+    j.phases += j2.phases
     return j
 
 
@@ -331,7 +348,7 @@ def grade_j342(world: h1.World, j: Journal, *, live: bool = False, says: list[tu
 def _j342(args, live: bool, new_sandbox=None, run_one=None, record=None) -> int:
     code = getattr(args, "code", None)
     try:
-        w = h1.Worker(gate=True, hosted=hosted_for(code))
+        w = h1.Worker(gate=True, hosted=hosted_for(code), idle_s=None if live else IDLE_S)
     except h1.H1Error as e:
         print(f"BLOCKED: {e}")
         return 2

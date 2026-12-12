@@ -17,9 +17,15 @@
 import { randomHex } from "./devices.js";
 
 export const SESSION_IDLE_MS = 30 * 60_000;
+/** The idle limit this Worker runs with: SESSION_IDLE_MS, or less when `SHAPA_SESSION_IDLE_SECONDS` names a whole number of seconds from 1 up to
+ *  the default. It only ever tightens (a shorter gap ends a session, and re-delivers stage 0, sooner); a longer or unreadable value is the default.
+ *  It exists so a test against a real Worker can cross the gap in seconds. */
+export function idleLimitMs(env: { SHAPA_SESSION_IDLE_SECONDS?: unknown }): number {
+  const raw = env.SHAPA_SESSION_IDLE_SECONDS;
+  const n = typeof raw === "string" && /^[0-9]{1,5}$/.test(raw.trim()) ? Number(raw.trim()) : typeof raw === "number" ? raw : NaN;
+  return Number.isInteger(n) && n >= 1 && n * 1000 < SESSION_IDLE_MS ? n * 1000 : SESSION_IDLE_MS;
+}
 export const SESSION_MAX_MS = 8 * 3_600_000;
-/** A session's last-call time is refreshed at most this often, so a read costs no write on most calls. */
-const TOUCH_EVERY_MS = 60_000;
 
 export interface Session {
   id: string;
@@ -47,9 +53,9 @@ const MAX_CARRIED = 130;
 type Row = Record<string, SqlStorageValue>;
 
 export class Sessions {
-  constructor(private readonly sql: SqlStorage) {}
+  constructor(private readonly sql: SqlStorage, private readonly idleMs: number = SESSION_IDLE_MS) {}
 
-  /** The device's live session, or null (none, or idle past SESSION_IDLE_MS). */
+  /** The device's live session, or null (none, or idle past the limit). */
   live(device: string, now: number): Session | null {
     const r: Row | undefined = this.sql.exec(`SELECT session, started, matched, last, stage0, scopes, carried FROM device_sessions WHERE device = ?`, device).toArray()[0];
     if (!r) return null;
@@ -57,7 +63,7 @@ export class Sessions {
       id: String(r["session"]), started: Number(r["started"]), matched: Number(r["matched"]), last: Number(r["last"]), stage0: String(r["stage0"]),
       scopes: JSON.parse(String(r["scopes"])) as string[], carried: JSON.parse(String(r["carried"])) as string[],
     };
-    return now - s.last > SESSION_IDLE_MS ? null : s;
+    return now - s.last > this.idleMs ? null : s;
   }
 
   /** Whether `skill_match` ran in this session, recently enough. */
@@ -65,8 +71,11 @@ export class Sessions {
     return s.matched > 0 && s.matched >= s.started && now - s.matched <= SESSION_MAX_MS;
   }
 
+  /** Every call moves the last-call time. The idle limit is also the owner's floor for re-delivering stage 0 (J342: a session left alone that
+   *  long is handed the rules again, once), and a mark that lags by up to a minute would fire it that much early; the call log already writes a
+   *  row for every call, so one more small update costs nothing that matters. */
   touch(device: string, s: Session, now: number): void {
-    if (now - s.last >= TOUCH_EVERY_MS) this.sql.exec(`UPDATE device_sessions SET last = ? WHERE device = ?`, now, device);
+    if (now > s.last) this.sql.exec(`UPDATE device_sessions SET last = ? WHERE device = ?`, now, device);
   }
 
   /** A new session: the server's own id, not matched, owed the stage-0 rules. Replaces any session the device had. The scopes of a session
@@ -78,7 +87,7 @@ export class Sessions {
       `INSERT INTO device_sessions (device, session, started, matched, last) VALUES (?, ?, ?, 0, ?)
        ON CONFLICT (device) DO UPDATE SET session = excluded.session, started = excluded.started, matched = 0, last = excluded.last, stage0 = '', carried = '[]',
          scopes = CASE WHEN excluded.last - device_sessions.last > ? THEN '[]' ELSE device_sessions.scopes END`,
-      device, s.id, now, now, SESSION_IDLE_MS,
+      device, s.id, now, now, this.idleMs,
     );
     return s;
   }
