@@ -19,9 +19,8 @@ KEY is ``global`` or a repo wiki's key (its checkout's directory name). One call
    memory rows - each stamped with its date, so the mempm shows it. The near-candidate check of ``apply`` is
    skipped (the operator curated the file); identical text is written once, and a second import of the same
    file changes nothing.
-3. The global wiki only: principles, then memories, most recent first, are staged at ``stage:0`` for as long as
-   the baseline budget (:data:`db.BASELINE_BUDGET`, never raised here) holds. Issues take no stage: a mistake
-   reaches every device through the X list. When a principle does not fit, nothing after it is staged.
+3. The global wiki only: every principle and every memory of the file is staged at ``stage:0`` (stage 0 has no size cap: the
+   operator's curated set all reaches every session). Issues take no stage: a mistake reaches every device through the X list.
 
 ``dry_run`` runs all of it inside the transaction and rolls back, so its report is exactly what a real run
 does.
@@ -65,7 +64,6 @@ class Planned:
     existing: str | None = None     # id of the row that already holds this text
     stage: bool = False             # staged at stage:0 by this run
     existing_staged: bool = False   # the row that holds this text is already at stage:0
-    size: int = 0                   # what it counts against the baseline budget
 
 
 # --- reading the file -------------------------------------------------------------------------------
@@ -292,43 +290,19 @@ def import_curated(src, key: str, *, cwd=None, scope: str | None = None, dry_run
 
 def _run(conn, root, label: str, fresh: list[Planned], present: list[str], now: datetime, dry_run: bool,
          target: learn.Scope) -> dict:
-    budget = db.BASELINE_BUDGET
     written = {"principle": 0, "mistake": 0, "memory": 0}
     staged = {"principle": 0, "mistake": 0, "memory": 0}
     not_staged = {"principle": 0, "memory": 0}
     skipped_existing = 0
-    overflow = None
     new_principles: list[str] = []
     conn.execute("BEGIN IMMEDIATE")
     try:
         removed = db.remove(conn, present)
         if label == "global":
-            used = stages.baseline_size(conn)
             for p in fresh:
                 if p.existing:
-                    tags = db._tags_of(conn, p.existing)
-                    p.existing_staged = f"{db.STAGE_PREFIX}0" in tags
-                    p.size = 0 if p.existing_staged else stages.record_size(conn, p.existing)
-                else:
-                    p.size = len(db.one_line(redact(p.summary)))
-            order = sorted((p for p in fresh if p.cls == "principle"), key=lambda p: p.date, reverse=True)
-            order += sorted((p for p in fresh if p.cls == "memory"), key=lambda p: p.date, reverse=True)
-            free = budget - used
-            cut = False
-            for p in order:
-                if cut:
-                    break
-                if p.existing_staged:
-                    continue
-                if used + p.size > budget:
-                    cut = True
-                    break
-                p.stage = True
-                used += p.size
-            if cut:
-                need = sum(p.size for p in order if p.cls == "principle" and not p.existing_staged)
-                if any(p.cls == "principle" and not p.stage and not p.existing_staged for p in order):
-                    overflow = {"needed": need, "available": free, "over": need - free, "budget": budget}
+                    p.existing_staged = f"{db.STAGE_PREFIX}0" in db._tags_of(conn, p.existing)
+                p.stage = p.cls in ("principle", "memory") and not p.existing_staged
         for p in fresh:
             kind = _KIND[p.cls]
             if p.existing is not None:
@@ -355,8 +329,7 @@ def _run(conn, root, label: str, fresh: list[Planned], present: list[str], now: 
                     staged[p.cls] += 1
                 elif p.cls in not_staged:
                     not_staged[p.cls] += 1
-        baseline = {"used": stages.baseline_size(conn), "budget": budget} if label == "global" else \
-            {"used": 0, "budget": budget}
+        baseline = {"used": stages.baseline_size(conn) if label == "global" else 0}
     except BaseException:
         conn.execute("ROLLBACK")
         raise
@@ -366,7 +339,7 @@ def _run(conn, root, label: str, fresh: list[Planned], present: list[str], now: 
     written["total"] = sum(written.values())
     staged["total"] = sum(staged.values())
     return {"deleted": removed, "written": written, "staged": staged, "not_staged": not_staged,
-            "baseline": baseline, "overflow": overflow, "skipped_existing": skipped_existing}
+            "baseline": baseline, "skipped_existing": skipped_existing}
 
 
 def summary_line(res: dict) -> str:
@@ -378,12 +351,8 @@ def summary_line(res: dict) -> str:
     if res["missing"]:
         lines.append(f"not found (reported, not fatal): {', '.join(res['missing'])}")
     if res["scope"] == "global":
-        lines.append(f"baseline {res['baseline']['used']} of {res['baseline']['budget']} characters; "
+        lines.append(f"baseline {res['baseline']['used']} characters (no cap); "
                      f"not staged: {res['not_staged']['principle']} principles, {res['not_staged']['memory']} memories")
-    ov = res.get("overflow")
-    if ov:
-        lines.append(f"the principles need {ov['needed']} characters of stage 0 and {ov['available']} are free: "
-                     f"{ov['over']} over the {ov['budget']}-character budget (nothing raised)")
     return "\n".join(lines)
 
 

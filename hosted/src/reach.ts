@@ -2,7 +2,7 @@
 // READ is not decided here: it is the Repo's view (repo.ts `view`, tags.ts `baseVisible`), the one
 // place every read goes through. Here are the write limits (hosted-reach.md, "Reach"):
 //
-//   writes   rules (stage 0 included, inside the baseline budget), ideas and decisions, notes, documents,
+//   writes   rules (stage 0 included: it has no size cap), ideas and decisions, notes, documents,
 //            tasks, project files and items, task claim, release and close, edits of the notes, documents,
 //            tasks, ideas, decisions and issue rows it can read, a new ACTIVE version of a skill it can read
 //            (never a mirrored one), the removal of a note's stage:0 marker, and deletes that name a survivor;
@@ -68,8 +68,8 @@ export function baselineMayCreate(d: Device, type: string): void {
 /** Whether a baseline device may write a record of this kind with these tags (the tags after the write): not a
  *  feature or job, not a memory other than an idea or a decision, not a skill version (an edit of one is
  *  `agentEditSkill`'s, never a plain write), nothing that names a skill (a `skill:` tag would file a lesson into a
- *  skill it may not even read), never the focus. A rule may carry `stage:0` (stored as written, inside the
- *  baseline budget) and a note the access marker `stage:0`; no other stage tag. An issue row is edited, never
+ *  skill it may not even read), never the focus. A rule may carry `stage:0` (stored as written, with no size
+ *  cap) and a note the access marker `stage:0`; no other stage tag. An issue row is edited, never
  *  created (`baselineMayCreate`). */
 export function baselineWrites(kind: Kind, tags: readonly string[]): boolean {
   if (kind === "F" || kind === "J") return false;

@@ -63,9 +63,11 @@ names the fix when something is missing. Then use your agent as usual.
   vectors and BM25 (`fused`), or BM25 alone without `[semantic]`.
 - **Northstar and fires.** A session starts from one northstar and three ranked big fires
   (`shapa focus`) and only their tree. Closing a fire's feature promotes the next candidate.
-- **Stages.** Stage 0 is the baseline every session starts with: rules, memories and skills in
-  the global wiki, at most 6,000 characters, set only from the CLI (`shapa stage set ID 0`).
-  The rest is fetched on demand by tag (`fetch --tag`), search or `related`.
+- **Stages.** Stage 0 is the baseline every session receives: rules, memories and skills in the
+  global wiki, with no size cap. A start prints what one hook output holds and a hook pushes the
+  rest on the next calls, so every stage-0 rule reaches the agent. The agent that files a rule
+  decides its stage: stage 0 for a rule about language, answers or how it works. The rest is
+  fetched on demand by tag (`fetch --tag`), search or `related`.
 - **Tasks and projects.** The global wiki holds your tasks, ideas and decisions and one file per
   project (`shapa project`); a project keeps one document.
 - **Skills.** Versioned records, global or per repo. A rule, memory or issue that names a skill

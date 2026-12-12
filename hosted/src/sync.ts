@@ -13,7 +13,7 @@ import { wikiFor } from "./ledger.js";
 import { syncGate } from "./projects.js";
 import { backlinkProject, projectLinks } from "./projectapi.js";
 import { activationGate } from "./skills.js";
-import { budgetProblem, gateStage, kindProblem, mayBaseline, tagProblem } from "./gates.js";
+import { gateStage, kindProblem, mayBaseline, tagProblem } from "./gates.js";
 import { guardNodeSync, guardPrinted, guardSerial, isAgent, storedNames } from "./reach.js";
 import { projectKeyOf } from "./tags.js";
 import { projectOf } from "./records.js";
@@ -130,10 +130,6 @@ function applyPut(
     const gated = gateStage({ stored: live ? live.tags : null, next: n.tags, privileged, kind: n.kind });
     if ("error" in gated) return { id: n.id, status: "rejected", rev: target?.rev ?? 0, error: gated.error };
     if (gated.notice) { n = { ...n, tags: gated.tags }; note = gated.notice; }
-    if (privileged) {
-      const over = budgetProblem(repo, wiki, n);
-      if (over) return { id: n.id, status: "rejected", rev: target?.rev ?? 0, error: over };
-    }
   }
   // The about link to the project's document follows the project tag (a document made later links them in `commit`).
   if (n.kind === "T" || n.kind === "M" || n.kind === "R" || n.kind === "I" || (n.kind === "D" && n.tags.includes("skill"))) {

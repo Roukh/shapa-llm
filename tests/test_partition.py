@@ -190,7 +190,7 @@ def test_session_start_stays_within_its_budget_with_the_map_line(started):
     full = context(started)
     small = context(started, budget=len(full) - 30)
     assert "code map" not in small or len(small) <= len(full)
-    assert len(context(started, budget=900)) <= 900 + 400  # the fixed head/northstar lines are never cut
+    assert len(context(started, budget=900)) <= 900 + 550  # the fixed head, northstar and write-back lines are never cut
 
 
 def test_a_file_named_to_inject_into_session_start_cannot(started):

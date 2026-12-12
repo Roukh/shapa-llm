@@ -66,7 +66,7 @@ def test_every_unclear_record_is_reported_with_its_reason_and_left_exactly_as_it
     for u in rep.unclear:
         assert u.reason and u.id in ids
         if u.id in before:
-            assert [t for t in sorted(db._tags_of(g, u.id)) if not t.startswith('type:')] == before[u.id][2]   # a type may be added
+            assert [t for t in sorted(db._tags_of(g, u.id)) if not t.startswith(('type:', 'stage:'))] == before[u.id][2]   # a type, or stage 0, may be added
             assert not any(t.startswith('action:') for t in db._tags_of(g, u.id))
     assert len(rep.unclear) == len({u.id for u in rep.unclear})
 
@@ -92,7 +92,8 @@ def test_a_second_run_changes_nothing_and_writes_nothing(g, wikis):
     second = classify.classify_conn(g, "global", None, vectors=False)
     assert second.changes == [] and second.refused == []
     assert {r.id: r.updated for r in db.rows(g)} == stamp
-    assert len(second.unclear) == len(first.unclear)  # the same records are still unclear: reported again, never guessed
+    promoted = {c.id for c in first.changes if "stage:0" in c.added}     # at stage 0 now: the baseline is not scanned
+    assert {u.id for u in second.unclear} == {u.id for u in first.unclear} - promoted  # the same records are still unclear: reported again, never guessed
 
 
 def test_dry_run_reports_the_same_changes_and_writes_nothing(g):

@@ -172,7 +172,7 @@ def test_two_repos_with_one_name_and_no_origin_show_their_own_tasks(tmp_path):
     assert tasks.open_tasks([x, x, y])["total"] == 3  # a wiki listed twice counts once
 
 
-# --- blocker 4: the 6,000-character cap on every path -----------------------------------------------
+# --- blocker 4: stage 0 has no size cap on any path (operator, 2026-12-12) ---------------------------
 
 def _fill_baseline(add, used: int) -> None:
     """Reach `used` characters of stage-0 summaries (a body costs nothing and a summary is one line of at
@@ -196,43 +196,37 @@ def _skill(g, desc="short", stage=True):
     return db.get_doc(g, "skill:vox.v1").id
 
 
-def test_editing_a_staged_skill_version_cannot_pass_the_baseline_cap(g):
+def test_editing_a_staged_skill_version_may_grow_the_baseline(g):
     _baseline_with_room(g, 5200)
     doc = _skill(g)
     long = "---\nname: vox\ndescription: " + "d" * 1000 + "\n---\nBODY"
-    with pytest.raises(db.LedgerError, match="baseline"):
-        db.update_doc(g, doc, body=long, privileged=True)
-    assert "d" * 1000 not in db.get_doc(g, doc).body
-    ok = "---\nname: vox\ndescription: " + "d" * 300 + "\n---\nBODY"
-    db.update_doc(g, doc, body=ok, privileged=True)
-    assert stages.baseline_size(g) == 5200 + 300
+    db.update_doc(g, doc, body=long, privileged=True)
+    assert "d" * 1000 in db.get_doc(g, doc).body
+    assert stages.baseline_size(g) == 5200 + 1000
 
 
-def test_a_huge_body_on_a_stage_zero_rule_costs_nothing_against_the_cap(g):
-    _baseline_with_room(g, db.BASELINE_BUDGET - 10)
+def test_a_huge_body_and_many_summaries_on_stage_zero_are_accepted(g):
+    _baseline_with_room(g, 20_000)
     rid, _ = db.add_row(g, "R", "short rule", "b" * 50_000, tags=["stage:0"], privileged=True)
-    assert stages.baseline_size(g) == db.BASELINE_BUDGET  # only the 10-character summary counted
-    with pytest.raises(db.LedgerError, match="baseline"):
-        db.add_row(g, "R", "one summary too many", "", tags=["stage:0"], privileged=True)
+    db.add_row(g, "R", "one summary more", "", tags=["stage:0"], privileged=True)
+    assert stages.baseline_size(g) == 20_000 + 10 + 16
     assert db.get_row(g, rid).body == "b" * 50_000
 
 
-def test_setting_a_long_skill_to_stage_zero_checks_its_description(g):
+def test_setting_a_long_skill_to_stage_zero_is_accepted(g):
     _baseline_with_room(g, 5200)
     skills.add_version(g, "wide", "w" * 1000, "BODY", new=True, active=True, privileged=True)
-    with pytest.raises(db.LedgerError, match="baseline"):
-        stages.set_stage(g, "skill:wide", 0)
-    stages.set_stage(g, "skill:wide", 1)  # any other stage is fine
+    stages.set_stage(g, "skill:wide", 0)
+    assert stages.baseline_size(g) == 5200 + 1000
 
 
-def test_activating_a_staged_version_checks_the_cap_and_a_pending_one_counts_nothing(g):
+def test_activating_a_staged_version_is_accepted_and_a_pending_one_counts_nothing(g):
     _baseline_with_room(g, 5200)
     _skill(g)
     v2 = skills.add_version(g, "vox", "v" * 1000, "BODY TWO", privileged=True)  # pending, inherits stage 0
     assert v2.status == "pending" and stages.baseline_size(g) == 5200 + 5  # not served, not counted
-    with pytest.raises(db.LedgerError, match="baseline"):
-        skills.activate(g, "vox", 2)
-    assert skills.get(g, "vox").version == 1
+    skills.activate(g, "vox", 2)
+    assert skills.get(g, "vox").version == 2 and stages.baseline_size(g) == 5200 + 1000
 
 
 class Device:
@@ -295,19 +289,19 @@ def global_device(tmp_path, double, monkeypatch):
     return dev
 
 
-def test_a_pulled_baseline_record_goes_through_the_cap_on_the_real_apply_path(global_device, double):
+def test_a_pulled_baseline_record_is_applied_whatever_the_baseline_holds_on_the_real_apply_path(global_device, double):
     dev = global_device
     dev.sync()  # registers the wiki on the server
     c = dev.conn()
     _fill_baseline(lambda s: db.add_row(c, "R", s, "", tags=["stage:0"], privileged=True), 5000)  # 5000 used
     c.close()
-    double.remote_put("global", skill_wire("D5", "big", "d" * 900))                      # 5,900: fits
-    double.remote_put("global", skill_wire("D6", "huge", "e" * 1000))                    # one more: over
+    double.remote_put("global", skill_wire("D5", "big", "d" * 900))
+    double.remote_put("global", skill_wire("D6", "huge", "e" * 1000))
     double.remote_put("global", skill_wire("D7", "tiny", "short", status="pending"))     # not served: counts 0
     assert dev.sync().status == "ok"
     double.remote_put("global", wire("R80", "s" * 101, data={"summary": "s" * 101, "body": "",
                                                           "alias": None, "source": "", "session": ""},
-                                     tags_=["stage:0"]))                                 # 6,001: over
+                                     tags_=["stage:0"]))
     double.remote_put("global", wire("R90", "ok", data={"summary": "ok", "body": "b" * 20_000,
                                                      "alias": None, "source": "", "session": ""},
                                      tags_=["stage:0"]))                                 # a body costs nothing
@@ -315,10 +309,8 @@ def test_a_pulled_baseline_record_goes_through_the_cap_on_the_real_apply_path(gl
     c = dev.conn()
     try:
         have = {r[0] for r in c.execute("SELECT id FROM docs")} | {r[0] for r in c.execute("SELECT id FROM mri")}
-        assert "D5" in have and "D7" in have          # fits, and a pending version counts nothing
-        assert "D6" not in have and "R80" not in have  # would take the baseline past 6,000
-        assert "R90" in have                           # its 20,000-character body counts nothing
-        assert stages.baseline_size(c) == 5900 + 2
+        assert {"D5", "D6", "D7", "R80", "R90"} <= have      # every one of them, past 6,000 characters
+        assert stages.baseline_size(c) == 5000 + 900 + 1000 + 101 + 2
     finally:
         c.close()
 

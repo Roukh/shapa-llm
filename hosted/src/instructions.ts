@@ -64,12 +64,17 @@ export const RELOAD_KEEP = "AFTER A SUMMARY OF YOUR CONTEXT (a compaction, /comp
 export const COMPACT_HINT = "After a summary of your context, first call `session_start` {reload: true, trigger: \"compact\"}.";
 /** The most characters of one reload: lean, so it is cheap to ask for at every task. */
 export const RELOAD_BUDGET = 5000;
-/** The most characters of a delivery the server pushes (J319): room for the whole stage-0 baseline (6,000 characters of rule text, one JSON entry
- *  each) and the fixed lines, under the hook cap the engine's session start shares (`hookcap.HOOK_CAP`; tests/test_parity.py). */
+/** The most characters of ONE delivery the server pushes (J319), under the hook cap the engine's session start shares (`hookcap.HOOK_CAP`;
+ *  tests/test_parity.py). Stage 0 has no size cap (operator, 2026-12-12): what one delivery cannot hold stays owed to the session and the
+ *  next call carries it, so a stage 0 of any size reaches a device in as many calls as it needs. */
 export const FRESH_BUDGET = 8000;
 /** What a start says when more of it follows (J319): a reload's stage-0 rules past its lean budget (`after` names the last rule delivered), and
  *  a `full` start's rules and live features past the room it has (`page`). Nothing is cut: the next call loads the rest. */
 export const MEMPM_MORE = "MEMPM MORE: ";
+/** What a delivery to a device with a session says when stage-0 rules did not fit it: the rest is pushed on the next calls, so the line asks for
+ *  nothing. The local engine prints the same (`bootstrap.MORE_FOLLOWS`; tests/test_parity.py). */
+export const MORE_FOLLOWS = "{n} more stage-0 rule{s} follow on your next calls, sent unasked: nothing to call.";
+const moreFollows = (n: number): string => MEMPM_MORE + MORE_FOLLOWS.replace("{n}", String(n)).replace("{s}", n !== 1 ? "s" : "");
 export const FULL_MORE = "FULL START MORE: ";
 /** The room of a later page of a `full` start: the scoped load's own page (`scopeload.SCOPE_PAGE_CHARS`). */
 const FULL_PAGE_CHARS = 6000;
@@ -150,7 +155,8 @@ const MEMPM_SHARE = 0.9;
 
 const WRITE_FULL =
   "WRITE BACK: call `save` {wiki, type, summary, body?, tags?}; type memory|rule|issue|decision|idea|human_task|agent_task|document|note; " +
-  'wiki is "global" or a repo key (`wikis`). Save every decision, idea and task. Never put secrets in.';
+  'wiki is "global" or a repo key (`wikis`). Save every decision, idea and task. A rule about language, answers or how you work gets tags ["stage:0"]: ' +
+  'every session receives it. Never put secrets in.';
 // A baseline device (the consent page's box, or a token minted so) is shown only what it may write.
 const WRITE_BASELINE =
   "WRITE BACK: call `save` {wiki, type, summary, body?, tags?}; type decision|idea|human_task|agent_task|document|note; " +
@@ -259,17 +265,36 @@ function stagedRows(repo: Repo, buckets: string[], stage: number): { id: string;
   return out;
 }
 
-/** The live stage-0 rules the view reads (a baseline view reads them all), and how many there are in all: the list is read to its
- *  bound, so a rule past it is counted and the cut note names it, never dropped silently. */
-function stageZeroRules(repo: Repo): { rows: ReturnType<typeof stagedRows>; total: number } {
-  const rows = stagedRows(repo, ["R"], 0);
-  const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM record_tags WHERE ${stageZeroWhere(repo)}`).one()["n"]);
+/** The fewest characters one P entry takes printed (`["R1","2026-12-12","x"],`): the most entries a delivery of `budget` characters can hold. */
+const ENTRY_MIN = 24;
+/** What one P entry takes printed besides its text: the id, the date, the quotes, brackets and commas. */
+const ENTRY_FIXED = 20;
+/** How many stage-0 rules one delivery of `budget` characters needs to read: as many as could fit it, never a fixed count. The rules past
+ *  them are counted and delivered by the next call (the cursor), so a stage 0 of any size is read a page at a time. */
+export const readBound = (budget: number): number => Math.ceil(budget / ENTRY_MIN) + 1;
+
+/** The live stage-0 rules the view reads, in number order, those numbered above `after`, at most `limit` of them and, when `room` is given,
+ *  only as many as could fill `room` printed characters (one read per rule printed, never one per rule stored), and how many such rules
+ *  there are in all: a rule past what was read is counted, and the next delivery starts after the last one this one carries. */
+function stageZeroRules(repo: Repo, after: number, limit: number, room?: number): { rows: ReturnType<typeof stagedRows>; total: number } {
+  const where = `${stageZeroWhere(repo)} AND CAST(substr(id, 2) AS INTEGER) > ?`;
+  const ids = repo.sql.exec(`SELECT id FROM record_tags WHERE ${where} ORDER BY CAST(substr(id, 2) AS INTEGER) LIMIT ?`, after, limit).toArray();
+  const rows = [];
+  let size = 0;
+  for (const r of ids) {
+    if (room !== undefined && size > room) break;
+    const b = repo.brief("global", r["id"] as string);
+    if (!b) continue;
+    rows.push({ id: b.id, stage: stageOf(b.tags) ?? 0, text: b.text, tags: b.tags, day: dayOf(b.updated, b.created), source: b.source, rev: b.rev });
+    size += Math.min(b.text.length, 160 + AGENT_LABEL_MAX + 4) + ENTRY_FIXED;
+  }
+  const total = Number(repo.sql.exec(`SELECT COUNT(*) AS n FROM record_tags WHERE ${where}`, after).one()["n"]);
   return { rows, total };
 }
 
 /** The rules and memories for the wikis in scope. A session start carries the stage-0 rules, ALL of them, and the stage-0 memories
- *  (operator, 2026-12-11, shapa M68, job J275): the 6,000-character baseline budget keeps them small, and one the list's maximum
- *  or the read bound leaves out is counted, so the cut note names it. Every other rule (principles, the repo's, the project's,
+ *  (operator, 2026-12-11, shapa M68, job J275): stage 0 has no size cap, and one the list's maximum
+ *  or the read bound leaves out stays owed to the session and the next calls push it (a device without a session is told by a cut note). Every other rule (principles, the repo's, the project's,
  *  staged, the rest of the global wiki) and every mistake loads on demand, not here. X stays empty. The `stage` argument widens the
  *  memories alone. The stage-0 rows are the operator's standing text for every authenticated device, so `baselineOn` (the global
  *  wiki exists) prints them even for a device whose wiki list leaves out `global` (`from.global` false). A baseline view reads no
@@ -277,7 +302,7 @@ function stageZeroRules(repo: Repo): { rows: ReturnType<typeof stagedRows>; tota
  *
  *  A reload (`from.reload`) is the lean set a context loss needs back: the stage-0 rules alone, no memories; every other record
  *  reaches the agent through the scoped load. The local engine's `bootstrap.build_mempm` is the twin. */
-export function mempmOf(repo: Repo, baselineOn: boolean, stage: number, from: { reload?: boolean; skip?: ReadonlySet<string> } = {}): Mempm {
+export function mempmOf(repo: Repo, baselineOn: boolean, stage: number, from: { reload?: boolean; after?: number; maxP?: number; room?: number } = {}): Mempm {
   const over = { P: 0, X: 0, M: 0 };
   const shown = new Set<string>();
   const out: Mempm = { P: [], X: [], M: [], cut: over, shown, loaded: [] };
@@ -301,9 +326,10 @@ export function mempmOf(repo: Repo, baselineOn: boolean, stage: number, from: { 
   // A rule an agent device wrote carries its label first, so the cut at 160 characters never hides who wrote it.
   const labelled = (r: { text: string; source: string }) => agentLabel(r.source) + r.text;
   if (baselineOn) {
-    const zero = stageZeroRules(repo);
-    // A rule this session already carried (`wiki/id@rev`, as `loaded` lists it) is not carried twice.
-    for (const r of zero.rows) if (!from.skip?.has(`global/${r.id}@${r.rev}`)) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), MEMPM_MAX.P, r.rev);
+    // The rules numbered above `after` (a delivery that continues an earlier one starts there), in number order: no rule is carried twice.
+    const maxP = from.maxP ?? MEMPM_MAX.P;
+    const zero = stageZeroRules(repo, from.after ?? 0, maxP, from.room);
+    for (const r of zero.rows) put(out.P, `global/${r.id}`, r.id, r.day, labelled(r), maxP, r.rev);
     over.P += Math.max(0, zero.total - zero.rows.length); // a stage-0 rule the read bound left out: counted, never silent
   }
   if (!reload && baselineOn) for (const r of stagedRows(repo, ["M", "E", "C"], stage)) put(out.M, `global/${r.id}`, r.id, r.day, r.text, MEMPM_MAX.M);
@@ -371,9 +397,12 @@ export function mempmSection(m: Mempm, room: number): { block: string; note: str
   return { block: fit.block, note, kept: fit.kept };
 }
 
-/** A composed text, the stage-0 rules it carries (`wiki/id@rev`), the skills it named, and how many stage-0 rules it LEFT OUT: a delivery with
- *  `cut` above 0 is not a complete one, and the store keeps the rest owed (J319). */
-export type Composed = { text: string; loaded: string[]; skills: string[]; cut: number };
+/** A composed text, the stage-0 rules it carries (`wiki/id@rev`), the skills it named, how many stage-0 rules it LEFT OUT, and the number of
+ *  the last stage-0 rule it carries (`cursor`; the number it started after when it carries none): a delivery with `cut` above 0 is not a
+ *  complete one, and the store keeps the rest owed from the cursor (J319). */
+export type Composed = { text: string; loaded: string[]; skills: string[]; cut: number; cursor: number };
+/** What one P entry takes printed (escapes included), and its comma. */
+const entryLen = (e: Entry): number => mempmJson({ P: [e], X: [], M: [] }).length - mempmJson({ P: [], X: [], M: [] }).length + 1;
 
 /** The call that loads the next page of a start (a MORE line names it): the arguments that make the same text again, then the cursor. */
 function nextCall(opts: { wiki?: string; budget: number; stage?: number; reload?: ReloadWhy; full?: boolean }, cursor: string): string {
@@ -390,7 +419,7 @@ const ruleNo = (id: string): number => Number(id.slice(1)) || 0;
 export const AFTER_RE = /^R\d{1,9}$/;
 
 export function composeInstructions(
-  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadWhy; text?: string; gate?: boolean; scopes?: string[]; skip?: ReadonlySet<string>; page?: number; after?: string },
+  repo: Repo, d: Device, opts: { wiki?: string; budget: number; full?: boolean; stage?: number; reload?: ReloadWhy; text?: string; gate?: boolean; scopes?: string[]; past?: number; page?: number; after?: string },
 ): Composed & { pages?: number } {
   needScope(d, "read");
   const { min, max } = LIMITS.instructionsBudget;
@@ -429,26 +458,28 @@ export function composeInstructions(
   if (opts.after !== undefined && (!pagedReload || !AFTER_RE.test(opts.after))) fail("invalid", "after continues an asked reload (reload: true) and names a rule id such as R12");
   if (page > 1 && !(opts.full && !reload)) fail("invalid", "page continues a start that has pages: full: true, or a role or service start");
   if (opts.after !== undefined) {
-    const mem = mempmOf(repo, repo.wiki("global") !== null, stage, { reload: true });
-    const from = mem.P.findIndex((e) => ruleNo(e[0]) > ruleNo(opts.after!));
-    const left = from < 0 ? [] : mem.P.slice(from);
-    const loadedRefs = (mem.loaded ?? []).slice(mem.P.length - left.length);
+    const from = ruleNo(opts.after);
+    const mem = mempmOf(repo, repo.wiki("global") !== null, stage, { reload: true, after: from, maxP: readBound(RELOAD_BUDGET), room: RELOAD_BUDGET });
+    const left = mem.P;
     const lead = `${RELOAD_HEAD.replace("{trigger}", reload!)}\n\nThe rest of the standing rules (the ones after ${opts.after}); apply them with the ones you already hold.`;
     const room = RELOAD_BUDGET - lead.length - MEMPM_HEAD.length - 320; // the heading, the JSON braces and the MORE line
     const take: Entry[] = [];
     let used = 0;
     for (const e of left) {
-      const n = JSON.stringify(e).length + 1;
+      const n = entryLen(e); // as printed: a `<`, `>` or `&` is a six-character escape
       if (used + n > room && take.length) break;
       take.push(e);
       used += n;
     }
-    const rest = left.length - take.length;
-    const more = rest ? `${MEMPM_MORE}${rest} more rule${rest !== 1 ? "s" : ""} (P); load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), reload }, `after: "${take[take.length - 1]![0]}"`)}.` : "";
     const over = mem.cut?.P ?? 0;
+    const rest = left.length - take.length + over;
+    const last = take.length ? take[take.length - 1]![0] : opts.after;
+    const more = !rest ? "" : opts.gate
+      ? moreFollows(rest) // a device with a session is pushed the rest on its next calls
+      : `${MEMPM_MORE}${rest} more rule${rest !== 1 ? "s" : ""} (P); load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), reload }, `after: "${last}"`)}.`;
     return {
-      text: [lead, `${MEMPM_HEAD}\n${mempmJson({ P: take, X: [], M: [] })}`, more, over ? cutNote({ P: over, X: 0, M: 0 }) : ""].filter(Boolean).join("\n\n"),
-      loaded: loadedRefs.slice(0, take.length), skills: [], cut: rest + over, pages: 1,
+      text: [lead, `${MEMPM_HEAD}\n${mempmJson({ P: take, X: [], M: [] })}`, more].filter(Boolean).join("\n\n"),
+      loaded: (mem.loaded ?? []).slice(0, take.length), skills: [], cut: rest, cursor: ruleNo(last), pages: 1,
     };
   }
   const names = reload && opts.text ? matchTask(repo, d, opts.text, opts.wiki).map((m) => m.name).filter((n) => /^[a-z0-9][a-z0-9-]{0,63}$/.test(n)) : [];
@@ -499,25 +530,34 @@ export function composeInstructions(
   }
 
   // The mempm: principles, mistakes and memories, each id, date and one line. The ids open with `get`.
-  const mem = mempmOf(repo, repo.wiki("global") !== null, stage, { ...(reload ? { reload: true } : {}), ...(opts.skip ? { skip: opts.skip } : {}) });
+  const past = opts.past ?? 0;
+  const mem = mempmOf(repo, repo.wiki("global") !== null, stage, { ...(reload ? { reload: true } : {}), after: past, maxP: readBound(budget), room: budget });
   const shown = mem.shown ?? new Set<string>();
   let loaded: string[] = [];
   let cut = mem.cut?.P ?? 0;
+  let cursor = past;
   if (mem.P.length || mem.X.length || mem.M.length) {
-    // An asked reload keeps room for its MORE line, so a baseline that does not fit the lean budget goes on the next call, never cut.
-    const cap = Math.min(room, Math.floor(total * MEMPM_SHARE)) - (pagedReload ? MORE_ROOM : 0);
+    // A delivery keeps room for its MORE line, so a baseline that does not fit goes on the next call, never cut: a device with a session is
+    // pushed it, any other asks for the next page of an asked reload.
+    const pushesRest = opts.gate === true;
+    const cap = Math.min(room, Math.floor(total * MEMPM_SHARE)) - (pagedReload || pushesRest ? MORE_ROOM : 0);
     const fitted = mempmSection(mem, Math.max(0, cap));
     const { block, kept } = fitted;
     let note = fitted.note;
     if (block) {
       place(block);
       loaded = (mem.loaded ?? []).slice(0, kept.P);
+      if (kept.P > 0) cursor = ruleNo(mem.P[kept.P - 1]![0]);
     }
     cut = mem.P.length - kept.P + (mem.cut?.P ?? 0);
-    const rest = mem.P.length - kept.P;
-    if (pagedReload && rest > 0) {
+    const rest = mem.P.length - kept.P + (mem.cut?.P ?? 0); // the rules this delivery printed no line for, because the read stopped at what could fill it, are still to come
+    if (pushesRest && cut > 0) {
+      // stage-0 rules left out stay owed to the session (`cut` counts the ones a maximum refused too): say they follow; mistakes and memories are still cut and counted
+      const xm = cutNote({ P: 0, X: mem.X.length - kept.X + (mem.cut?.X ?? 0), M: mem.M.length - kept.M + (mem.cut?.M ?? 0) });
+      note = [xm, moreFollows(cut)].filter(Boolean).join("\n");
+    } else if (pagedReload && rest > 0) {
       const last = kept.P > 0 ? mem.P[kept.P - 1]![0] : "R0";
-      note = [mem.cut?.P ? cutNote({ P: mem.cut.P, X: 0, M: 0 }) : "", `${MEMPM_MORE}${rest} more rule${rest !== 1 ? "s" : ""} (P) of the stage-0 rules; load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), reload }, `after: "${last}"`)}.`].filter(Boolean).join("\n");
+      note = [`${MEMPM_MORE}${rest} more rule${rest !== 1 ? "s" : ""} (P) of the stage-0 rules; load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), reload }, `after: "${last}"`)}.`].filter(Boolean).join("\n");
     }
     if (note) place(note);
   }
@@ -559,13 +599,13 @@ export function composeInstructions(
     const sections = (["RULES", "LIVE FEATURES"] as const).map((g) => section(g, mine.filter((i) => i.group === g).map((i) => i.line).join("\n"))).filter(Boolean);
     const left = pages.slice(page).reduce((n, pg) => n + pg.length, 0);
     const more = left ? `${FULL_MORE}${left} entr${left !== 1 ? "ies" : "y"} on ${pageCount - page} more page${pageCount - page !== 1 ? "s" : ""}; load the next: ${nextCall({ ...(opts.wiki ? { wiki: opts.wiki } : {}), budget: opts.budget, ...(opts.stage ? { stage: opts.stage } : {}), full: true }, `page: ${page + 1}`)}.` : "";
-    if (page > 1) return { text: [`FULL START, page ${page} of ${pageCount}: the rules and live features that follow the start text.`, ...sections, more].filter(Boolean).join("\n\n"), loaded: [], skills: names, cut: 0, pages: pageCount };
+    if (page > 1) return { text: [`FULL START, page ${page} of ${pageCount}: the rules and live features that follow the start text.`, ...sections, more].filter(Boolean).join("\n\n"), loaded: [], skills: names, cut: 0, cursor: past, pages: pageCount };
     for (const sec of sections) place(sec);
     if (more) place(more);
   }
 
   const text = [head, ...parts, tail].join("\n\n");
   // Text cut at its end by the budget (the parts are sized to fit it, so this is a guard) leaves no sure account of what it carried.
-  if (text.length > budget) return { text: clip(text, budget), loaded: [], skills: names, cut: Math.max(cut, 1) };
-  return { text, loaded, skills: names, cut, ...(pageCount > 1 ? { pages: pageCount } : {}) };
+  if (text.length > budget) return { text: clip(text, budget), loaded: [], skills: names, cut: Math.max(cut, 1), cursor: past };
+  return { text, loaded, skills: names, cut, cursor, ...(pageCount > 1 ? { pages: pageCount } : {}) };
 }

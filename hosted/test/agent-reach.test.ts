@@ -4,7 +4,6 @@
 
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { BASELINE_BUDGET } from "../src/gates.js";
 import { OWNER, env, freshKey, get, put, rec, row, send, setup, sync, wiki } from "./helpers.js";
 import { mempmIn, sessionText, tool } from "./mcp-helpers.js";
 import { oauthLogin } from "./oauth-helpers.js";
@@ -867,36 +866,25 @@ describe("agent device: M5 deletes are capped, survivors must be older, and the 
 });
 
 // Last in the file: it fills the global baseline, which the tests above share.
-describe("agent device: the 6,000-character baseline", () => {
-  it("refuses a stage:0 rule or a stage:0 skill description that would pass it, stores nothing, and leaves the old skill version active", async () => {
+describe("agent device: stage 0 has no size cap", () => {
+  it("stores a stage:0 rule and a stage:0 skill description of any length, the agent that files a rule deciding its stage", async () => {
     const { op, agent } = await world();
     const k = freshKey();
-    const name = `budget-${k}`.toLowerCase();
+    const name = `nocap-${k}`.toLowerCase();
     const v1 = uniqId("D");
     expect((await sync(op, "global", { ops: [put(skillDoc(v1, name, 1, "active", ["stage:0"], "old description", "old text"))] })).status).toBe(200);
-    // fill it with agent rules until the first refusal; one device is held to the hourly baseline cap, so a new one every ten
-    let refused: { status: number; body: { error: { message: string } } } | null = null;
+    // 60 stage-0 rules of 160 characters (9,600) from agent devices: one device is held to the hourly baseline cap, so a new one every ten
     let filler = agent;
-    for (let i = 0; i < 80 && !refused; i++) {
+    for (let i = 0; i < 60; i++) {
       if (i > 0 && i % 10 === 0) filler = await agentToken();
       const r = await create(filler, "global", { type: "rule", summary: `Fill ${i} ${k} ${Array.from({ length: 24 }, (_, j) => `w${i}x${j}z`).join(" ")}`, tags: ["stage:0"] });
-      if (r.status === 400) refused = r;
-      else expect(r.status).toBe(201);
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
     }
-    expect(refused, "the budget never refused").not.toBeNull();
-    expect(refused!.body.error.message).toMatch(new RegExp(`^the baseline holds \\d+ of ${BASELINE_BUDGET} characters; this record needs \\d+ more`));
-    // a plain rule is not counted
+    // a plain rule stays out of stage 0, as written
     expect((await create(agent, "global", { type: "rule", summary: `Plain rules cost nothing ${k}`.padEnd(160, "q") })).status).toBe(201);
-    // the skill's description is what counts: a longer one than the room left is refused, and v1 stays the active version
-    const tooLong = await patch(agent, "global", v1, { body: `---\nname: ${name}\ndescription: old description ${"x".repeat(880)}\n---\nnew text` });
-    expect(tooLong.status).toBe(400);
-    expect(tooLong.body.error.message).toMatch(/^the baseline holds \d+ of 6000 characters/);
-    expect((await stored("global", v1))?.tags).toContain("status:active");
-    expect((await stored("global", v1))?.tags).not.toContain("status:previous");
-    expect(JSON.parse((await tool(agent, "skill", { name, wiki: "global" })).text)).toMatchObject({ version: 1, body: "old text" });
-    // one that fits (the same length as the old one) goes through
-    const fits = await patch(agent, "global", v1, { body: `---\nname: ${name}\ndescription: old descriptio2\n---\nnew text` });
-    expect(fits.status, JSON.stringify(fits.body)).toBe(200);
-    expect(fits.body.tags).toContain("stage:0");
+    // the skill's description may grow: the edit makes a longer one active
+    const longer = await patch(agent, "global", v1, { body: `---\nname: ${name}\ndescription: old description ${"x".repeat(880)}\n---\nnew text` });
+    expect(longer.status, JSON.stringify(longer.body)).toBe(200);
+    expect(longer.body.tags).toContain("stage:0");
   });
 });

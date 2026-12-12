@@ -129,29 +129,21 @@ def test_the_sweep_keeps_staged_ideas_and_decisions_for_disuse(g):
     assert not set(keep) & set(report.stale_memories)
 
 
-# --- the budget ----------------------------------------------------------------------------------
+# --- no size cap ---------------------------------------------------------------------------------
 
-def test_the_baseline_is_capped_and_the_refusal_names_the_current_size(g):
-    # only the one-line summary counts (a session start prints nothing else): 5900 characters over 37 rows
-    for i in range(36):
+def test_the_baseline_has_no_size_cap_on_any_edit(g):
+    # operator 2026-12-12: stage 0 always changes and expands; only the one-line summary is printed, and the delivery pages it
+    for i in range(80):
         db.add_row(g, "R", f"{i:02d}" + "a" * 158, "b" * 300, tags=["stage:0"], privileged=True)
-    db.add_row(g, "R", "z" * 140, "", tags=["stage:0"], privileged=True)  # 36 * 160 + 140 = 5900
-    assert stages.baseline_size(g) == 5900
-    with pytest.raises(db.LedgerError) as exc:
-        db.add_row(g, "R", "c" * 101, "", tags=["stage:0"], privileged=True)
-    assert "5900 of 6000" in str(exc.value)
-    r, _ = db.add_row(g, "R", "Tiny", "ok", tags=["stage:0"], privileged=True)  # 4 chars still fit
-    assert r
-    with pytest.raises(db.LedgerError):
-        db.update_row(g, r, summary="d" * 150, privileged=True)  # an edit may not overflow it either
-    db.update_row(g, r, body="d" * 50_000, privileged=True)  # a body, however large, costs nothing
-    assert stages.baseline_size(g) == 5904
+    assert stages.baseline_size(g) == 80 * 160 > 12000
+    r, _ = db.add_row(g, "R", "Tiny", "ok", tags=["stage:0"], privileged=True)
+    db.update_row(g, r, summary="d" * 5000, privileged=True)          # an edit may grow it too
     big, _ = db.add_row(g, "R", "Huge body", "e" * 50_000, tags=["stage:0"], privileged=True)
-    assert big and stages.baseline_size(g) == 5913
+    assert big and stages.baseline_size(g) == 80 * 160 + db.SUMMARY_MAX + 9
 
 
-def test_the_budget_constant_is_one_value():
-    assert db.BASELINE_BUDGET == 6000
+def test_there_is_no_budget_constant_left():
+    assert not hasattr(db, "BASELINE_BUDGET") and not hasattr(stages, "check_budget")
 
 
 # (a pulled record against the cap runs through the real sync in tests/test_central_review.py)
@@ -178,7 +170,7 @@ def test_stage_set_clear_list_pending(wikis, g, capsys):
     code, out, _ = cli(["list", "--json"], wikis, capsys)
     data = json.loads(out)
     assert [r["id"] for r in data["records"]] == [rule, agent]
-    assert data["baseline_used"] == sum(r["size"] for r in data["records"]) and data["baseline_budget"] == 6000
+    assert data["baseline_used"] == sum(r["size"] for r in data["records"]) and "baseline_budget" not in data
 
     cli(["set", rule, "4"], wikis, capsys)
     assert tags(g, rule) == {"stage:4"} and stages.baseline_ids(g) == [agent]

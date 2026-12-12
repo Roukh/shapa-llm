@@ -104,8 +104,8 @@ def save_row(root, scope: str, note_type: str, summary: str, body: str, tags, al
     document obeys the lean gate: one per *project* (see :func:`db.add_doc`).
     *privileged* is the local CLI: only it may store ``stage:0`` (anything else is
     stored as ``stage-proposed:0``), except that *agent* (the local MCP ``save``) keeps
-    ``stage:0`` on a new RULE, inside the baseline budget and the full personal-data
-    gate (T123). The learning loop's own tags are refused from every
+    ``stage:0`` on a new RULE, with the full personal-data gate and no size cap
+    (T123; operator 2026-12-12). The learning loop's own tags are refused from every
     caller (see :func:`db.check_row_tags`). A rule is ONE rule (:func:`db.check_atomic_rule`); a rule near
     an existing one is refused with the candidates (``{"error", "candidates"}``) unless it names what it
     *supersedes* (deleted once it is written, from any caller: only rules of the same wiki the new one shares words or a

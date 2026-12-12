@@ -13,7 +13,6 @@
 
 import { randomHex, type Device } from "./devices.js";
 import { fail } from "./errors.js";
-import { budgetProblem } from "./gates.js";
 import type { Patched } from "./ledger.js";
 import { piiGate } from "./piigate.js";
 import { AGENT_SOURCE_PREFIX, Invalid, SKILL_TAG, buildData, normTags, nowIso, oneLine, type Normalized, type PatchIn } from "./records.js";
@@ -102,10 +101,8 @@ export function agentEditSkill(repo: Repo, d: Device, wiki: string, rec: Stored,
     const saved = repo.save(wiki, next, d.name, null);
     return { record: toWire(saved), notice: `pending: ${reasons.join("; ")} (${name} v${version} is stored pending and v${head.version} stays active; the operator reviews it with \`shapa skill show ${name} --version ${version}\` and activates it with \`shapa skill activate ${name} ${version}\`)` };
   }
-  // The version it replaces steps aside first, so the baseline budget counts only the new description (an inactive version costs none).
+  // The version it replaces steps aside first, so only the new one is active.
   repo.save(wiki, { ...toNormalized(rec), tags: normTags(rec.tags.map((t) => (t === "status:active" ? "status:previous" : t))), updated: stampAfter(rec.updated) }, d.name, rec);
-  const over = budgetProblem(repo, wiki, next);
-  if (over) fail("invalid", over);
   const saved = repo.save(wiki, next, d.name, null);
   return { record: toWire(saved), notice: `${name} v${version} is now active; v${head.version} is previous (the operator rolls back with \`shapa skill activate ${name} ${head.version}\`)` };
 }

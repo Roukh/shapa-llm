@@ -269,18 +269,10 @@ def activate(conn, name: str, version: int | None = None) -> SkillVersion:
         target = next((v for v in vs if v.version == int(version)), None)
         if target is None:
             raise db.LedgerError(f"no version {version} of {name!r}")
-    from shapa import stages
-
     olds = [v for v in vs if v.status == "active" and v.doc_id != target.doc_id]
     stage = db.stage_of(db._tags_of(conn, target.doc_id))
     if stage is None and olds:  # the baseline survives an activation
         stage = db.stage_of(db._tags_of(conn, olds[-1].doc_id))
-    if stage == 0:  # refuse before changing anything
-        left = sum(stages.record_size(conn, i) for i in stages.baseline_ids(conn)
-                   if i not in {o.doc_id for o in olds} | {target.doc_id})
-        if left + len(target.description) > db.BASELINE_BUDGET:
-            raise db.LedgerError(f"activating {name} v{target.version} would take the baseline past "
-                                 f"{db.BASELINE_BUDGET} characters (`shapa stage list`)")
     for v in olds:
         _set_status(conn, v, "previous")
     if stage is not None and db.stage_of(db._tags_of(conn, target.doc_id)) is None:

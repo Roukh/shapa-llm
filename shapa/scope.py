@@ -950,7 +950,28 @@ def _todo(conn: sqlite3.Connection, session: str, scopes: Scopes) -> tuple[set[s
 
 
 def hook(data: dict) -> str:
-    """The hook's output for one PreToolUse or UserPromptSubmit payload (``""`` prints nothing): what the scopes this call makes
+    """The hook's output for one PreToolUse or UserPromptSubmit payload: the scoped load (:func:`scope_hook`), preceded by the next block
+    of stage-0 rules the session is still owed (``shapa.baseline``: a start or a reload can hold only one hook output of them, and the
+    rest is pushed here, once per session and again after a compaction). ``""`` prints nothing."""
+    out = scope_hook(data)
+    if not isinstance(data, dict) or str(data.get("hook_event_name") or "") not in ("PreToolUse", "UserPromptSubmit"):
+        return out
+    from shapa import baseline, hookcap
+
+    env = json.loads(out) if out else None
+    ctx = env["hookSpecificOutput"]["additionalContext"] if env else ""
+    # the push gets what the scoped load leaves of the hook cap, so the one context this call prints is never over it
+    pushed = baseline.push_for(data, hookcap.HOOK_CAP - len(ctx) - 1 if ctx else hookcap.HOOK_CAP)
+    if not pushed:
+        return out
+    if env is None:
+        return json.dumps({"hookSpecificOutput": {"hookEventName": str(data["hook_event_name"]), "additionalContext": pushed}}) + "\n"
+    env["hookSpecificOutput"]["additionalContext"] = pushed + "\n" + ctx
+    return json.dumps(env) + "\n"
+
+
+def scope_hook(data: dict) -> str:
+    """The scoped load for one PreToolUse or UserPromptSubmit payload (``""`` prints nothing): what the scopes this call makes
     active add that this session has not been given, as ``additionalContext``, in at most :data:`HOOK_BUDGET` characters (see
     :func:`fit`). The scope is read from the call itself and from the claimed job, never from the words of a prompt; nothing is
     allowed or denied. A record sent (``rec:`` mark) is never sent again, whatever scope names it. A scope is marked loaded

@@ -10,7 +10,11 @@
 //     cannot match once and write for days.
 //
 // The same row is the bot's freshness (J319): `stage0` is the digest of the stage-0 rules last handed to THIS session ('' = never), so
-// a call whose session holds an older digest (stage 0 changed, a new session, one past the idle limit) is owed the rules again; and
+// a call whose session holds an older digest (stage 0 changed, a new session, one past the idle limit) is owed the rules again. A stage 0
+// larger than one delivery is handed over by a CURSOR, not a list: `cursor` is the number of the last rule delivered (rules are read in
+// number order) and `drain` the digest the hand-over started under, so a stage 0 of any size is delivered in as many calls as its pages,
+// each rule once, with a row of constant size; if stage 0 changes while it is being handed over, the hand-over starts again from the first
+// rule (`drain` differs from the new digest). And
 // `scopes` are the `scope_load` calls the session made, which a re-delivery names so the bot redoes them. Like the match, both belong
 // to the authenticated device alone: nothing a request says reads or writes them.
 
@@ -37,19 +41,19 @@ export interface Session {
   stage0: string;
   /** The `scope_load` calls of this session, each as the JSON of its arguments (newest last, at most MAX_SCOPES). */
   scopes: string[];
-  /** The stage-0 rules (`wiki/id@rev`) already carried by deliveries that were cut, while `stage0` is not yet the current digest. */
-  carried: string[];
+  /** The number of the last stage-0 rule a delivery that did not hold them all carried (0: none), while `stage0` is not yet the current digest. */
+  cursor: number;
+  /** The stage-0 digest that cursor belongs to ('' = none): a cursor under another digest is void. */
+  drain: string;
 }
 
 /** What a delivery changed in a session's row: the values before (`was`) and after (`now`), so it can be taken back if the block it marked
  *  never reached the bot (J344). The session id is the server's own, so a mark can only ever act on the row it was made for. */
-export interface DeliveryMark { session: string; was: { stage0: string; carried: string[] }; now: { stage0: string; carried: string[] } }
+export interface DeliveryState { stage0: string; cursor: number; drain: string }
+export interface DeliveryMark { session: string; was: DeliveryState; now: DeliveryState }
 
 /** Distinct scope_load calls kept per session: bounded, so a bot that walks a whole tree cannot grow the row without limit. */
 export const MAX_SCOPES = 8;
-/** Stage-0 refs kept as carried: past the session start's own list maximum (instructions.ts `MEMPM_MAX.P`), so the row stays small. */
-const MAX_CARRIED = 130;
-
 type Row = Record<string, SqlStorageValue>;
 
 export class Sessions {
@@ -57,11 +61,11 @@ export class Sessions {
 
   /** The device's live session, or null (none, or idle past the limit). */
   live(device: string, now: number): Session | null {
-    const r: Row | undefined = this.sql.exec(`SELECT session, started, matched, last, stage0, scopes, carried FROM device_sessions WHERE device = ?`, device).toArray()[0];
+    const r: Row | undefined = this.sql.exec(`SELECT session, started, matched, last, stage0, scopes, cursor, drain FROM device_sessions WHERE device = ?`, device).toArray()[0];
     if (!r) return null;
     const s: Session = {
       id: String(r["session"]), started: Number(r["started"]), matched: Number(r["matched"]), last: Number(r["last"]), stage0: String(r["stage0"]),
-      scopes: JSON.parse(String(r["scopes"])) as string[], carried: JSON.parse(String(r["carried"])) as string[],
+      scopes: JSON.parse(String(r["scopes"])) as string[], cursor: Number(r["cursor"]), drain: String(r["drain"]),
     };
     return now - s.last > this.idleMs ? null : s;
   }
@@ -82,10 +86,10 @@ export class Sessions {
    *  that is still live carry over (a compaction loses the bot's context, not its work; a new task clears them, `forgetScopes`); those of
    *  one gone idle do not. */
   open(device: string, now: number): Session {
-    const s: Session = { id: randomHex(4), started: now, matched: 0, last: now, stage0: "", scopes: [], carried: [] };
+    const s: Session = { id: randomHex(4), started: now, matched: 0, last: now, stage0: "", scopes: [], cursor: 0, drain: "" };
     this.sql.exec(
       `INSERT INTO device_sessions (device, session, started, matched, last) VALUES (?, ?, ?, 0, ?)
-       ON CONFLICT (device) DO UPDATE SET session = excluded.session, started = excluded.started, matched = 0, last = excluded.last, stage0 = '', carried = '[]',
+       ON CONFLICT (device) DO UPDATE SET session = excluded.session, started = excluded.started, matched = 0, last = excluded.last, stage0 = '', cursor = 0, drain = '',
          scopes = CASE WHEN excluded.last - device_sessions.last > ? THEN '[]' ELSE device_sessions.scopes END`,
       device, s.id, now, now, this.idleMs,
     );
@@ -101,23 +105,37 @@ export class Sessions {
 
   /** All the stage-0 rules were handed to this session: remember which, so the next call owes nothing until they change. */
   delivered(device: string, digest: string): void {
-    this.sql.exec(`UPDATE device_sessions SET stage0 = ?, carried = '[]' WHERE device = ?`, digest, device);
+    this.sql.exec(`UPDATE device_sessions SET stage0 = ?, cursor = 0, drain = '' WHERE device = ?`, digest, device);
   }
 
-  /** A delivery that left stage-0 rules out: the session is NOT current. Remember the rules it carried (`wiki/id@rev`, the newest MAX_CARRIED),
-   *  so the next call offers only the rest. */
-  carriedSome(device: string, refs: string[]): void {
-    this.sql.exec(`UPDATE device_sessions SET carried = ? WHERE device = ?`, JSON.stringify(refs.slice(-MAX_CARRIED)), device);
+  /** A delivery that started after rule number `from` and left stage-0 rules out: the session is NOT current. Remember where it stopped (the
+   *  number of the last rule it carried, under the digest it was composed for), so the next call carries the rule after it. The cursor moves only
+   *  forward and only from where the hand-over stands: a delivery that starts past it (an asked page that skipped some) leaves it, since the
+   *  rules between were never carried; a start from the first rule (`from` 0) begins a hand-over under this digest. */
+  drained(device: string, digest: string, cursor: number, from: number): void {
+    this.sql.exec(
+      `UPDATE device_sessions SET
+         cursor = CASE WHEN drain = ?1 THEN (CASE WHEN ?3 <= cursor THEN MAX(cursor, ?2) ELSE cursor END) ELSE (CASE WHEN ?3 = 0 THEN ?2 ELSE 0 END) END,
+         drain = CASE WHEN drain = ?1 OR ?3 = 0 THEN ?1 ELSE drain END
+       WHERE device = ?4`,
+      digest, cursor, from, device,
+    );
+  }
+
+  /** The last page of a hand-over that continued from rule number `from`: stage 0 is complete only if the session stands exactly there under
+   *  this digest; an asked page that skipped some rules (`from` past the cursor) completes nothing. */
+  finish(device: string, digest: string, from: number): void {
+    this.sql.exec(`UPDATE device_sessions SET stage0 = ?1, cursor = 0, drain = '' WHERE device = ?3 AND drain = ?1 AND cursor >= ?2`, digest, from, device);
   }
 
   /** The row's freshness state: what `mark` compares and `undo` restores. */
-  private state(device: string): { stage0: string; carried: string[] } | null {
-    const r: Row | undefined = this.sql.exec(`SELECT stage0, carried FROM device_sessions WHERE device = ?`, device).toArray()[0];
-    return r ? { stage0: String(r["stage0"]), carried: JSON.parse(String(r["carried"])) as string[] } : null;
+  private state(device: string): DeliveryState | null {
+    const r: Row | undefined = this.sql.exec(`SELECT stage0, cursor, drain FROM device_sessions WHERE device = ?`, device).toArray()[0];
+    return r ? { stage0: String(r["stage0"]), cursor: Number(r["cursor"]), drain: String(r["drain"]) } : null;
   }
 
   /** The change a delivery just made to the row (`was` is the state before it), to hand back to `undo` if the block is dropped. */
-  mark(device: string, session: string, was: { stage0: string; carried: string[] }): DeliveryMark | null {
+  mark(device: string, session: string, was: DeliveryState): DeliveryMark | null {
     const now = this.state(device);
     return now ? { session, was, now } : null;
   }
@@ -126,8 +144,8 @@ export class Sessions {
    *  (a later delivery, a new session or a newer change is never undone). */
   undo(device: string, m: DeliveryMark): void {
     this.sql.exec(
-      `UPDATE device_sessions SET stage0 = ?, carried = ? WHERE device = ? AND session = ? AND stage0 = ? AND carried = ?`,
-      m.was.stage0, JSON.stringify(m.was.carried), device, m.session, m.now.stage0, JSON.stringify(m.now.carried),
+      `UPDATE device_sessions SET stage0 = ?, cursor = ?, drain = ? WHERE device = ? AND session = ? AND stage0 = ? AND cursor = ? AND drain = ?`,
+      m.was.stage0, m.was.cursor, m.was.drain, device, m.session, m.now.stage0, m.now.cursor, m.now.drain,
     );
   }
 

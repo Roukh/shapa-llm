@@ -183,8 +183,8 @@ commands:
                  drops a correction or removes a soft candidate; import FILE
                  --wiki KEY [--dry-run] [--json] curates a wiki's principles,
                  mistakes and memories from a JSON file in one transaction
-                 (operator only: validates first, global stages at stage 0
-                 within the 6,000-character baseline)
+                 (operator only: validates first, global principles are
+                 staged at stage 0)
   metrics [--since DATE] [--json] [--snapshot] [--all] [--repo KEY]
                  whether the wiki is working: fetch latency, corrections and
                  repeats per session, learned vs pending, skill use, feature
@@ -208,8 +208,8 @@ commands:
                  read it on the hosted store) and global_access (the highest
                  global stage it reads), in <repo wiki>/shapa.toml
   stage ...    which rules, memories and skills every session starts with:
-                 set ID N (0 = baseline, served in full, capped at 6,000
-                 characters; only this CLI sets it), clear, list, pending
+                 set ID N (0 = baseline, delivered in full to every
+                 session, no size cap), clear, list, pending
                  (records agents proposed for stage 0)
   workflow ...   checklists agents follow, as versioned records, global or per repo:
                  list [--role R] [--agent A] [--segment S], show NAME,

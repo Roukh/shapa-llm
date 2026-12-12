@@ -8,15 +8,10 @@
 // text ever serves, and an edit of a stored stage:0 record is refused.
 
 import type { Device } from "./devices.js";
-import { ACTIONS, ACTION_PREFIX, AGENT_PREFIX, FOLDER_PREFIX, Invalid, LIMITS, MAX_SCOPE_TAGS, ROLES, ROLE_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, TYPE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, cleanProject, normTags, type Kind, type Normalized } from "./records.js";
-import type { Repo, Stored } from "./repo.js";
-import { splitSkill } from "./skills.js";
+import { ACTIONS, ACTION_PREFIX, AGENT_PREFIX, FOLDER_PREFIX, Invalid, LIMITS, MAX_SCOPE_TAGS, ROLES, ROLE_PREFIX, SERIAL_PREFIX, SERVICE_PREFIX, TYPE_PREFIX, WORKFLOW_PREFIX, WORKFLOW_TAG, cleanProject, normTags, type Kind } from "./records.js";
 import {
   BASELINE_TAG, PROPOSED_PREFIX, PROPOSED_TAG, STAGE_MAX, STAGE_PREFIX, canonTag, hasBaseline, isLookalike, ownerOf, projectKeyOf,
 } from "./tags.js";
-
-/** The stage-0 set of the global wiki (a rule or memory: its one-line summary, the only text a session start prints; a skill: its description) is capped here, in characters. */
-export const BASELINE_BUDGET = 6000;
 
 export const BASELINE_EDIT_REFUSAL = "a stage:0 (baseline) record changes only from a device token with the delete scope, by sync (the operator's machine: `shapa stage`)";
 
@@ -168,8 +163,8 @@ export interface GateIn {
   privileged: boolean;
   /** The record's kind: a note's `stage:0` is an access marker, not the baseline, and is never gated here. */
   kind?: Kind;
-  /** An agent device (baseline reach) writes a rule: its `stage:0` is stored as written (the personal-data gate and the
-   *  baseline budget still apply to it, and `budgetProblem` is the caller's). Never true for a sync put. */
+  /** An agent device (baseline reach) writes a rule: its `stage:0` is stored as written (the personal-data gate still applies to it;
+   *  stage 0 has no size cap). Never true for a sync put. */
   agent?: boolean;
   /** A full agent device edits a stored stage-0 RULE (`reach.mayEditBaseline`): it keeps the tag `stage:0` and no other change of
    *  stage is made. Never true for a sync put. */
@@ -190,41 +185,6 @@ export function gateStage(g: GateIn): GateOut {
   if (g.agent && g.kind === "R") return { tags: [...g.next] };
   const tags = normTags([...g.next.filter((t) => t !== BASELINE_TAG), PROPOSED_TAG]);
   return { tags, notice: "stage:0 is the operator's: stored as stage-proposed:0 for review (the operator sets stage 0 with `shapa stage set`)" };
-}
-
-// --- the baseline budget -----------------------------------------------------------------------------
-
-const chars = (s: unknown): number => Array.from(String(s ?? "")).length;
-
-/** What a stage-0 record counts against the budget: a rule or memory its one-line summary (the session start never prints a body), an ACTIVE skill version its
- *  description (a pending or previous version is never printed, so it costs nothing). */
-export function baselineCost(kind: Kind, tags: readonly string[], data: Record<string, unknown>): number {
-  if (kind === "D" && tags.includes("skill")) return tags.includes("status:active") ? chars(splitSkill(String(data["body"] ?? "")).fields["description"]) : 0;
-  if (kind === "D" && tags.includes(WORKFLOW_TAG)) return tags.includes("status:active") ? chars(data["title"]) : 0; // a workflow counts its title
-  return chars(data["summary"]);
-}
-
-/** The refusal when putting `n` at stage 0 would take the global wiki's baseline past the budget, else null. `replaced` are the ids
- *  of the stage-0 rules the write retires (a supersede): they leave the baseline with it, so they do not count against it. */
-export function budgetProblem(repo: Repo, wiki: string, n: Normalized, replaced: readonly string[] = []): string | null {
-  if (wiki !== "global" || !hasBaseline(n.tags) || !stagedKind(n.kind, n.tags)) return null;
-  let held = 0;
-  for (const s of baselineSet(repo.raw, wiki)) {
-    if (s.uid === n.uid || s.id === n.id || replaced.includes(s.id)) continue;
-    held += baselineCost(s.kind, s.tags, s.data);
-  }
-  const need = baselineCost(n.kind, n.tags, n.data);
-  return held + need > BASELINE_BUDGET
-    ? `the baseline holds ${held} of ${BASELINE_BUDGET} characters; this record needs ${need} more (shorten it, or take a record out of stage 0 first)`
-    : null;
-}
-
-/** The live stage-0 records of a wiki (at most 2000: the budget keeps the set small). */
-export function baselineSet(repo: Repo, wiki: string): Stored[] {
-  const ids = repo.sql
-    .exec(`SELECT id FROM record_tags WHERE wiki = ? AND tag = ? AND kind != 'N' LIMIT 2000`, wiki, BASELINE_TAG) // a note's stage:0 is access, not baseline
-    .toArray().map((r) => r["id"] as string);
-  return ids.map((id) => repo.get(wiki, id)).filter((s): s is Stored => s !== null && !s.deleted);
 }
 
 export { ownerOf, projectKeyOf };

@@ -3,7 +3,6 @@
 
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { BASELINE_BUDGET } from "../src/gates.js";
 import { NOTE_ACCESS_KEY, migrate } from "../src/schema.js";
 import { OWNER, env, freshKey, get, mint, mintAll, put, rec, row, send, setup, sync, wiki } from "./helpers.js";
 import { sessionText, tool } from "./mcp-helpers.js";
@@ -73,7 +72,7 @@ describe("note access: what a baseline device reads", () => {
     const { token: op } = await setup();
     await wiki(op, "global", "global");
     const k = freshKey();
-    const big = "x".repeat(BASELINE_BUDGET + 500);
+    const big = "x".repeat(6500);
     expect((await create(op, "global", note(`arch/big-${k}.md`, { body: `NOTEMARK-${k} ${big}`, tags: ["stage:0"] }))).status).toBe(201);
     // the baseline still takes a stage-0 rule: the note's characters are no part of the budget
     const r = await sync(op, "global", { ops: [put(row("R9301", `S0-RULE-${k}`, { tags: ["stage:0"] }))] });

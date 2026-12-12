@@ -44,7 +44,7 @@ CLI::
 
     shapa learn pending [--json] [--session ID] [--limit N]
     shapa learn apply ISSUE --principle TEXT (--into R<n>|--into skill:NAME|--new|--supersedes R<n>)
-                      [--scope global|repo|skill:NAME] [--project KEY] [--distinct-from R<n>]
+                      [--scope global|repo|skill:NAME] [--project KEY] [--distinct-from R<n>] [--stage 0|none]
                       [--why TEXT] [--serves <key>/F<n>|northstar] [--wiki repo|global] [--session ID] [--json]
     shapa learn dismiss ISSUE [--wiki repo|global]      shapa learn merge SRC DST
     shapa learn split R<n> --into TEXT --into TEXT ...
@@ -64,7 +64,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from shapa import config, db, embed, metrics, skills, workflow
+from shapa import config, db, embed, injection, metrics, skills, workflow
 from shapa.ledger import CommandError, _subcommand_adder
 
 LEX_REPEAT, COS_REPEAT = 0.55, 0.85
@@ -188,9 +188,9 @@ _LABEL = re.compile(r"^(?:evidence|why|also)\s*:\s*", re.I)
 #: context, and that a skill version it files is only ever pending. The list is ``assets/injection-patterns.json``,
 #: shared with the hosted skill verifier (its `phrases`; `fragments` are this hint's alone); tests/test_parity.py
 #: holds the Worker's byte copy equal.
-INJECTION_PATH = Path(__file__).resolve().parent / "assets" / "injection-patterns.json"
-INJECTION: dict = json.loads(INJECTION_PATH.read_text(encoding="utf-8"))
-_HINT = re.compile("|".join(f"(?:{e['re']})" for part in ("phrases", "fragments") for e in INJECTION[part]), re.I)
+INJECTION_PATH = injection.PATH
+INJECTION: dict = injection.DATA
+_HINT = injection.HINT
 
 
 def inert(text: str) -> str:
@@ -1124,10 +1124,15 @@ def _parse_into(into: str | None, ss: list[Scope]) -> tuple[str | None, str | No
 def apply(cwd, issue_id: str, principle: str, *, scope: str = "global", into: str | None = None,
           new: bool = False, why: str = "", serves: str | None = None, wiki: str | None = None,
           distinct_from=(), supersedes=(), project: str | None = None, session: str = "",
-          now: datetime | None = None, embedder="auto") -> dict:
+          stage: str | int | None = None, now: datetime | None = None, embedder="auto") -> dict:
     """Record the principle correction *issue_id* implies. A principle is ONE imperative sentence (one rule
     per object); it is dated, and the newer of two that conflict wins: *supersedes* names the rules it
-    replaces, which are deleted once it is written (their text stays in its evidence)."""
+    replaces, which are deleted once it is written (their text stays in its evidence).
+
+    *stage* is the agent's choice of where the principle goes (operator, 2026-12-12: stage 0 has no size cap, and the agent that files a
+    rule decides its stage): ``0`` puts it in the baseline every session receives (the global wiki only; the personal-data gate applies),
+    ``none`` leaves it on demand. Left out, a NEW global principle about language, answers or operations (``classify.score_standing``:
+    the classifier's own method, never a guess) lands at stage 0 and any other stays on demand. The result says ``stage``."""
     now = now or datetime.now(timezone.utc)
     emb = _embedder(embedder)
     ss = scopes(cwd)
@@ -1142,6 +1147,8 @@ def apply(cwd, issue_id: str, principle: str, *, scope: str = "global", into: st
         pkey = str(project).strip()
         db.check_project_tags([db.PROJECT_PREFIX + pkey])
     db.check_atomic_rule(str(principle or ""), str(why or ""), what="a principle")
+    if stage is not None and str(stage).strip().lower() not in ("0", "none"):
+        raise db.LedgerError("--stage is 0 (the baseline every session receives) or none (on demand)")
     home, row = None, None
     for s in (x for x in ss if wiki in (None, x.label)):
         c = s.conn()
@@ -1188,9 +1195,15 @@ def apply(cwd, issue_id: str, principle: str, *, scope: str = "global", into: st
         why = flatten(why, 240) if why else ""
         serve = resolve_serves(hconn, serves, home.key, home.label)
         text = inert(issue_text(row))
+        explicit0 = stage is not None and str(stage).strip() == "0"
+        if explicit0 and (target.label != "global" or skill_name is not None):
+            raise db.LedgerError("stage 0 is the global wiki's baseline: file the principle in the global wiki (--scope global), or leave --stage out")
+        if explicit0 and injection.phrase(principle):
+            raise db.LedgerError(db.STAGE0_INSTRUCTION_REFUSAL)
         res = _apply_rule(ss, target, home, row, principle, text, why, serve, rule_id, new, skill_name, now, emb,
                          list(distinct_from or ()), supersedes=list(supersedes or ()), project=pkey)
         res["warnings"] = warnings
+        res["stage"] = _place_stage(target, res, principle, stage, skill_name, warnings)
         res["scope"] = skill_name if skill_name else target.label
         group = [row.id]
         for (gid,) in hconn.execute("SELECT t.id FROM tags t WHERE t.tag = ?", (f"repeat-of:{row.id}",)).fetchall():
@@ -1209,6 +1222,37 @@ def apply(cwd, issue_id: str, principle: str, *, scope: str = "global", into: st
         return res
     finally:
         hconn.close()
+
+
+def _place_stage(target: Scope, res: dict, principle: str, stage, skill_name, warnings: list[str]) -> int | None:
+    """Put the principle *res* wrote at stage 0 when the agent chose it, or (no choice) when it is new, global and about language,
+    answers or operations. The principle is written already: a refusal of the stage (the personal-data gate) is a warning, never an
+    error, and the principle stays on demand. Returns the stage it ended at (0) or None."""
+    choice = None if stage is None else str(stage).strip().lower()
+    if choice == "none":
+        return None
+    if choice is None:
+        from shapa import classify
+
+        if target.label != "global" or skill_name is not None or res.get("action") != "created":
+            return None
+        if classify.score_standing(principle, vectors=False)[0] is None:
+            return None
+        if injection.phrase(principle):
+            warnings.append("stage 0 was not chosen: " + db.STAGE0_INSTRUCTION_REFUSAL + "; the principle is filed on demand")
+            return None
+    conn = target.conn()
+    try:
+        if f"{db.STAGE_PREFIX}0" in _tags(conn, res["target"]):
+            return 0
+        try:
+            db.retag(conn, res["target"], add=[f"{db.STAGE_PREFIX}0"], privileged=True)
+        except db.LedgerError as exc:
+            warnings.append(f"stage 0 was refused ({str(exc)[:160]}): the principle is filed on demand")
+            return None
+        return 0
+    finally:
+        conn.close()
 
 
 def _forget_mirrors(ss: list[Scope], home: Scope, ids: list[str]) -> None:
@@ -1947,6 +1991,10 @@ def run_learn(argv: list[str]) -> int:
                          "stays in the evidence)")
     ap.add_argument("--project", default=None, metavar="KEY",
                     help="a subproject principle: tag project:KEY (in a repo wiki)")
+    ap.add_argument("--stage", choices=["0", "none"], default=None,
+                    help="where the principle goes: 0 = the baseline every session receives (no size cap; choose it for a rule about "
+                         "language, answers or how you work), none = on demand. Left out: a new global principle about language, "
+                         "answers or operations goes to 0")
     ap.add_argument("--serves", default=None, help="<wiki key>/F<n> or northstar (default: the claimed fire)")
     ap.add_argument("--wiki", choices=["repo", "global"], default=None, help="the wiki holding the issue")
     ap.add_argument("--session", default="")
@@ -2029,7 +2077,7 @@ def run_learn(argv: list[str]) -> int:
         try:
             res = apply(args.cwd, args.issue, args.principle, scope=args.scope, why=args.why, into=args.into,
                         new=args.new, serves=args.serves, wiki=args.wiki, session=args.session,
-                        distinct_from=args.distinct_from, supersedes=args.supersedes, project=args.project)
+                        distinct_from=args.distinct_from, supersedes=args.supersedes, project=args.project, stage=args.stage)
         except ChooseError as exc:
             if args.json:
                 print(json.dumps({"error": "choose", "candidates": exc.candidates, "message": str(exc)}, sort_keys=True))
@@ -2042,7 +2090,10 @@ def run_learn(argv: list[str]) -> int:
         else:
             print(f"{res['issue']} learned: {res['action']} {res['target']} [{res['wiki']}], serves {res['serves']}"
                   + (f"; conflicts {', '.join(res['conflicts'])}" if res.get("conflicts") else "")
-                  + (f"; superseded {', '.join(res['superseded'])}" if res.get("superseded") else ""))
+                  + (f"; superseded {', '.join(res['superseded'])}" if res.get("superseded") else "")
+                  + ("; at stage 0 (every session receives it)" if res.get("stage") == 0 else ""))
+            for w in res.get("warnings") or []:
+                print(f"warning: {w}")
         return 0
     if args.cmd == "dismiss":
         res = dismiss(args.cwd, args.issue, args.wiki)

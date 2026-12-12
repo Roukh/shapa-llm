@@ -125,11 +125,16 @@ operator's overall task (`human_task` or `agent_task`), standing alone.
   tasks too (one of that repo's), but the session start dispatches the global
   ones only.
 - Stages: the tag `stage:N` (one digit, one per record) on a rule, memory or
-  skill version. `stage:0` is the baseline, served at every session start as
-  one-line summaries within 6,000 characters. Only `shapa stage set|clear|list|pending` at
-  the terminal sets it; an agent that asks for `stage:0` leaves a
-  `stage-proposed:0` tag, and the operator reviews it with `shapa stage
-  pending`. `shapa bootstrap --stage N` prints stages up to N.
+  skill version. `stage:0` is the baseline: every session receives all of it as
+  one-line summaries, with no size cap (a start prints what one hook output
+  holds and a hook pushes the rest on the next calls). The agent that files a
+  RULE decides its stage: choose stage 0 for a rule about language, answers or
+  how you work (`shapa learn apply --stage 0`, `shapa save --tags stage:0`, the
+  MCP `save` with `tags: ["stage:0"]`); a request for `stage:0` on any other
+  record leaves a `stage-proposed:0` tag, and the operator reviews it with
+  `shapa stage pending` and sets it with `shapa stage set|clear|list`.
+  `shapa classify` promotes the stored rules about language, answers or
+  operations. `shapa bootstrap --stage N` prints stages up to N.
 - A skill a repo needs everywhere moves to the global wiki with
   `shapa skill uproot NAME` (run in the repo); `shapa skill list` names where
   each skill lives and flags a repo skill that shadows a global one.

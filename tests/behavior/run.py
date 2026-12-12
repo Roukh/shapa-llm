@@ -12,6 +12,7 @@
                                                                       # through the proxy (two blank sessions per run)
     python3 -m tests.behavior.run t7 | replay-t7 [--runs 3 --require-identical] [--code DIR]   # F45: scopes, skills, update
     python3 -m tests.behavior.run replay-s1 [--runs 3 --require-identical] [--code DIR]   # F46: orchestrator and subagent starts, the guard
+    python3 -m tests.behavior.run replay-s0 [--runs 3 --require-identical] [--code DIR]   # J354: stage 0 has no cap: classify, the push, a compaction, a subagent
     python3 -m tests.behavior.run j276 | replay-j276 [--runs 3 --require-identical] [--code DIR]   # F45: T7 plus a service entry loads its full set
     python3 -m tests.behavior.run j321 | replay-j321 [--runs 3 --require-identical] [--code DIR]   # F45: orchestrator plus two subagents
     python3 -m tests.behavior.run j342 | replay-j342 [--runs 3 --require-identical] [--code DIR]   # F45: a hosted bot that compresses
@@ -1018,6 +1019,11 @@ def cmd_replay_s1(args) -> int:
     return s1.replay(args, new_sandbox, record)
 
 
+def cmd_replay_s0(args) -> int:
+    from . import s0
+    return s0.replay(args, new_sandbox, record)
+
+
 def cmd_replay_c1(args) -> int:
     from . import c1
     return c1.replay(args, new_sandbox, record)
@@ -1107,7 +1113,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tests.behavior.run")
     ap.add_argument("cmd", choices=["check", "t1", "t2", "t3", "t4", "t6", "t7", "c1", "g1", "p1", "e1", "d1", "f1", "h1",
                                     "report", "regrade-t1", "regrade-t3", "replay-t1", "replay-t6", "replay-t7", "replay-c1",
-                                    "replay-g1", "replay-p1", "replay-e1", "replay-f1", "replay-h1", "replay-s1", "manual-prepare",
+                                    "replay-g1", "replay-p1", "replay-e1", "replay-f1", "replay-h1", "replay-s1", "replay-s0", "manual-prepare",
                                     "manual-mid", "manual-grade", "replay-j276", "j276", "replay-j321", "j321", "replay-j342", "j342",
                                     "f45-live", "j342-serve", "manual-push"])
     ap.add_argument("--runs", type=int, default=1, help="repeat the test this many times, each in a fresh sandbox")
@@ -1130,11 +1136,11 @@ def main(argv=None) -> int:
     ap.add_argument("--log-shapa", action="store_true", help="file each run in this repo's wiki")
     ap.add_argument("--keep", action="store_true", help="keep the sandbox directory")
     ap.add_argument("--suffix", default="", help="appended to every result label (keeps an earlier run's files)")
-    ap.add_argument("--code", help="replay-t7, replay-s1, replay-j276, replay-j321, replay-j342: run every replayed command from this source tree (a clean extract of a commit)")
+    ap.add_argument("--code", help="replay-t7, replay-s1, replay-s0, replay-j276, replay-j321, replay-j342: run every replayed command from this source tree (a clean extract of a commit)")
     ap.add_argument("--url", help="manual-grade grok-bots, j342: the hosted Worker URL (default: read from the evidence files)")
     args = ap.parse_args(argv)
     fn = {"check": cmd_check, "t1": cmd_t1, "t2": cmd_t2, "t3": cmd_t3, "t4": cmd_t4, "t6": cmd_t6, "g1": cmd_g1,
-          "p1": cmd_p1, "e1": cmd_e1, "d1": cmd_d1, "t7": cmd_t7, "replay-t7": cmd_replay_t7, "replay-s1": cmd_replay_s1, "c1": cmd_c1, "replay-c1": cmd_replay_c1,
+          "p1": cmd_p1, "e1": cmd_e1, "d1": cmd_d1, "t7": cmd_t7, "replay-t7": cmd_replay_t7, "replay-s1": cmd_replay_s1, "replay-s0": cmd_replay_s0, "c1": cmd_c1, "replay-c1": cmd_replay_c1,
           "report": cmd_report, "regrade-t1": cmd_regrade_t1, "regrade-t3": cmd_regrade_t3,
           "replay-t1": cmd_replay_t1, "replay-t6": cmd_replay_t6, "replay-g1": cmd_replay_g1, "replay-p1": cmd_replay_p1,
           "replay-e1": cmd_replay_e1, "f1": cmd_f1, "replay-f1": cmd_replay_f1, "h1": cmd_h1, "replay-h1": cmd_replay_h1,

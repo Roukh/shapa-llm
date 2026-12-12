@@ -150,8 +150,9 @@ _MEMORY_COUNTS: dict[str, int] = {}
 
 #: The P entries the last focused build printed, as ``(wiki, id, text)`` in print order: the stage-0 rules, the only
 #: rules a session start or a reload carries. ``head`` and ``base`` count them (equal): ``shapa.reload`` logs them with
-#: their revs and compares their digest to tell a rule changed.
-_LOADED: dict = {"p": [], "head": 0, "base": 0}
+#: their revs and compares their digest to tell a rule changed. ``all`` is EVERY stage-0 rule, printed or not (what the
+#: digest covers, and what ``shapa.baseline`` pushes the rest of).
+_LOADED: dict = {"p": [], "head": 0, "base": 0, "all": []}
 
 
 def _learning_off() -> bool:
@@ -264,7 +265,8 @@ def render_agents_md(
     Returns ``""`` under the same "nothing to show" conditions as
     :func:`build_context` (no wiki reachable, or every root empty).
     """
-    text = build_context(start=start, roots=roots, budget=budget, full=full, stage=stage)
+    # no hook pushes into a file: every stage-0 rule goes in it, whatever the size
+    text = build_context(start=start, roots=roots, budget=max(budget, FILE_BUDGET), full=full, stage=stage, hook_cap=FILE_BUDGET + 200)
     if not text:
         return ""
     return (
@@ -273,6 +275,10 @@ def render_agents_md(
     )
 
 
+#: The most characters of the "wiki is behind" line a session start carries (several wikis behind make it long).
+NOTICE_MAX = 1000
+#: The characters of a session start written to a file a harness without hooks includes (``--format agents-md``): no hook cap applies.
+FILE_BUDGET = 1_000_000
 #: Candidates named on the unset-fire hint of a repo wiki.
 CANDIDATES_SHOWN = 3
 
@@ -321,7 +327,8 @@ SCOPE_NOTE = ("SCOPED LOAD: only the stage-0 rules are above. The other rules, m
 UNSCOPED_NOTE = ("UNSCOPED: {n} rules, memories, skills and workflows carry no action, service or folder tag, so no scoped load "
                  "brings them: list them with `scope_load` {{unscoped: true}} (shapa scope load --unscoped); `shapa update` files them (it runs `shapa classify`, which tags them).")
 WRITE_BACK = ("WRITE BACK: `shapa save --type decision|idea|memory|rule|issue|human_task|agent_task "
-              "--summary TEXT [--body TEXT] [--project KEY]` (MCP: `save`).")
+              "--summary TEXT [--body TEXT] [--project KEY]` (MCP: `save`). A rule about language, answers or how you work "
+              "gets stage 0, which every session receives: `--tags stage:0`, `shapa learn apply --stage 0`.")
 #: The first line of a reload (``shapa.reload``): why the rules are printed again. The Worker prints the same
 #: sentence for ``session_start`` with ``reload`` (``RELOAD_HEAD`` in hosted/src/instructions.ts; tests/test_parity.py).
 RELOAD_HEAD = ("RELOAD ({trigger}): the standing rules and focus below are loaded again because your context changed; "
@@ -357,19 +364,39 @@ def mempm_json(mem: dict) -> str:
 #: The line a cut prints, so a cut is never silent: the counts left out and the calls that load them. The count
 #: phrases are read back by ``hookcap`` (:func:`parse_cut`), so a trim after the build adds to them.
 MEMPM_CUT = "MEMPM CUT: left out "
-#: What a reload says when the stage-0 rules it carries do not all fit its lean budget (J319): the rest follows on the next call, named
-#: by the last rule this page carried. The Worker's `session_start` says the same (`instructions.MEMPM_MORE`; tests/test_parity.py).
+#: What a start or a reload says when the stage-0 rules it carries do not all fit one output (the hook's cap): the rest is PUSHED on the
+#: next calls (``shapa.baseline``, the Worker's owed delivery), so the line asks the agent for nothing. The Worker's `session_start` says
+#: the same (`instructions.MEMPM_MORE`, `MORE_FOLLOWS`; tests/test_parity.py).
 MEMPM_MORE = "MEMPM MORE: "
+#: The line of a start, a compaction reload or a subagent's reload that leaves stage-0 rules for the next output: a harness with the shapa
+#: hook (Claude Code, Cursor) is sent them with its next prompts and tool calls; any other (Codex, Gemini, OpenCode) reads the next page
+#: with the MCP tool ``reload`` and the cursor named here. It never says the rest "follows unasked": where no hook pushes it, it does not.
+MORE_PUSHED = ("{n} more stage-0 rule{s} follow: the shapa hook sends them with your next prompts and tool calls; where your harness has no "
+               "such hook, load the next page with the MCP tool `reload` {{after: \"{after}\"}} (shapa reload show --after {after}).")
+#: The line of a page read on request (the MCP tool ``reload``, ``shapa reload show``): no hook is involved, the call is named.
+MORE_PULL = ("{n} more stage-0 rule{s}: load the next page with the MCP tool `reload` {{after: \"{after}\"}} "
+             "(shapa reload show --after {after}).")
 #: The rule ids a reload cursor may name.
 AFTER_RE = re.compile(r"R\d{1,9}")
-#: The room a reload keeps free for its MORE line (the call it names is the longest line the reload adds).
+#: The room a start or a reload keeps free for its MORE line.
 MORE_ROOM = 320
 
 
-def more_note(rest: int, after: str) -> str:
-    """The line that names the call loading the stage-0 rules a reload left for the next page: *rest* of them, after rule *after*."""
-    return (f"{MEMPM_MORE}{rest} more rule{'s' if rest != 1 else ''} (P) of the stage-0 rules; load the next: "
-            f"`shapa reload show --after {after}` (MCP `reload` {{after: \"{after}\"}}).")
+def more_note(rest: int, after: str, pull: bool = False) -> str:
+    """The line that says *rest* stage-0 rules are left after rule *after*: pushed by the hook, or (*pull*) read with the named call."""
+    return MEMPM_MORE + (MORE_PULL if pull else MORE_PUSHED).format(n=rest, s="s" if rest != 1 else "", after=after)
+
+
+def printed_p(text: str) -> int | None:
+    """How many P entries the mempm block of *text* (a session start as it is printed) holds, or None when the text has no readable block."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines[:-1]):
+        if line.startswith("MEMPM (") and lines[i + 1].startswith('{"P":'):
+            try:
+                return len(json.loads(lines[i + 1])["P"])
+            except (ValueError, KeyError, TypeError):
+                return None
+    return None
 _CUT_WORDS = {"P": "rules", "X": "mistakes", "M": "memories"}
 _CUT_CALLS = {"P": "`shapa row list R`", "X": "`shapa row list I`", "M": "`shapa row list M`"}
 _CUT_COUNT = re.compile(r"(\d{1,6}) (?:rules|mistakes|memories) \(([PXM])\)")
@@ -475,18 +502,19 @@ def _sync_line() -> str:
         return ""
 
 
-def build_mempm(global_conn, stage: int, limit: int | None = None, reload: bool = False) -> dict:
+def build_mempm(global_conn, stage: int, limit: int | None = None, reload: bool = False, max_p: int | None = None) -> dict:
     """The rules and memories of a session start.
 
     A session start loads the stage-0 rules, ALL of them (operator, 2026-12-11, shapa M68, J275), and the stage-0
-    memories: the 6,000-character baseline budget keeps them small, and what the list's maximum or the hook cap leaves
-    out is counted, so the cut note names it. Every other rule (principles, the repo's, the project's, staged, the
+    memories: stage 0 has no size cap, and what the list's maximum or the hook cap leaves
+    out is counted, said in the ``MEMPM MORE`` line and pushed on the next calls (``shapa.baseline``). Every other rule (principles, the repo's, the project's, staged, the
     rest of the global wiki) and every mistake is left to the on-demand loads: the session text does not carry them.
 
     *reload* builds the lean set a reload brings back: the stage-0 rules alone, no memories. Every other record reaches the
     agent through the scoped load (``shapa.scope``), which a compaction re-arms (``reload.note_compact``).
 
-    *global_conn* is the global wiki's connection (or None). *limit* is the repo's ``global_access``.
+    *global_conn* is the global wiki's connection (or None). *limit* is the repo's ``global_access``. *max_p* is the most P entries
+    one output lists (:data:`MEMPM_MAX` by default; a file no hook feeds lists them all).
     Returns the mempm (``{"P": [[id, date, text]], "X": ..., "M": ...}``).
 
     M: the global wiki's memories up to *stage* (stage 0 by default). X stays empty at session start. One masked
@@ -496,12 +524,14 @@ def build_mempm(global_conn, stage: int, limit: int | None = None, reload: bool 
     over = {k: 0 for k in MEMPM_KEYS}  # entries the per-key maximum refused: a cut too, reported as one
     mem["cut"] = over
     mem["src"] = []                    # (wiki, id) of each P entry, parallel to P; never printed
+    mem["all"] = []                    # (wiki, id, text) of EVERY stage-0 rule: the list the cap on P cannot shorten
     seen: set = set()
+    maxes = {**MEMPM_MAX, "P": MEMPM_MAX["P"] if max_p is None else max_p}
 
     def put(key: str, ident, rid: str, day: str, text: str) -> bool:
         if (key, ident) in seen or not text:
             return False
-        if len(mem[key]) >= MEMPM_MAX[key]:
+        if len(mem[key]) >= maxes[key]:
             over[key] += 1
             seen.add((key, ident))
             return False
@@ -513,7 +543,8 @@ def build_mempm(global_conn, stage: int, limit: int | None = None, reload: bool 
 
     def rule(wiki: str, row: tuple) -> None:
         rid, summary, created, updated, source = row  # a rule an agent wrote opens with its label, so the cut never hides who
-        if len(mem["P"]) >= MEMPM_MAX["P"]:  # the list is full: counted by the cut note, and no line is built for it
+        mem["all"].append((wiki, rid, _mask(agent_label(source) + summary, db.SUMMARY_MAX)))
+        if len(mem["P"]) >= maxes["P"]:  # the list is full: the rest is pushed on the next calls, and no line is built for it
             if ("P", (wiki, rid)) not in seen:
                 seen.add(("P", (wiki, rid)))
                 over["P"] += 1
@@ -535,7 +566,7 @@ LEVEL_NAMES, LEVEL_POINTER = 2, 3
 
 
 def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stage: int = 0,
-                  reload: str = "", skills: list[str] | None = None) -> str:
+                  reload: str = "", skills: list[str] | None = None, hook_cap: int | None = None, pull: bool = False) -> str:
     """The default session start: the precedence sentence, each wiki scope's northstar, then its (up to
     three) fires, one line each, then the mempm block (the stage-0 rules, all of them, and the stage-0 memories
     as compact JSON: id, date and one masked line, never a body; every other rule loads on demand), the line
@@ -554,8 +585,8 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
     ``SKILLS`` line when *skills* names some. A cut is still said by the ``MEMPM CUT`` line."""
     from shapa.hookcap import HOOK_CAP
 
-    budget = min(budget, HOOK_CAP - 200)
-    _LOADED.update(p=[], head=0, base=0)
+    budget = min(budget, (HOOK_CAP if hook_cap is None else hook_cap) - 200)
+    _LOADED.update(p=[], head=0, base=0, all=[])
     directive = [] if reload else _directive(wiki_roots)
     norths: list[str] = []
     groups: list[tuple[str, list[dict]]] = []  # (wiki label, fires)
@@ -650,7 +681,8 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
                 if not keep:
                     conn.close()
         try:
-            mem = build_mempm(global_conn, max(0, min(db.STAGE_MAX, int(stage))), limit, reload=bool(reload))
+            mem = build_mempm(global_conn, max(0, min(db.STAGE_MAX, int(stage))), limit, reload=bool(reload),
+                              max_p=10 ** 9 if hook_cap is not None and hook_cap > HOOK_CAP else None)
         except Exception:
             mem = {k: [] for k in MEMPM_KEYS}  # never block session start
         try:
@@ -704,15 +736,17 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
     where = [_clip(hier, 300)] if hier else []   # after the fires, before the mempm
     fixed = len("\n".join([*top, *fire_lines, *where, *tail])) + 2
     room = max(0, budget - fixed)
-    # A reload never cuts its stage-0 rules: what does not fit goes on the next page (`reload.more`), named by a MORE line.
-    paged = bool(reload) and has_mem
-    block, note, kept = mempm_section(mem, min(room, int(budget * MEMPM_SHARE)) - (MORE_ROOM if paged else 0)) if has_mem else ("", "", {})
-    if paged and kept.get("P", 0) < len(mem["P"]):
-        left = len(mem["P"]) - kept.get("P", 0)
-        over = (mem.get("cut") or {}).get("P", 0)
-        last = mem["P"][kept["P"] - 1][0] if kept.get("P") else "R0"
-        note = "\n".join(x for x in (cut_note({"P": over}) if over else "", more_note(left, last)) if x)
+    # A start or a reload never cuts its stage-0 rules: what does not fit one output is pushed on the next calls (``shapa.baseline``),
+    # and a MORE line says so. Only memories and mistakes are cut, and counted.
+    block, note, kept = mempm_section(mem, min(room, int(budget * MEMPM_SHARE)) - MORE_ROOM) if has_mem else ("", "", {})
+    total_p = len(mem.get("all") or mem["P"])
+    left_p = total_p - kept.get("P", 0)
+    if has_mem and left_p > 0:
+        cut_xm = {k: len(mem[k]) - kept.get(k, 0) + int((mem.get("cut") or {}).get(k, 0)) for k in ("X", "M")}
+        last = mem["P"][kept["P"] - 1][0] if kept.get("P") else "R0"   # the cursor: the last rule this output printed
+        note = "\n".join(x for x in (cut_note({"P": 0, **cut_xm}), more_note(left_p, last, pull)) if x)
     room -= (len(block) + 1 if block else 0) + (len(note) + 1 if note else 0)
+    _LOADED["all"] = list(mem.get("all") or [])
     if block:
         shown = list(zip(mem["src"], (e[2] for e in mem["P"])))[:kept["P"]]
         _LOADED.update(p=[(w, i, t) for (w, i), t in shown], head=min(mem.get("head", 0), kept["P"]), base=min(mem.get("base", 0), kept["P"]))
@@ -749,9 +783,9 @@ def build_focused(wiki_roots: list[WikiRoot], budget: int = DEFAULT_BUDGET, stag
 
 
 def build_reload_more(wiki_roots: list[WikiRoot], after: str, trigger: str, budget: int) -> tuple[str, list[tuple[str, str, str]]]:
-    """The stage-0 rules after rule *after*, as the next page of a reload whose first page ended there (its MORE line names the call):
-    ``(text, [(wiki, id, text)] printed)``. The rules a page carries fit *budget* characters; when more follow, the page ends with
-    its own MORE line, so a baseline of any size is delivered whole in as many pages as it takes. ``""`` when nothing follows."""
+    """The stage-0 rules after rule *after*, as a page read on request (the hook pushes the same pages unasked): ``(text,
+    [(wiki, id, text)] printed)``. The rules a page carries fit *budget* characters; when more follow, the page ends with its own MORE
+    line, so a baseline of any size is delivered whole in as many pages as it takes. ``""`` when nothing follows."""
     if not AFTER_RE.fullmatch(after or ""):
         raise ValueError("after names a rule id such as R12")
     ordered = sorted((wr for wr in wiki_roots if wr.kind in ("global", "repo")), key=lambda wr: wr.kind != "global")
@@ -760,7 +794,7 @@ def build_reload_more(wiki_roots: list[WikiRoot], after: str, trigger: str, budg
     limit = hierarchy.global_access(repo_wr.path) if repo_wr else None
     conn = db.connect(global_wr.path, busy_ms=SESSION_BUSY_MS) if global_wr is not None and db.exists(global_wr.path) else None
     try:
-        mem = build_mempm(conn, 0, limit, reload=True)
+        mem = build_mempm(conn, 0, limit, reload=True, max_p=10 ** 9)
     finally:
         if conn is not None:
             conn.close()
@@ -778,7 +812,7 @@ def build_reload_more(wiki_roots: list[WikiRoot], after: str, trigger: str, budg
         taken = 1
     left = len(entries) - taken
     over = (mem.get("cut") or {}).get("P", 0)
-    parts = [lead, block, more_note(left, entries[taken - 1][0]) if left else (cut_note({"P": over}) if over else "")]
+    parts = [lead, block, more_note(left, entries[taken - 1][0], pull=True) if left else (cut_note({"P": over}) if over else "")]
     shown = [(w, i, e[2]) for (w, i), e in zip(src[:taken], entries[:taken])]
     return "\n\n".join(p for p in parts if p), shown
 
@@ -789,6 +823,7 @@ def build_context(
     budget: int = DEFAULT_BUDGET,
     full: bool = False,
     stage: int = 0,
+    hook_cap: int | None = None,
 ) -> str:
     """Render the SessionStart context block for the wikis in scope, or
     ``""`` when there is nothing to show (no wiki reachable, or every root
@@ -801,7 +836,7 @@ def build_context(
     if not wiki_roots:
         return ""
     if not full:
-        return build_focused(wiki_roots, budget, max(0, min(db.STAGE_MAX, int(stage))))
+        return build_focused(wiki_roots, budget, max(0, min(db.STAGE_MAX, int(stage))), hook_cap=hook_cap)
 
     directive = _directive(wiki_roots)
     per_root = {root: _load_root(root) for root in wiki_roots}
@@ -944,6 +979,17 @@ def main(argv: list[str] | None = None) -> None:
     except Exception:
         roots = []
 
+    # One line when the global or cwd wiki's format marker is behind this shapa (shapa-backend-spec.md section 11) - marker-only, so it
+    # stays cheap. It is known BEFORE the build, so the build leaves room for it: a line added after the build must never push a stage-0
+    # rule over the hook cap, where the wrapper would cut it after the session had been told it was delivered.
+    try:
+        notice = registry.behind_notice(roots)
+    except Exception:
+        notice = ""
+    if len(notice) > NOTICE_MAX:
+        notice = notice[:NOTICE_MAX - 1] + "…"
+    from shapa import hookcap
+
     t0 = time.perf_counter()
     text = ""
     if source == "compact" and not args.full and os.environ.get("SHAPA_RELOAD") != "0":
@@ -956,19 +1002,20 @@ def main(argv: list[str] | None = None) -> None:
     reloaded = bool(text)
     if not text:
         try:
-            text = build_context(start=start, budget=args.budget, full=args.full, stage=args.stage)
+            # the focused start (the default) leaves room for the notice; the old overview (--full) keeps the budget it was asked for
+            room = args.budget if args.full else min(args.budget, hookcap.HOOK_CAP - 200 - (len(notice) + 1 if notice else 0))
+            text = build_context(start=start, budget=room, full=args.full, stage=args.stage)
         except Exception:
             text = ""  # never block session start
     elapsed_ms = (time.perf_counter() - t0) * 1000
 
-    # One line when the global or cwd wiki's format marker is behind this
-    # shapa (shapa-backend-spec.md §11) - marker-only, so it stays cheap.
-    try:
-        notice = registry.behind_notice(roots)
-    except Exception:
-        notice = ""
     if notice:
         text = f"{text}\n{notice}" if text else notice
+    if not args.full:
+        try:
+            text = hookcap.cap(text)   # the final text, so what is marked delivered below is what is printed
+        except Exception:
+            pass
 
     try:
         registry.register(roots, via="bootstrap")
@@ -992,6 +1039,13 @@ def main(argv: list[str] | None = None) -> None:
             from shapa import reload
 
             reload.note_start(roots, session, source or "startup", text)
+        except Exception:
+            pass
+    elif reloaded and session:
+        try:  # the reload marked what it built; a cap that cut a rule after that takes the mark back
+            from shapa import reload
+
+            reload.note_final(roots, session, text)
         except Exception:
             pass
 

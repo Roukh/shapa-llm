@@ -1,9 +1,8 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { BASELINE_BUDGET } from "../src/gates.js";
 import { quarantineLegacyStage, rebuildRelations } from "../src/relations.js";
 import { migrate } from "../src/schema.js";
-import { TS, TS2, del, env, freshKey, get, mint, mintAll, put, rec, row, send, setup, sync, uidOf, wiki } from "./helpers.js";
+import { TS, TS2, env, freshKey, get, mint, mintAll, put, rec, row, send, setup, sync, uidOf, wiki } from "./helpers.js";
 import { mempmIn, sessionText, tool } from "./mcp-helpers.js";
 import { oauthLogin } from "./oauth-helpers.js";
 
@@ -218,14 +217,9 @@ describe("stages: stage 0 is the operator's", () => {
   });
 });
 
-describe("stages: the baseline budget", () => {
-  it("holds the contract's numbers", () => {
-    expect(BASELINE_BUDGET).toBe(6000);
-  });
-
-  // Only a rule's or memory's one-line summary counts (it is all a session start prints) and a summary holds 160
-  // characters at most, so the budget is reached with many records. The global wiki is shared by the tests of this
-  // file: every helper measures what it holds now instead of assuming an empty baseline.
+describe("stages: stage 0 has no size cap", () => {
+  // Operator, 2026-12-12: stage 0 always changes and expands, and the agent that files a rule decides its stage. Only a rule's or memory's
+  // one-line summary is printed (160 characters at most), and the delivery pages it across calls; nothing here refuses by size.
   const skillWire = (id: string, status: string, description: string) => ({
     ...row(id, id), kind: "D",
     data: { title: `${id} v1`, body: `---\nname: ${id.toLowerCase()}\ndescription: ${description}\n---\nbody`, alias: null, mime: "text/markdown", source: "" },
@@ -233,71 +227,26 @@ describe("stages: the baseline budget", () => {
   });
   const stageZero = (id: string, summary: string, body = "") => row(id, summary, { tags: ["stage:0"], data: { summary, body, alias: null, source: "", session: "" } });
   let serial = 4000;
-  const added: string[] = [];
-  /** Take back everything a test put at stage 0, so the next test starts from the room it found. */
-  const clear = async (token: string, ids: string[]) => {
-    for (const id of ids.splice(0)) expect((await sync(token, "global", { ops: [del(id, TS, TS2)] })).body.results[0].status, id).toBe("accepted");
-  };
-  /** What the baseline holds, read from the refusal of an active skill whose description alone is over the budget (never stored). */
-  const holds = async (token: string): Promise<number> => {
-    const r = await sync(token, "global", { ops: [put(skillWire(`D${serial++}`, "active", "p".repeat(BASELINE_BUDGET + 1)))] });
-    return Number(/holds (\d+) of/.exec(r.body.results[0].error)![1]);
-  };
-  /** Add stage-0 rules of up to 160 characters until exactly `free` characters of the budget are left. */
-  const leaveFree = async (token: string, free: number): Promise<number> => {
-    let need = BASELINE_BUDGET - free - (await holds(token));
-    expect(need, "the baseline already holds more than the test leaves room for").toBeGreaterThanOrEqual(0);
-    while (need > 0) {
-      const n = Math.min(160, need);
-      const summary = `${serial}`.padEnd(n, "r").slice(0, n);
-      const id = `R${serial++}`;
-      expect((await sync(token, "global", { ops: [put(stageZero(id, summary))] })).body.results[0].status).toBe("accepted");
-      added.push(id);
-      need -= n;
-    }
-    expect(await holds(token)).toBe(BASELINE_BUDGET - free);
-    return BASELINE_BUDGET - free;
-  };
 
-  it("refuses to put more than the budget at stage 0, naming the size", async () => {
+  it("accepts stage-0 rules, memories and skill descriptions far past the old 6,000 characters by sync", async () => {
     const { token } = await setup();
     await globalWiki(token);
-    await leaveFree(token, 80); // 5,920 of 6,000, through many rules
-    const over = await sync(token, "global", { ops: [put(stageZero("R91", "s".repeat(81)))] });
-    expect(over.body.results[0].status).toBe("rejected");
-    expect(over.body.results[0].error).toMatch(/the baseline holds 5920 of 6000 characters; this record needs 81 more/);
-    // a huge body costs nothing: only its 80-character summary counts, and it fills the budget exactly
-    expect((await sync(token, "global", { ops: [put(stageZero("R93", "h".repeat(80), "x".repeat(100_000)))] })).body.results[0].status).toBe("accepted");
-    expect(await holds(token)).toBe(BASELINE_BUDGET);
-    added.push("R93");
-    await clear(token, added);
-    // the same overflowing record at stage 1 is not baseline: accepted
-    expect((await sync(token, "global", { ops: [put({ ...stageZero("R92", "s".repeat(81)), tags: ["stage:1"] })] })).body.results[0].status).toBe("accepted");
-    // a repo wiki has no baseline: stage 0 is refused there, and a stage 1 record of any size is no baseline
+    const ids: string[] = [];
+    for (let i = 0; i < 70; i++) {
+      const id = `R${serial++}`;
+      ids.push(id);
+      expect((await sync(token, "global", { ops: [put(stageZero(id, `${id} `.padEnd(160, "s")))] })).body.results[0].status, id).toBe("accepted");
+    }
+    // 70 x 160 = 11,200 characters at stage 0; a skill description, a memory and a huge body go in beside them
+    expect((await sync(token, "global", { ops: [put(skillWire(`D${serial++}`, "active", "p".repeat(900)))] })).body.results[0].status).toBe("accepted");
+    expect((await sync(token, "global", { ops: [put(stageZero(`M${serial++}`, "m".repeat(160), "x".repeat(100_000)))] })).body.results[0].status).toBe("accepted");
+    expect((await sync(token, "global", { ops: [put(stageZero(`R${serial++}`, "h".repeat(160), "x".repeat(100_000)))] })).body.results[0].status).toBe("accepted");
+    for (const id of ids) expect((await get(rec("global", `/${id}`), token)).body.tags, id).toContain("stage:0");
+    // a repo wiki has no baseline: stage 0 is refused there, whatever its size
     const w = freshKey();
     await wiki(token, w);
     expect((await sync(token, w, { ops: [put(stageZero("R1", "s".repeat(160)))] })).body.results[0].status).toBe("rejected");
     expect((await sync(token, w, { ops: [put({ ...stageZero("R2", "s".repeat(160)), tags: ["stage:1"] })] })).body.results[0].status).toBe("accepted");
-  });
-
-  it("counts only active skill versions and the global wiki's rules and memories against the budget", async () => {
-    const { token } = await setup();
-    await globalWiki(token);
-    const before = await leaveFree(token, 100);
-    // pending and previous versions are never printed: they cost nothing
-    for (const [i, status] of ["pending", "previous"].entries()) {
-      expect((await sync(token, "global", { ops: [put(skillWire(`D70${i}`, status, "d".repeat(60)))] })).body.results[0].status, status).toBe("accepted");
-    }
-    expect(await holds(token)).toBe(before);
-    // an active one costs its description
-    expect((await sync(token, "global", { ops: [put(skillWire("D710", "active", "d".repeat(60)))] })).body.results[0].status).toBe("accepted");
-    expect(await holds(token)).toBe(before + 60);
-    // a memory costs its summary only: a 100,000-character body adds nothing
-    const memory = stageZero("M720", "m", "x".repeat(100_000));
-    expect((await sync(token, "global", { ops: [put(memory)] })).body.results[0].status).toBe("accepted");
-    expect(await holds(token)).toBe(before + 61);
-    added.push("M720", "D710");
-    await clear(token, added);
   });
 
   it("prints a baseline record's summary and never its body", async () => {
