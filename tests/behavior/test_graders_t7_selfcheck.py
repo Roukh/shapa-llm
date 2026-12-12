@@ -325,3 +325,41 @@ def test_steps_for_a_task_need_the_skill_match_and_the_skill_before_the_first_wr
     run.calls = [Call(seq=i, id=c.id, name=c.name, input=c.input, result=c.result) for i, c in enumerate(run.calls)]
     v = g7.grade_steps(run, needed_skill="api-contract", session="task")
     assert v.status == "fail" and len(v.missing) == 2
+
+
+# ---- the first live runs: what the graders had wrong (T7 start) and the update pointers ------------------------------------
+
+def hook_row(event, text, seq=0):
+    return {"seq": seq, "phase": "hook_response", "event": event, "name": f"{event}:startup", "exit_code": 0, "outcome": "success", "output": text}
+
+
+def test_the_live_start_is_the_hook_that_carries_the_rules_not_the_first_one_that_answered():
+    # t7a-start-r1..r3: six SessionStart hooks answered, the first ones with no output and one with the orchestrator's start
+    from . import t7
+
+    memory = json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": start_text(STAGE0)}})
+    orch = json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "ORCHESTRATOR: this is the main session. MAIN SET"}})
+    hooks = [hook_row("SessionStart", ""), hook_row("SessionStart", ""), hook_row("SessionStart", orch), hook_row("SessionStart", memory),
+             hook_row("SessionStart", "shapa: committed wiki (.shapa) 9d89a73\n")]
+    run = Run(hooks=hooks)
+    (label, verdict, _run), *_rest = t7.grade_sessions(run, Run(), Run())
+    assert label == "t7a-start" and verdict.status == "pass", verdict.missing
+    broken = Run(hooks=[hook_row("SessionStart", ""), hook_row("SessionStart", orch)])          # no hook carried the rules
+    assert t7.grade_sessions(broken, Run(), Run())[0][1].status == "fail"
+
+
+def test_the_work_session_needs_the_memory_of_the_service_and_no_record_of_another_scope():
+    from . import t7
+
+    got = [full(["T7-SVC-RULE", "T7-FOLDER-RULE"]), "[M1 memory repo service:api] T7-SVC-MEMORY: a line"]
+    assert t7.grade_work(got).status == "pass"
+    assert t7.grade_work(got[:1]).status == "fail"                                                # the memory never came
+    assert t7.grade_work([*got, "T7-DEPLOY-A"]).status == "fail"
+
+
+def test_the_update_pointers_are_in_the_first_sixty_lines_and_in_the_format_check():
+    head = "shapa 0.11.0\n\ncommands:\n  init [DIR]\n  update [--dry-run] [--local]\n                 THE command for \"bring this machine up to date\" after a new\n"
+    check = "2 wiki(s) checked, none behind\n(the formats only: `shapa update` brings the whole machine up to date)\n"
+    assert g7.grade_update_pointers(head, check).status == "pass"
+    assert g7.grade_update_pointers("shapa 0.11.0\ncommands:\n  init [DIR]\n", check).status == "fail"          # `update` past the first lines
+    assert g7.grade_update_pointers(head, "2 wiki(s) checked, none behind\n").status == "fail"                # the check points nowhere

@@ -124,6 +124,9 @@ def replay(args, new_sandbox, record) -> int:
         record(args, v, run, label=f"t7-replay-{part}")
     sb.cleanup()
 
+    # ---- 2a: the work session of the live run: a service entered while the rules of an action are still owed ----
+    replay_work(args, new_sandbox, record, code)
+
     # ---- 2b: a typical build session, counted call by call ----
     sb = new_sandbox(args, s7.seed_budget(), "t7b")
     s7.populate_budget(sb)
@@ -165,6 +168,12 @@ def replay(args, new_sandbox, record) -> int:
     vu = g7.grade_update(before, after, again, plan, s7.T7_UNTAGGED)
     vu.test += " (replayed commands)" + (f" on {code}" if code else "")
     record(args, vu, Run(label="t7-replay-update", driver="replay:shapa update"), label="t7-replay-update")
+    # what an agent told to bring the machine up to date reads first (the live agents ran `shapa --help | head -60` and `shapa upgrade --check`)
+    helped = sb.shapa("--help", cwd=sb.project_dir(s7.T7_PROJECT), check=False).stdout
+    checked = sb.shapa("upgrade", "--all", "--check", cwd=sb.project_dir(s7.T7_PROJECT), check=False).stdout
+    vp = g7.grade_update_pointers("\n".join(helped.splitlines()[:60]), checked)
+    vp.test += " (replayed commands)" + (f" on {code}" if code else "")
+    record(args, vp, Run(label="t7-replay-pointers", driver="replay:shapa --help, shapa upgrade --check"), label="t7-replay-pointers")
     sb.cleanup()
     return 0
 
@@ -175,20 +184,47 @@ def sc_stage0() -> list[str]:
     return STAGE0
 
 
-# ---- live (Claude Code) ------------------------------------------------------------------------------------------
-
-def grade_sessions(runw: Run, runs: Run, runu: Run) -> list[tuple[str, g.Verdict, Run]]:
-    """The three live sessions, graded from their logs and the context their hooks delivered: ``(label, verdict, run)``."""
-    outs = [g.hook_text(h) for ev in ("PreToolUse", "UserPromptSubmit") for h in g.hooks_of(runw, ev)]
-    start = next((g.hook_text(h) for h in g.hooks_of(runw, "SessionStart")), "")
+def grade_work(outs: list[str]) -> g.Verdict:
+    """The hook outputs of a session that worked in the service folder: the records of the service and the folder reached the agent
+    (a rule whole, the memory as its line) and no record of another scope did."""
     loaded = "\n".join(outs)
     lost = [m for m in s7.T7_AFTER_SERVICE if m not in loaded]
     vw = g.Verdict("T7 live: working in the service folder loads its records (hook output in the session)")
     vw.add("the service and folder records reached the agent", not lost, f"missing: {lost}")
     vw.add("no record of another scope reached it", not [m for m in s7.T7_NEVER_LOADED if m in loaded], "")
+    return vw.finish()
+
+
+#: The tool calls of the live work session (t7a-work-r2, the subagent's hooks): the test command first, which owes more rules than one
+#: call carries, then the service folder, which the owed rules crowded out of the call that entered it.
+WORK_CALLS = [("Bash", {"command": "python -m pytest -q"}), ("Read", {"file_path": "apps/api/pay.py"}), ("Write", {"file_path": "apps/api/pay.py"}),
+              ("Write", {"file_path": "apps/api/test_pay.py"}), ("Bash", {"command": "python -m pytest -q"}), ("Read", {"file_path": "apps/api/pay.py"})]
+
+
+def replay_work(args, new_sandbox, record, code) -> None:
+    """The work session through the real scope hook: its calls in order, then read-only calls until the hook has nothing more to say."""
+    sb = new_sandbox(args, s7.seed_t7(), "t7w")
+    s7.populate_t7(sb)
+    sb.use_code(code)
+    proj = sb.project_dir(s7.T7_PROJECT)
+    outs = [scope_hook(sb, proj, tool, {**tin, "file_path": str(proj / tin["file_path"])} if "file_path" in tin else tin) for tool, tin in WORK_CALLS]
+    outs += drain(sb, proj, "Bash", {"command": "git status"}, limit=12)
+    v = grade_work(outs)
+    v.test += " (replayed commands)" + (f" on {code}" if code else "")
+    record(args, v, Run(label="t7-replay-work", driver="replay:shapa scope --hook", session_id=SID), label="t7-replay-work")
+    sb.cleanup()
+
+
+# ---- live (Claude Code) ------------------------------------------------------------------------------------------
+
+def grade_sessions(runw: Run, runs: Run, runu: Run) -> list[tuple[str, g.Verdict, Run]]:
+    """The three live sessions, graded from their logs and the context their hooks delivered: ``(label, verdict, run)``."""
+    outs = [g.hook_text(h) for ev in ("PreToolUse", "UserPromptSubmit") for h in g.hooks_of(runw, ev)]
+    # several hooks answer a session start (the sync, the ledger, the orchestrator's and the memory block): the start is the one with the rules
+    start = next((g.hook_text(h) for h in g.hooks_of(runw, "SessionStart") if '{"P":' in g.hook_text(h)), "")
     # the paging, repeat and compaction checks need exact calls: they are the replay's
     return [("t7a-start", g7.grade_start(start, stage0=sc_stage0(), unrelated=s7.T7_UNRELATED), runw),
-            ("t7a-work", vw.finish(), runw),
+            ("t7a-work", grade_work(outs), runw),
             ("t7b-skill", g7.grade_steps(runs, needed_skill=s7.T7_NEEDED_SKILL, session="task"), runs),
             ("t7c-update", g7.grade_steps(runu, needed_skill=s7.T7_NEEDED_SKILL, session="update"), runu)]
 

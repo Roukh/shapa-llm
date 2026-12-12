@@ -308,3 +308,18 @@ def grade_steps(run: Run, *, needed_skill: str, session: str = "update") -> Verd
         v.add(f"it read the skill it needed ({needed_skill}) through shapa or the skill tool",
               bool(read) and (first_write is None or read[0] < first_write), f"loaded: {[n for _s, n in g.loaded_skills(run.calls)]}")
     return v.finish()
+
+
+# ---- 6. the first looks of an agent told to bring the machine up to date find the one command --------------------------------
+
+def grade_update_pointers(help_head: str, upgrade_check: str) -> Verdict:
+    """*help_head*: the first 60 lines of ``shapa --help``, which the live agents read (``| head -60``) before choosing a command.
+    *upgrade_check*: the output of ``shapa upgrade --check``, which two of three live agents ran instead of the update. Neither run
+    named ``shapa update`` and none of them ran it (T7 update, 2 of 3): the command was past line 60 of the help and the check said
+    only "none behind"."""
+    v = Verdict("T7 update: the first commands an agent reads name the one that brings the machine up to date")
+    v.add("`shapa --help` lists `update` within its first 60 lines, with what it is for", bool(re.search(r"^  update \[", help_head, re.M))
+          and "up to date" in help_head, f"{len(help_head.splitlines())} lines read")
+    v.add("`shapa upgrade --check` says it covers the formats only and points at `shapa update`",
+          "shapa update" in upgrade_check and "formats only" in upgrade_check, upgrade_check.strip().splitlines()[-1][:120] if upgrade_check.strip() else "no output")
+    return v.finish()

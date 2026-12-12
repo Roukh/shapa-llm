@@ -649,6 +649,9 @@ def _print_human(reports: list[WikiReport], check: bool) -> None:
               "run the shapa-upgrade skill")
     else:
         print(f"{len(reports)} wiki(s) checked, none behind")
+    # this checks the format of the wikis and nothing else; the whole after-merge routine is `shapa update`
+    print("(the formats only: `shapa update` brings the whole machine up to date - the install, hooks, every wiki, "
+          "the scopes of records that have none - `shapa update --dry-run` shows the plan)")
 
 
 def _mirror_skills(path) -> list:
