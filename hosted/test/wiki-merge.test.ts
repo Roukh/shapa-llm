@@ -80,8 +80,8 @@ describe("POST /admin/wikis/merge", () => {
     expect(res.counts.rule).toEqual({ copied: 1, duplicate: 0, replaced: 0, kept: 0, tombstoned: 0 });
     expect(res.counts.feature).toEqual({ copied: 1, duplicate: 0, replaced: 0, kept: 0, tombstoned: 0 });
     expect(res.counts.job).toEqual({ copied: 2, duplicate: 0, replaced: 0, kept: 0, tombstoned: 0 });
-    expect(res.counts.note).toEqual({ copied: 1, duplicate: 1, replaced: 1, kept: 1, tombstoned: 0 });
-    expect(res.totals).toEqual({ copied: 6, duplicate: 2, replaced: 2, kept: 3, tombstoned: 1 });
+    expect(res.counts.note).toEqual({ copied: 1, duplicate: 1, replaced: 0, kept: 2, tombstoned: 0 });
+    expect(res.totals).toEqual({ copied: 6, duplicate: 2, replaced: 1, kept: 4, tombstoned: 1 });
     expect(res.removed).toEqual({ records: 14, node: false });
     expect(res.history).toHaveLength(5);
     expect(res).not.toHaveProperty("conflict_documents");
@@ -129,19 +129,19 @@ describe("POST /admin/wikis/merge", () => {
     const notes = await live(dst, "kind = 'N'");
     expect(notes.map((x) => x["id"]).sort()).toEqual(["arch/a.md", "arch/b.md", "arch/c.md", "arch/d.md"]);
     const body = (id: string) => JSON.parse(notes.find((x) => x["id"] === id)!["data"] as string).body;
-    expect(body("arch/c.md")).toBe("# C\nnewer copy\n"); // SRC's note is newer: it replaces the one at that path
+    expect(body("arch/c.md")).toBe("# C\nold live\n"); // a note is never replaced, even by a later stamp: DST's stays
     expect(body("arch/d.md")).toBe("# D\nnewer live\n"); // DST's note is newer: it stays
     // No conflict document: nothing live holds a losing version. Each loser is ONE tombstone row of DST with the version whole.
     expect(await live(dst, "kind = 'D'")).toHaveLength(0);
     const lost = await history(dst);
     expect(lost.map((h) => `${h.merged.id}:${h.merged.lost}:${h.merged.outcome}`).sort()).toEqual([
-      "M2:src:kept", "M4:dst:replaced", "M6:src:kept", "arch/c.md:dst:replaced", "arch/d.md:src:kept",
+      "M2:src:kept", "M4:dst:replaced", "M6:src:kept", "arch/c.md:src:kept", "arch/d.md:src:kept",
     ]);
     const by = (id: string) => lost.find((h) => h.merged.id === id)!;
     expect(by("M2")).toMatchObject({ merged: { src, uid: uidOf("M2", TS), kind: "M" }, survivor: "M2", survivor_uid: uidOf("M2", TS), was: { data: { summary: "SRC says that." } } });
     expect(by("M4").was.data.summary).toBe("Old text in the live wiki."); // DST's old version, whole
     expect(by("M6").was.data.summary).toBe("Older copy text.");
-    expect(by("arch/c.md").was.data.body).toBe("# C\nold live\n");
+    expect(by("arch/c.md").was.data.body).toBe("# C\nnewer copy\n"); // the copy's differing note, whole
     expect(by("arch/d.md").was.data.body).toBe("# D\nolder copy\n");
     expect(await n("records", "wiki = ? AND deleted = 0 AND tags LIKE '%merge-conflict%'", dst)).toBe(0);
     // Every id is unique and every record is reachable through the API.
@@ -155,7 +155,7 @@ describe("POST /admin/wikis/merge", () => {
     const e = events.find((x) => x.event === "merge" && x.detail.includes(src));
     expect(e).toBeDefined();
     expect(e!.detail).toContain(dst);
-    expect(e!.detail).toMatch(/6 copied, 2 duplicate, 2 replaced, 3 kept, 1 deleted there, 3 relabelled/);
+    expect(e!.detail).toMatch(/6 copied, 2 duplicate, 1 replaced, 4 kept, 1 deleted there, 3 relabelled/);
     expect(e!.detail).not.toContain("Only in the copy");
     expect(events.some((x) => x.event === "delete" && x.detail.includes(src))).toBe(true);
   });
@@ -175,7 +175,7 @@ describe("POST /admin/wikis/merge", () => {
     const dry = await merge([{ src, into: dst }], { dry: true });
     expect(dry.status).toBe(200);
     expect(dry.body.results[0]).toMatchObject({ status: "dry_run", dry_run: true, relabelled: 3, refused_total: 0, history: [] });
-    expect(dry.body.results[0].totals).toEqual({ copied: 6, duplicate: 2, replaced: 2, kept: 3, tombstoned: 1 });
+    expect(dry.body.results[0].totals).toEqual({ copied: 6, duplicate: 2, replaced: 1, kept: 4, tombstoned: 1 });
     expect(dry.body.results[0].removed).toBeUndefined();
     expect(await snapshot()).toEqual(before);
     const real = await merge([{ src, into: dst }]);
@@ -591,21 +591,70 @@ describe("POST /admin/wikis/merge", () => {
     expect((await history(dst)).map((h) => h.merged.outcome)).toEqual(["kept", "kept", "kept"]);
   });
 
-  it("a note is replaced by path when SRC's is newer, a note DST deleted is not brought back, and a research note never gains the access marker", async () => {
+  it("a note DST deleted is not brought back, and a note of SRC never replaces DST's (a research note included: it gains no access marker)", async () => {
     const { d, src, dst } = await twoWikis();
     await sync(d.token, dst, { ops: [put(note("arch/t.md", "gone on purpose")), put(note("research/r.md", "old research")), put(note("arch/u.md", "live u"))] });
     expect((await sync(d.token, dst, { ops: [del("arch/t.md", "", "2026-02-01T00:00:00Z", null, "")] })).body.results[0].status).toBe("accepted");
     await sync(d.token, src, { ops: [put(note("arch/t.md", "a newer copy", TS3)), put(note("arch/u.md", "newer u", TS3))] });
     await rawPut(src, "research/r.md", "N", "", TS3, { body: "new research" }, ["stage:0"]);
     const r = (await merge([{ src, into: dst }])).body.results[0];
-    expect(r.counts.note).toEqual({ copied: 0, duplicate: 0, replaced: 2, kept: 0, tombstoned: 1 });
+    expect(r.counts.note).toEqual({ copied: 0, duplicate: 0, replaced: 0, kept: 2, tombstoned: 1 });
     const notes = await live(dst, "kind = 'N'");
     expect(notes.map((x) => x["id"]).sort()).toEqual(["arch/u.md", "research/r.md"]);
-    expect(JSON.parse(notes.find((x) => x["id"] === "arch/u.md")!["data"] as string).body).toBe("newer u");
+    expect(JSON.parse(notes.find((x) => x["id"] === "arch/u.md")!["data"] as string).body).toBe("live u");
     const research = notes.find((x) => x["id"] === "research/r.md")!;
-    expect(JSON.parse(research["data"] as string).body).toBe("new research");
+    expect(JSON.parse(research["data"] as string).body).toBe("old research");
     expect(JSON.parse(research["tags"] as string)).toEqual([]);
-    expect((await history(dst)).map((h) => h.was.data.body).sort()).toEqual(["live u", "old research"]);
+    expect((await history(dst)).map((h) => h.was.data.body).sort()).toEqual(["new research", "newer u"]);
+  });
+
+  it("an edit of SRC made after DST deleted the record is kept as a history row and stays deleted; an older or equal one needs no row", async () => {
+    const { d, src, dst } = await twoWikis();
+    await sync(d.token, dst, { ops: [put(row("M7", "Created here.")), put(row("M8", "Created here too.")), put(note("arch/g.md", "live g")), put(note("arch/h.md", "live h"))] });
+    expect((await sync(d.token, dst, { ops: [del("M7", TS, TS2), del("M8", TS, TS2), del("arch/g.md", "", TS2, null, ""), del("arch/h.md", "", TS2, null, "")] })).body.results.map((x: { status: string }) => x.status)).toEqual(["accepted", "accepted", "accepted", "accepted"]);
+    await sync(d.token, src, { ops: [
+      put(row("M7", "Edited after the delete.", { updated: TS3 })), put(row("M8", "Edited before the delete.", { updated: TS })),
+      put(note("arch/g.md", "note edited after the delete", TS3)), put(note("arch/h.md", "note edited before the delete", TS)),
+    ] });
+    const dry = (await merge([{ src, into: dst }], { dry: true })).body.results[0];
+    expect(dry.edited_after_delete).toBe(2);
+    expect(dry.history).toEqual([]);
+    const r = (await merge([{ src, into: dst }])).body.results[0];
+    expect(r.status).toBe("merged");
+    expect(r.totals).toMatchObject({ copied: 0, tombstoned: 4 });
+    expect(r.edited_after_delete).toBe(2);
+    expect(r.history).toHaveLength(2);
+    // They stay deleted: no live record holds either text.
+    expect(await live(dst, "kind IN ('M', 'N')")).toHaveLength(0);
+    // The text of the edit made after the delete is in a history row, as SRC's version; the older ones are not.
+    const lost = await history(dst);
+    expect(lost.map((h) => `${h.merged.id}:${h.merged.lost}:${h.merged.outcome}`).sort()).toEqual(["M7:src:tombstoned", "arch/g.md:src:tombstoned"]);
+    expect(lost.find((h) => h.merged.id === "M7")!.was.data.summary).toBe("Edited after the delete.");
+    expect(lost.find((h) => h.merged.id === "arch/g.md")!.was.data.body).toBe("note edited after the delete");
+  });
+
+  it("a record edited after the delete that fails the personal-data gate refuses the pair, since its text would enter DST in a history row", async () => {
+    const { d, src, dst } = await twoWikis();
+    await sync(d.token, dst, { ops: [put(row("M7", "Created here."))] });
+    await sync(d.token, dst, { ops: [del("M7", TS, TS2)] });
+    await rawPut(src, "M7", "M", TS, TS3, mdata("my card is 4111 1111 1111 1111"));
+    const r = (await merge([{ src, into: dst }])).body.results[0];
+    expect(r.status).toBe("refused");
+    expect(await n("wikis", "key = ?", src)).toBe(1);
+  });
+
+  it("never replaces a note, whatever the stamps: a stale clone checked out later keeps the live note and its text goes to history", async () => {
+    const { d, src, dst } = await twoWikis();
+    // DST's note was edited last; SRC's file only has a LATER mtime because the clone was checked out afterwards.
+    await sync(d.token, dst, { ops: [put(note("arch/live.md", "the current text", TS))] });
+    await sync(d.token, src, { ops: [put(note("arch/live.md", "an older text from a later checkout", TS3))] });
+    const r = (await merge([{ src, into: dst }])).body.results[0];
+    expect(r.counts.note).toEqual({ copied: 0, duplicate: 0, replaced: 0, kept: 1, tombstoned: 0 });
+    const notes = await live(dst, "kind = 'N'");
+    expect(JSON.parse(notes[0]!["data"] as string).body).toBe("the current text");
+    const lost = await history(dst);
+    expect(lost.map((h) => `${h.merged.id}:${h.merged.lost}:${h.merged.outcome}`)).toEqual(["arch/live.md:src:kept"]);
+    expect(lost[0]!.was.data.body).toBe("an older text from a later checkout");
   });
 
   it("a loser too large to keep as a tombstone row refuses the pair instead of being cut", async () => {

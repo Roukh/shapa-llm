@@ -676,7 +676,11 @@ def _merge_wikis(admin: Client, pairs: list[dict], dry_run: bool, force: bool) -
                     print(f"  {clean_text(kind, 20):<10} {_tally(c)}")
             if _count(r.get("totals"), "replaced") or _count(r.get("totals"), "kept"):
                 print("  replaced: the copy's version was newer and took the record's place; kept: the live wiki's was newer or equal and stayed."
-                      " The losing version of each is a tombstone row of the live wiki (data.was), never a live record.")
+                      " The losing version of each is a tombstone row of the live wiki (data.was), never a live record."
+                      " Newer means `updated`, the last time a record was touched (a retag counts), not the last text edit."
+                      " A note is never replaced (its time is the file's mtime): the live wiki's note stays and the copy's goes to a tombstone row.")
+            if _count(r, "edited_after_delete"):
+                print(f"  {_count(r, 'edited_after_delete')} record(s) were edited in the copy after the live wiki deleted them: they stay deleted, and the edit is kept as a tombstone row.")
             if _count(r, "future_dated"):
                 print(f"  {_count(r, 'future_dated')} record(s) of the copy are stamped in the future: a stamp no write can store, so each was kept, not preferred.")
             history = r.get("history") if isinstance(r.get("history"), list) else []

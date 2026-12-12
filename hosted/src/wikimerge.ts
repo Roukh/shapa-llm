@@ -11,9 +11,13 @@
 //     delete leaves (`data.was` holds the whole version: data, tags, alias, links), under a fresh id of kind D and a uid of its own
 //     (`mrg-` plus a hash of the version, so merging again, or the same text from another copy, writes none), with `data.merged`
 //     saying whose it was. Never replaced, whatever the stamps: a record of another kind under the uid, a skill or workflow version, the
-//     focus and a repo node (a reserved document tag on either side), and a SRC version stamped in the future (no write through the API
-//     can store one: the stamp is forged, so it cannot win by being newest);
-//   - a uid DST holds as a tombstone was deleted there on purpose: it is not copied back (counted as `tombstoned`);
+//     focus and a repo node (a reserved document tag on either side), a SRC version stamped in the future (no write through the API
+//     can store one: the stamp is forged, so it cannot win by being newest), and every NOTE: a note's stamp is its file's mtime (the
+//     CLI sends it), which is no edit time, so a stale clone checked out later would look newer and put an older text over the live
+//     one. DST's note stays and SRC's differing note goes to the history;
+//   - a uid DST holds as a tombstone was deleted there on purpose: it is not copied back (counted as `tombstoned`). When SRC's version
+//     is NEWER than that tombstone it is an edit made after the delete, and the copy is removed after the merge, so its text is kept
+//     as a history row (`lost: "src"`, outcome `tombstoned`, counted in `edited_after_delete`); the record stays deleted;
 //   - a copy keeps the `device` of the record (its last writer), because the delete rights of the Authorship contract follow it;
 //   - tombstones of SRC are not replayed into DST;
 //   - a skill or workflow version SRC holds under a name DST already has keeps DST's active version: SRC's comes in as `previous`
@@ -74,11 +78,14 @@ export interface MergeSummary {
   demoted: number;
   /** Of the kept records, how many were kept because SRC stamped them in the future (a stamp no API write can store). */
   future_dated: number;
+  /** Records DST holds as a tombstone whose SRC version is newer than the delete (an edit after it): not revived, kept as a history row. */
+  edited_after_delete: number;
   /** The ids of the tombstone rows written into DST for the losing versions (empty on a dry run). */
   history: string[];
 }
 
-type Verdict = { v: "copy" } | { v: "duplicate" | "tombstoned" | "replaced" | "kept"; target: Stored; future?: boolean };
+type Verdict = { v: "copy" } | { v: "duplicate" | "tombstoned" | "replaced" | "kept"; target: Stored; future?: boolean; edited?: boolean };
+type Outcome = "replaced" | "kept" | "tombstoned";
 
 const zero = (): KindCounts => ({ copied: 0, duplicate: 0, replaced: 0, kept: 0, tombstoned: 0 });
 
@@ -106,7 +113,8 @@ function dstIdOf(repo: Repo, src: string, dst: string, cache: Map<string, string
 function classify(repo: Repo, src: string, dst: string, s: Stored, cache: Map<string, string>): Verdict {
   const there = s.kind === "N" ? repo.raw.get(dst, s.id) : repo.raw.byUid(dst, s.uid);
   if (!there || (s.kind === "N" && there.uid !== "")) return { v: "copy" };
-  if (there.deleted) return { v: "tombstoned", target: there };
+  // A deleted record stays deleted, but a SRC version stamped after the delete is an edit nobody else holds: it is kept as history.
+  if (there.deleted) return { v: "tombstoned", target: there, edited: s.updated > there.updated };
   if (there.kind === s.kind) {
     const ref = (id: string) => dstIdOf(repo, src, dst, cache, id);
     const parent = s.data["parent"];
@@ -115,7 +123,8 @@ function classify(repo: Repo, src: string, dst: string, s: Stored, cache: Map<st
   }
   // The newest wins. A stamp in the future is forged (the API clamps every write), so it never counts as newer; equal stays.
   const future = isFutureStamp(s.updated);
-  const locked = there.kind !== s.kind || reserved(s) || reserved(there);
+  // A note is never replaced: its stamp is a file's mtime, not an edit time (see the header).
+  const locked = there.kind !== s.kind || s.kind === "N" || reserved(s) || reserved(there);
   if (!locked && !future && s.updated > there.updated) return { v: "replaced", target: there };
   return { v: "kept", target: there, future };
 }
@@ -145,7 +154,7 @@ const isHistory = (r: Stored): boolean => r.deleted && r.kind === "D" && typeof 
 
 /** The data of a history row: the shape a delete's tombstone has (`was`, `survivor`), plus `merged` (whose version it was). `src` is the
  *  wiki merged in, `lost` the side that lost: `dst` (SRC's was newer and replaced it) or `src` (DST's stayed). */
-function historyData(src: string, lost: "dst" | "src", outcome: "replaced" | "kept", l: Stored, survivor: Stored): Data {
+function historyData(src: string, lost: "dst" | "src", outcome: Outcome, l: Stored, survivor: Stored): Data {
   const key = historyKey(l);
   return {
     survivor: survivor.id, ...(survivor.uid ? { survivor_uid: survivor.uid } : {}),
@@ -260,6 +269,7 @@ export function mergeWiki(repo: Repo, src: string, dst: string, dryRun: boolean,
   const placed = new Map<string, { tags: string[]; alias: string }>();
   let demoted = 0;
   let futureDated = 0;
+  let edited = 0;
   // Pass 1: classify every live record once, run the gates on what would be written, and decide the new ids.
   const ids = new Map<string, string>();
   const verdicts = new Map<string, Verdict["v"]>();
@@ -276,9 +286,10 @@ export function mergeWiki(repo: Repo, src: string, dst: string, dryRun: boolean,
         placed.set(s.id, place);
         if (place.demoted) demoted += 1;
       }
-      if (verdict.v === "copy" || verdict.v === "replaced" || verdict.v === "kept") {
+      const salvage = verdict.v === "tombstoned" && verdict.edited === true;
+      if (verdict.v === "copy" || verdict.v === "replaced" || verdict.v === "kept" || salvage) {
         // A losing version is kept whole in a tombstone row: one too large for a row is refused, never cut.
-        if (verdict.v !== "copy") {
+        if (verdict.v !== "copy" && verdict.v !== "duplicate") {
           const loser = verdict.v === "replaced" ? verdict.target : s;
           if (tooLarge(historyData(src, verdict.v === "replaced" ? "dst" : "src", verdict.v, loser, verdict.target))) {
             refuse(s.id, "its text is too large to keep as a history row");
@@ -292,6 +303,7 @@ export function mergeWiki(repo: Repo, src: string, dst: string, dryRun: boolean,
         if (bad) { refuse(s.id, bad); continue; }
       }
       bump(s.kind, verdict.v === "copy" ? "copied" : verdict.v);
+      if (salvage) edited += 1;
       if (verdict.v === "kept" && verdict.future) futureDated += 1;
       if (verdict.v === "copy") {
         // A note's path cannot change; a record's id changes only when DST holds the id (live or tombstone) for another uid.
@@ -305,14 +317,14 @@ export function mergeWiki(repo: Repo, src: string, dst: string, dryRun: boolean,
     }
   }
 
-  const summary: MergeSummary = { src, dst, counts, totals, relabelled, refused, refused_total: refusedTotal, demoted, future_dated: futureDated, history: [] };
+  const summary: MergeSummary = { src, dst, counts, totals, relabelled, refused, refused_total: refusedTotal, demoted, future_dated: futureDated, edited_after_delete: edited, history: [] };
   if (refusedTotal > 0 && !dryRun) {
     fail("invalid", `${refusedTotal} record(s) of ${src} would be refused (${refused.map((r) => `${r.id}: ${r.reason}`).join("; ").slice(0, 600)}): nothing was merged and ${src} is untouched`, { refused, refused_total: refusedTotal });
   }
   if (dryRun) return summary;
 
   /** Write one losing version into DST as a tombstone row (once: the same version has the same uid). */
-  const keep = (lost: "dst" | "src", outcome: "replaced" | "kept", loser: Stored, survivor: Stored): void => {
+  const keep = (lost: "dst" | "src", outcome: Outcome, loser: Stored, survivor: Stored): void => {
     const key = historyKey(loser);
     let uid = historyUid(key);
     for (let salt = 1; ; salt++) {
@@ -360,6 +372,9 @@ export function mergeWiki(repo: Repo, src: string, dst: string, dryRun: boolean,
         }
         // The author stays the record's own: the Authorship contract decides who may delete or replace it by its last writer.
         repo.save(dst, n, s.device, null);
+      } else if (v === "tombstoned") {
+        const target = s.kind === "N" ? repo.raw.get(dst, s.id) : repo.raw.byUid(dst, s.uid);
+        if (target && target.deleted && target.updated < s.updated) keep("src", "tombstoned", s, target);
       } else if (v === "replaced" || v === "kept") {
         const target = s.kind === "N" ? repo.raw.get(dst, s.id) : repo.raw.byUid(dst, s.uid);
         if (!target || target.deleted) throw new Error(`the record ${s.id} no longer has a counterpart in ${dst}`);

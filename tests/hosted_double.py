@@ -85,6 +85,7 @@ class HostedDouble:
         self.used_codes = set()
         self.batch_bodies = []  # the bodies the batch wiki removal was sent
         self.merge_bodies = []  # the bodies the wiki merge was sent
+        self.edited_after_delete = 0  # what the miniature merge reports as edited after a delete
 
     # -- transport ---------------------------------------------------------------------
     def transport(self, method, url, headers, body, timeout):
@@ -159,7 +160,7 @@ class HostedDouble:
             if verdict == "copied" and not dry_run:
                 dst.records[rec["id"] if rec["id"] not in dst.records else dst.fresh_id(rec["id"][0])] = rec
         out = {**base, "status": "dry_run" if dry_run else "merged", "counts": counts, "totals": totals, "relabelled": 0,
-               "refused": [], "refused_total": 0, "future_dated": 0, "history": []}
+               "refused": [], "refused_total": 0, "future_dated": 0, "edited_after_delete": self.edited_after_delete, "history": []}
         if not dry_run:
             gone = self.wikis.pop(src)
             out["removed"] = {"records": sum(1 for r in gone.records.values() if not r.get("deleted")), "node": src in self.node_keys}

@@ -111,3 +111,13 @@ def test_a_hostile_answer_is_not_trusted(double, logged_in, capsys):
     double.mutate_response = lambda path, payload: {"results": "x"} if path == "/admin/wikis/merge" else payload
     code, _out, err = run(capsys, ["wikis", "--merge", "loop", "--into", "ghobz_projects"])
     assert code == 1 and "unexpected" in err
+
+
+def test_the_legend_says_what_newer_means_that_notes_are_never_replaced_and_counts_edits_after_a_delete(double, logged_in, capsys):
+    pair_fixture(double)
+    double.edited_after_delete = 2
+    code, out, err = run(capsys, ["wikis", "--merge", "loop", "--into", "ghobz_projects"])
+    assert code == 0, err
+    assert "the last time a record was touched (a retag counts), not the last text edit" in out
+    assert "A note is never replaced" in out
+    assert "2 record(s) were edited in the copy after the live wiki deleted them" in out

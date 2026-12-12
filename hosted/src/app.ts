@@ -77,7 +77,7 @@ const WikiMergeOut = z.object({
   src: z.string(), into: z.string(), dry_run: z.boolean(), status: z.enum(["dry_run", "merged", "not_found", "refused", "error"]),
   counts: z.record(z.string(), KindCountsOut).optional(), totals: KindCountsOut.optional(), relabelled: z.number().int().optional(), demoted: z.number().int().optional(),
   refused: z.array(z.object({ id: z.string(), reason: z.string() })).optional(), refused_total: z.number().int().optional(),
-  future_dated: z.number().int().optional(), history: z.array(z.string()).optional(),
+  future_dated: z.number().int().optional(), edited_after_delete: z.number().int().optional(), history: z.array(z.string()).optional(),
   removed: z.object({ records: z.number().int(), node: z.boolean() }).optional(), message: z.string().optional(),
 });
 
